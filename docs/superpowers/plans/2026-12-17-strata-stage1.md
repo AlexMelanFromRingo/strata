@@ -488,12 +488,19 @@
     `void writeEnvelope(int lx, int lz, ByteBuffer envelope) throws IOException` (`ChunkEnvelope.unwrap` → `RegionContainer.write`);
     `OutputStream openWrite(int lx, int lz)` (буфер сырого NBT; в `close()` — `encode` + `write`);
     `void delete(int lx, int lz) throws IOException` (надгробие, если в `.mca` есть чанк, иначе тоже надгробие — его уберёт уплотнение);
+    **карантин (Ruling R8):** Paper при любой ошибке чтения пишет «chunk data will be lost» и генерирует чанк
+    заново (`ChunkLoadTask`, 26.3), а потом сохраняет его поверх. Поэтому слот, чьи данные не удалось
+    декодировать (повреждённая запись, нет словаря, ошибка кодека), запоминается, и перед первой перезаписью
+    или удалением такого слота сырые байты записи копируются в
+    `<мир>/strata/quarantine/<type>-r.<x>.<z>-<index>-<epochSec>.rec` (+ `.txt` с причиной), в лог — ERROR,
+    счётчик в `/strata status`. Настройка `on-corrupt-chunk: quarantine` (по умолчанию) или `shutdown`
+    (`Bukkit.shutdown()` при первом недекодируемом чтении);
     `boolean has(int lx, int lz)`; `void flush() throws IOException`; `void close() throws IOException` —
     после записи вызывает `compact(i -> mcaHas(i))`, если `needsCompaction()`; при закрытии в LAZY,
     если все чанки `.mca` перекрыты записями Strata, удаляет `.mca` и его `.mcc`.
   - `config.yml` (значения по умолчанию): `mode: LAZY`, `zstd-level: 3`, `verify-writes: true`,
     `checkpoint-every: 256`, `compaction.garbage-ratio: 0.25`, `compaction.min-garbage-bytes: 262144`,
-    `worlds: ["*"]`, `paper-compatibility: fingerprint`.
+    `worlds: ["*"]`, `paper-compatibility: fingerprint`, `on-corrupt-chunk: quarantine`.
   - `paper-plugin.yml`: `name: Strata`, `main: org.alex_melan.strata.plugin.StrataPlugin`,
     `bootstrapper: org.alex_melan.strata.plugin.StrataBootstrap` (класс появится в Task 12; до него — пустая реализация `PluginBootstrap`),
     `load: STARTUP`, `api-version: '26.1'`, команда `strata` с правом `strata.admin` (что обе версии Paper
@@ -536,6 +543,9 @@ assertThat(decide("26.3", OptionalInt.of(278), FINGERPRINT, false, Optional::emp
 // RegionBridgeTest (@TempDir region dir, Mode via constructor)
 @Test void readIsLazyUntilFirstByte()        // openRead returns stream; decode counter == 0 until read()
 @Test void corruptRecordThrowsNeverNull()    // corrupt body → openRead(...).read() throws IOException
+@Test void undecodableSlotIsQuarantinedBeforeOverwrite() // corrupt slot; read fails; writeEnvelope(same slot) →
+    // quarantine/<type>-r.0.0-<idx>-*.rec equals the original raw record bytes, .txt names the reason; new data readable
+@Test void missingDictionarySlotIsQuarantinedBeforeDelete() // unknown dictId; read fails; delete → quarantined
 @Test void missingDictionaryThrows()         // record references unknown dictId → IOException mentioning dictionary
 @Test void lazyFallsBackToMcaAndStrataWins() // .mca has A,B; openRead(A) == mca bytes; writeEnvelope(A,new); openRead(A)==new;
     // delete(B) → openRead(B)==null; has(B)==false
