@@ -1,0 +1,125 @@
+package org.alex_melan.strata.format.codec;
+
+import com.github.luben.zstd.Zstd;
+import com.github.luben.zstd.ZstdCompressCtx;
+import com.github.luben.zstd.ZstdDictDecompress;
+import com.github.luben.zstd.ZstdException;
+import java.util.Arrays;
+import java.util.Objects;
+import org.alex_melan.strata.format.StrataFormatException;
+import org.jspecify.annotations.Nullable;
+
+/**
+ * Encodes chunk payloads (uncompressed NBT bytes) into {@link EncodedChunk}s and back. Lossless: decoding returns
+ * exactly the bytes that were encoded, or fails with a {@link StrataFormatException}; it never returns partial,
+ * empty or substitute data.
+ *
+ * <p>Zstd frames are written with a content checksum, so a damaged body is always detected on decode instead of
+ * silently yielding different bytes. All methods are stateless and thread-safe.
+ */
+public final class ChunkCodec {
+
+    private ChunkCodec() {}
+
+    /**
+     * Encodes {@code raw[off, off + len)}.
+     *
+     * @param level zstd compression level; ignored when a dictionary is given (the dictionary's digested form is
+     *     built for this level) and for {@link CodecId#RAW}
+     * @param dict dictionary to compress with, or {@code null} for none; ignored for {@link CodecId#RAW}
+     * @throws IndexOutOfBoundsException if the range does not lie within {@code raw}
+     */
+    public static EncodedChunk encode(
+            byte[] raw, int off, int len, CodecId codec, int level, @Nullable ZstdDictionary dict) {
+        Objects.checkFromIndexSize(off, len, raw.length);
+        return switch (codec) {
+            case RAW -> new EncodedChunk(CodecId.RAW, 0, len, Arrays.copyOfRange(raw, off, off + len));
+            case ZSTD -> encodeZstd(raw, off, len, level, dict);
+        };
+    }
+
+    /**
+     * Decodes a chunk back to its original bytes (a fresh array the caller may modify).
+     *
+     * @param dicts supplies the dictionary named by {@code chunk.dictId()}; only consulted when that id is not 0
+     * @throws StrataFormatException if the chunk is malformed or corrupt, the dictionary is unavailable or does not
+     *     match, or the decoded length differs from {@code chunk.rawLength()}
+     */
+    public static byte[] decode(EncodedChunk chunk, DictionaryResolver dicts) throws StrataFormatException {
+        return switch (chunk.codec()) {
+            case RAW -> decodeRaw(chunk);
+            case ZSTD -> decodeZstd(chunk, dicts);
+        };
+    }
+
+    private static EncodedChunk encodeZstd(byte[] raw, int off, int len, int level, @Nullable ZstdDictionary dict) {
+        byte[] buffer = new byte[Math.toIntExact(Zstd.compressBound(len))];
+        int written;
+        try (ZstdCompressCtx ctx = new ZstdCompressCtx()) {
+            ctx.setChecksum(true);
+            if (dict == null) {
+                ctx.setLevel(level);
+            } else {
+                ctx.loadDict(dict.compressor(level));
+            }
+            written = ctx.compressByteArray(buffer, 0, buffer.length, raw, off, len);
+        }
+        return new EncodedChunk(CodecId.ZSTD, dict == null ? 0 : dict.id(), len, Arrays.copyOf(buffer, written));
+    }
+
+    private static byte[] decodeRaw(EncodedChunk chunk) throws StrataFormatException {
+        if (chunk.dictId() != 0) {
+            throw new StrataFormatException(
+                    "Raw chunk must not reference a dictionary (dictionary 0x" + hex(chunk.dictId()) + ")");
+        }
+        if (chunk.body().length != chunk.rawLength()) {
+            throw new StrataFormatException("Raw chunk body has " + chunk.body().length
+                    + " bytes but rawLength is " + chunk.rawLength());
+        }
+        return chunk.body().clone();
+    }
+
+    private static byte[] decodeZstd(EncodedChunk chunk, DictionaryResolver dicts) throws StrataFormatException {
+        byte[] body = chunk.body();
+        int rawLength = chunk.rawLength();
+        int dictId = chunk.dictId();
+
+        ZstdDictDecompress dictionary = null;
+        if (dictId != 0) {
+            ZstdDictionary dict = dicts.resolve(dictId)
+                    .orElseThrow(() -> new StrataFormatException(
+                            "Missing zstd dictionary 0x" + hex(dictId) + " required to decode chunk"));
+            if (dict.id() != dictId) {
+                throw new StrataFormatException("Resolver returned zstd dictionary 0x" + hex(dict.id())
+                        + " where dictionary 0x" + hex(dictId) + " is required");
+            }
+            dictionary = dict.decompressor();
+        }
+
+        // Cheap header check before allocating rawLength bytes: a corrupt length must not cause a huge allocation.
+        long frameSize = Zstd.getFrameContentSize(body, 0, body.length);
+        if (frameSize >= 0 && frameSize != rawLength) {
+            throw new StrataFormatException(
+                    "Zstd frame holds " + frameSize + " bytes but rawLength is " + rawLength);
+        }
+
+        byte[] out = new byte[rawLength];
+        long decoded;
+        try {
+            decoded = dictionary == null
+                    ? Zstd.decompressByteArray(out, 0, rawLength, body, 0, body.length)
+                    : Zstd.decompressFastDict(out, 0, body, 0, body.length, dictionary);
+        } catch (ZstdException e) {
+            throw new StrataFormatException("Zstd decompression failed"
+                    + (dictId != 0 ? " (dictionary 0x" + hex(dictId) + ")" : "") + ": " + e.getMessage(), e);
+        }
+        if (decoded != rawLength) {
+            throw new StrataFormatException("Zstd frame decoded to " + decoded + " bytes but rawLength is " + rawLength);
+        }
+        return out;
+    }
+
+    private static String hex(int value) {
+        return Integer.toHexString(value);
+    }
+}

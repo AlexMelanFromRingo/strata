@@ -1,0 +1,326 @@
+package org.alex_melan.strata.format.codec;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import org.alex_melan.strata.format.StorageType;
+import org.alex_melan.strata.format.StrataFormatException;
+import org.alex_melan.strata.format.testutil.SampleNbt;
+import org.alex_melan.strata.format.testutil.TestDicts;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+
+class ChunkCodecTest {
+
+    private static final DictionaryResolver NO_DICTIONARIES = id -> Optional.empty();
+
+    @Test
+    void zstdWithDictRoundTripsBytesExactly() throws Exception {
+        byte[] raw = SampleNbt.chunkLike(42);
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+
+        EncodedChunk e = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, dict);
+
+        assertThat(e.codec()).isEqualTo(CodecId.ZSTD);
+        assertThat(e.dictId()).isEqualTo(dict.id());
+        assertThat(e.rawLength()).isEqualTo(raw.length);
+        assertThat(ChunkCodec.decode(e, id -> Optional.of(dict))).isEqualTo(raw);
+    }
+
+    @ParameterizedTest
+    @EnumSource(StorageType.class)
+    void zstdWithDictRoundTripsEveryStorageType(StorageType type) throws Exception {
+        ZstdDictionary dict = TestDicts.trained(type);
+        for (int seed = 10_000; seed < 10_005; seed++) {
+            byte[] raw = SampleNbt.forType(type, seed);
+
+            EncodedChunk e = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, dict);
+
+            assertThat(ChunkCodec.decode(e, id -> Optional.of(dict))).isEqualTo(raw);
+        }
+    }
+
+    @Test
+    void dictionaryShrinksHeldOutChunk() {
+        byte[] raw = SampleNbt.chunkLike(10_000); // not in the training set (seeds 0..199)
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+
+        EncodedChunk withDict = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, dict);
+        EncodedChunk withoutDict = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, null);
+
+        assertThat(withDict.body().length).isLessThan(withoutDict.body().length);
+        assertThat(withDict.body().length).isLessThan(raw.length / 2);
+    }
+
+    @Test
+    void zstdWithoutDictUsesDictIdZeroAndRoundTrips() throws Exception {
+        byte[] raw = SampleNbt.chunkLike(7);
+
+        EncodedChunk e = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, null);
+
+        assertThat(e.codec()).isEqualTo(CodecId.ZSTD);
+        assertThat(e.dictId()).isZero();
+        assertThat(e.body().length).isLessThan(raw.length);
+        assertThat(ChunkCodec.decode(e, NO_DICTIONARIES)).isEqualTo(raw);
+    }
+
+    @Test
+    void everyZstdLevelRoundTripsWithAndWithoutDict() throws Exception {
+        byte[] raw = SampleNbt.chunkLike(11);
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+
+        for (int level : new int[] {1, 3, 6, 19}) {
+            EncodedChunk plain = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, level, null);
+            EncodedChunk withDict = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, level, dict);
+
+            assertThat(ChunkCodec.decode(plain, NO_DICTIONARIES)).as("level %d", level).isEqualTo(raw);
+            assertThat(ChunkCodec.decode(withDict, id -> Optional.of(dict))).as("level %d dict", level).isEqualTo(raw);
+        }
+    }
+
+    @Test
+    void encodeCompressesOnlyTheRequestedSlice() throws Exception {
+        byte[] data = SampleNbt.chunkLike(3);
+        byte[] padded = new byte[data.length + 100];
+        Arrays.fill(padded, (byte) 0x77);
+        System.arraycopy(data, 0, padded, 40, data.length);
+
+        for (CodecId codec : CodecId.values()) {
+            EncodedChunk e = ChunkCodec.encode(padded, 40, data.length, codec, 3, null);
+
+            assertThat(e.rawLength()).as("%s", codec).isEqualTo(data.length);
+            assertThat(ChunkCodec.decode(e, NO_DICTIONARIES)).as("%s", codec).isEqualTo(data);
+        }
+    }
+
+    @Test
+    void encodeRejectsSliceOutsideTheArray() {
+        byte[] raw = new byte[10];
+
+        assertThatThrownBy(() -> ChunkCodec.encode(raw, 5, 6, CodecId.RAW, 3, null))
+                .isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> ChunkCodec.encode(raw, -1, 2, CodecId.ZSTD, 3, null))
+                .isInstanceOf(IndexOutOfBoundsException.class);
+    }
+
+    @Test
+    void rawCodecStoresBytesVerbatim() throws Exception {
+        byte[] raw = SampleNbt.chunkLike(1);
+
+        EncodedChunk e = ChunkCodec.encode(raw, 0, raw.length, CodecId.RAW, 3, null);
+
+        assertThat(e.codec()).isEqualTo(CodecId.RAW);
+        assertThat(e.dictId()).isZero();
+        assertThat(e.rawLength()).isEqualTo(raw.length);
+        assertThat(e.body()).isEqualTo(raw);
+        assertThat(e.body()).isNotSameAs(raw);
+        assertThat(ChunkCodec.decode(e, NO_DICTIONARIES)).isEqualTo(raw);
+    }
+
+    @Test
+    void rawCodecIgnoresDictionary() throws Exception {
+        byte[] raw = SampleNbt.chunkLike(2);
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+
+        EncodedChunk e = ChunkCodec.encode(raw, 0, raw.length, CodecId.RAW, 3, dict);
+
+        assertThat(e.dictId()).isZero();
+        assertThat(ChunkCodec.decode(e, NO_DICTIONARIES)).isEqualTo(raw);
+    }
+
+    @Test
+    void zeroLengthPayloadRoundTrips() throws Exception {
+        byte[] raw = new byte[0];
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+
+        for (CodecId codec : CodecId.values()) {
+            EncodedChunk plain = ChunkCodec.encode(raw, 0, 0, codec, 3, null);
+            EncodedChunk withDict = ChunkCodec.encode(raw, 0, 0, codec, 3, dict);
+
+            assertThat(plain.rawLength()).as("%s", codec).isZero();
+            assertThat(ChunkCodec.decode(plain, NO_DICTIONARIES)).as("%s", codec).isEmpty();
+            assertThat(ChunkCodec.decode(withDict, id -> Optional.of(dict))).as("%s dict", codec).isEmpty();
+        }
+    }
+
+    @Test
+    void decodedBytesAreACopyOfRawBody() throws Exception {
+        byte[] raw = {1, 2, 3, 4};
+        EncodedChunk e = ChunkCodec.encode(raw, 0, raw.length, CodecId.RAW, 3, null);
+
+        byte[] decoded = ChunkCodec.decode(e, NO_DICTIONARIES);
+        decoded[0] = 99;
+
+        assertThat(e.body()).containsExactly(1, 2, 3, 4);
+    }
+
+    @Test
+    void missingDictionaryIsAnErrorNotEmpty() {
+        byte[] raw = SampleNbt.chunkLike(42);
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        EncodedChunk e = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, dict);
+
+        assertThatThrownBy(() -> ChunkCodec.decode(e, NO_DICTIONARIES))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("dictionary")
+                .hasMessageContaining(Integer.toHexString(dict.id()));
+    }
+
+    @Test
+    void zstdFrameThatNeedsADictionaryFailsWhenChunkSaysNone() {
+        byte[] raw = SampleNbt.chunkLike(42);
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        EncodedChunk withDict = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, dict);
+        EncodedChunk lying = new EncodedChunk(CodecId.ZSTD, 0, raw.length, withDict.body());
+
+        assertThatThrownBy(() -> ChunkCodec.decode(lying, NO_DICTIONARIES)).isInstanceOf(StrataFormatException.class);
+    }
+
+    @Test
+    void resolverReturningAnotherDictionaryIsAnError() {
+        byte[] raw = SampleNbt.chunkLike(42);
+        ZstdDictionary chunkDict = TestDicts.trained(StorageType.CHUNK);
+        ZstdDictionary otherDict = TestDicts.trained(StorageType.POI);
+        EncodedChunk e = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, chunkDict);
+
+        assertThatThrownBy(() -> ChunkCodec.decode(e, id -> Optional.of(otherDict)))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("dictionary")
+                .hasMessageContaining(Integer.toHexString(chunkDict.id()));
+    }
+
+    @Test
+    void corruptedBodyIsAnError() {
+        byte[] raw = SampleNbt.chunkLike(42);
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        EncodedChunk e = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, dict);
+
+        // Invert one whole byte at a spread of positions: frame header, middle of the data, the checksum at the end.
+        for (int pos : new int[] {0, 3, 4, 5, 9, e.body().length / 3, e.body().length / 2, e.body().length - 1}) {
+            byte[] damaged = e.body().clone();
+            damaged[pos] ^= (byte) 0xFF;
+            EncodedChunk bad = new EncodedChunk(e.codec(), e.dictId(), e.rawLength(), damaged);
+
+            assertThatThrownBy(() -> ChunkCodec.decode(bad, id -> Optional.of(dict)))
+                    .as("inverted body byte %d", pos)
+                    .isInstanceOf(StrataFormatException.class);
+        }
+    }
+
+    @Test
+    void aSingleFlippedBitNeverYieldsDifferentBytes() throws Exception {
+        byte[] raw = SampleNbt.chunkLike(42);
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        EncodedChunk e = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, dict);
+
+        int failures = 0;
+        for (int pos = 0; pos < e.body().length; pos++) {
+            byte[] damaged = e.body().clone();
+            damaged[pos] ^= (byte) (1 << (pos % 8));
+            EncodedChunk bad = new EncodedChunk(e.codec(), e.dictId(), e.rawLength(), damaged);
+            try {
+                // A flip may be harmless (unused or redundant bits), but then the decoded bytes must be intact.
+                assertThat(ChunkCodec.decode(bad, id -> Optional.of(dict))).as("body byte %d", pos).isEqualTo(raw);
+            } catch (StrataFormatException expected) {
+                failures++;
+            }
+        }
+        assertThat(failures).isGreaterThan(e.body().length * 99 / 100);
+    }
+
+    @Test
+    void truncatedBodyIsAnError() {
+        byte[] raw = SampleNbt.chunkLike(42);
+        EncodedChunk e = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, null);
+        EncodedChunk truncated = new EncodedChunk(
+                e.codec(), e.dictId(), e.rawLength(), Arrays.copyOf(e.body(), e.body().length - 7));
+
+        assertThatThrownBy(() -> ChunkCodec.decode(truncated, NO_DICTIONARIES))
+                .isInstanceOf(StrataFormatException.class);
+    }
+
+    @Test
+    void rawLengthMismatchIsAnError() {
+        byte[] raw = SampleNbt.chunkLike(42);
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        EncodedChunk zstd = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, dict);
+        EncodedChunk rawChunk = ChunkCodec.encode(raw, 0, raw.length, CodecId.RAW, 3, null);
+
+        for (int delta : new int[] {1, -1}) {
+            EncodedChunk zstdBad = new EncodedChunk(zstd.codec(), zstd.dictId(), zstd.rawLength() + delta, zstd.body());
+            EncodedChunk rawBad = new EncodedChunk(rawChunk.codec(), 0, rawChunk.rawLength() + delta, rawChunk.body());
+
+            assertThatThrownBy(() -> ChunkCodec.decode(zstdBad, id -> Optional.of(dict)))
+                    .as("zstd rawLength%+d", delta)
+                    .isInstanceOf(StrataFormatException.class)
+                    .hasMessageContaining("rawLength");
+            assertThatThrownBy(() -> ChunkCodec.decode(rawBad, NO_DICTIONARIES))
+                    .as("raw rawLength%+d", delta)
+                    .isInstanceOf(StrataFormatException.class)
+                    .hasMessageContaining("rawLength");
+        }
+    }
+
+    @Test
+    void rawChunkClaimingADictionaryIsAnError() {
+        EncodedChunk bad = new EncodedChunk(CodecId.RAW, 0x1234, 3, new byte[] {1, 2, 3});
+
+        assertThatThrownBy(() -> ChunkCodec.decode(bad, NO_DICTIONARIES)).isInstanceOf(StrataFormatException.class);
+    }
+
+    @Test
+    void dictionaryWithoutAnIdIsRejected() {
+        // Not a zstd dictionary (no magic number), so it has no id and could never be resolved on decode.
+        assertThatThrownBy(() -> new ZstdDictionary(new byte[] {1, 2, 3, 4, 5, 6, 7, 8}))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void dictionaryIsImmutableAndReportsItsId() {
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        byte[] bytes = dict.bytes();
+        byte original = bytes[100];
+        bytes[100] ^= 0x55;
+
+        assertThat(dict.id()).isNotZero();
+        assertThat(dict.bytes()[100]).isEqualTo(original);
+        assertThat(new ZstdDictionary(dict.bytes()).id()).isEqualTo(dict.id());
+    }
+
+    @Test
+    void sharedDictionaryIsSafeAcrossThreads() throws Exception {
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        int threads = 8;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            List<Future<Boolean>> results = new ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                int base = 20_000 + t * 100;
+                results.add(pool.submit(() -> {
+                    for (int i = 0; i < 25; i++) {
+                        byte[] raw = SampleNbt.chunkLike(base + i);
+                        int level = 1 + i % 4;
+                        EncodedChunk e = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, level, dict);
+                        if (!Arrays.equals(raw, ChunkCodec.decode(e, id -> Optional.of(dict)))) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }));
+            }
+            for (Future<Boolean> result : results) {
+                assertThat(result.get()).isTrue();
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+}
