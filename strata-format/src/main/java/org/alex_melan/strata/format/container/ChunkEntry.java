@@ -11,9 +11,9 @@ import org.jspecify.annotations.Nullable;
  *   <li><b>chunk</b> ({@code !tombstone && !corrupted}): a readable chunk; every field is meaningful;
  *   <li><b>tombstone</b>: the chunk was deleted; {@code codec} is null, {@code dictId} and {@code rawLength} are 0,
  *       {@code bodyLength} is 0 (as written by {@link RegionContainer}), {@code timestamp} is the deletion time;
- *   <li><b>corrupted</b>: the latest record of this slot exists but fails its checksum (or names an unknown codec).
- *       Its header cannot be trusted, so only {@code index}, {@code offset} and {@code bodyLength} are meaningful;
- *       {@code codec} is null and {@code dictId}, {@code rawLength} and {@code timestamp} are 0. Reading it throws
+ *   <li><b>corrupted</b>: the latest record of this slot exists, with a valid header, but its body fails its checksum
+ *       (or the record names an unknown codec). Only {@code index}, {@code offset} and {@code bodyLength} are
+ *       reported; {@code codec} is null and {@code dictId}, {@code rawLength} and {@code timestamp} are 0. Reading it throws
  *       {@link org.alex_melan.strata.format.StrataFormatException}; it is never "no chunk" and counts as present.
  *       A later write or delete of the slot replaces it.
  * </ul>
@@ -23,7 +23,7 @@ import org.jspecify.annotations.Nullable;
  * @param codec the codec of the stored body; null for tombstones and corrupted entries
  * @param dictId the zstd dictionary id (0 for none)
  * @param rawLength length of the decoded payload in bytes
- * @param offset position of the record (its 28-byte header) from the start of the file
+ * @param offset position of the record (its 32-byte header) from the start of the file
  * @param bodyLength length of the stored body in bytes
  * @param timestamp seconds since the epoch, as given to {@code write}/{@code delete}
  * @param corrupted whether the latest record is unreadable (see above)

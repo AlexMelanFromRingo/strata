@@ -25,6 +25,7 @@ import org.junit.jupiter.api.io.TempDir;
 class RegionContainerTest {
 
     private static final ContainerOptions OPTS = ContainerOptions.DEFAULT;
+    private static final int RECORD_HEADER = 32;
 
     static EncodedChunk randomChunk(long seed, int bodyLength) {
         byte[] body = new byte[bodyLength];
@@ -99,12 +100,12 @@ class RegionContainerTest {
             region.write(4, 5, v1, 10);
             region.write(4, 5, v2, 20);
             assertThat(region.read(4, 5)).isEqualTo(v2);
-            assertThat(region.garbageBytes()).isEqualTo(28 + 300);
+            assertThat(region.garbageBytes()).isEqualTo(RECORD_HEADER + 300);
         }
         try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
             assertThat(region.read(4, 5)).isEqualTo(v2);
             assertThat(region.entry(4, 5).orElseThrow().timestamp()).isEqualTo(20);
-            assertThat(region.garbageBytes()).isEqualTo(28 + 300);
+            assertThat(region.garbageBytes()).isEqualTo(RECORD_HEADER + 300);
         }
     }
 
@@ -229,7 +230,7 @@ class RegionContainerTest {
         }
         try (RegionContainer region = RegionContainer.open(file, 5, 6, OPTS)) {
             assertThat(region.read(1, 2)).isEqualTo(chunk);
-            assertThat(Files.size(file)).isEqualTo(64 + 28 + 100);
+            assertThat(Files.size(file)).isEqualTo(64 + RECORD_HEADER + 100);
         }
 
         Path junk = dir.resolve("junk.strata");
@@ -257,7 +258,7 @@ class RegionContainerTest {
 
         try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
             assertThat(region.read(0, 0)).isEqualTo(a);
-            assertThat(region.garbageBytes()).isEqualTo(28 + 50);
+            assertThat(region.garbageBytes()).isEqualTo(RECORD_HEADER + 50);
             region.write(1, 0, b, 1);
         }
         try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {

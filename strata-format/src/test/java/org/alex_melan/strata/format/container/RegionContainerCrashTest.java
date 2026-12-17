@@ -19,7 +19,7 @@ class RegionContainerCrashTest {
 
     private static final ContainerOptions OPTS = ContainerOptions.DEFAULT;
     private static final int HEADER = 64;
-    private static final int RECORD_HEADER = 28;
+    private static final int RECORD_HEADER = 32;
 
     // Local coordinates of the two chunks used throughout.
     private static final int AX = 3;
@@ -107,7 +107,7 @@ class RegionContainerCrashTest {
             region.write(BX, BZ, b1, 1);
             assertThat(region.fileBytes()).isEqualTo(before);
 
-            // Torn after 178 of 228 bytes: longer than A(v3)'s record, so leftovers would show if not cut off.
+            // Torn after 182 of 232 bytes: longer than A(v3)'s record, so leftovers would show if not cut off.
             fs.failNextWriteAfter(RECORD_HEADER + 150);
             assertThatThrownBy(() -> region.write(AX, AZ, a2, 2)).isInstanceOf(IOException.class);
             assertThat(Files.size(file)).isEqualTo(before + RECORD_HEADER + 150); // the torn bytes really are there
@@ -165,7 +165,7 @@ class RegionContainerCrashTest {
             region.write(BX, BZ, b, 3);
         }
         long a2Offset = HEADER + RECORD_HEADER + 150;
-        flipByte(file, a2Offset + 10); // A(v2)'s dictId field: covered by the CRC, structure intact
+        flipByte(file, a2Offset + RECORD_HEADER + 10); // A(v2)'s body: header intact, body checksum fails
 
         try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
             // Never silently roll back to v1: the latest version exists and is unreadable.
@@ -211,11 +211,145 @@ class RegionContainerCrashTest {
         }
     }
 
+    // --- Regressions from the task review (probes P1..P4, ruling R6) ---
+
+    @Test
+    void damagedBodyLengthCannotSkipAnIntactRecord(@TempDir Path dir) throws IOException { // P1
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
+            region.write(0, 0, randomChunk(1, 100), 1);
+            region.write(1, 0, randomChunk(2, 100), 1); // M
+            region.write(2, 0, randomChunk(3, 256 - RECORD_HEADER), 1); // S: a 256-byte record, the only version
+            region.write(3, 0, randomChunk(4, 50), 1);
+        }
+        long m = HEADER + RECORD_HEADER + 100;
+        flipBits(file, m + 22, 0x01); // M's bodyLength 100 -> 356: would end exactly where the record after S starts
+        byte[] before = Files.readAllBytes(file);
+
+        assertThatThrownBy(() -> RegionContainer.open(file, 0, 0, OPTS))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("intact record");
+        assertThat(Files.readAllBytes(file)).isEqualTo(before);
+    }
+
+    @Test
+    void damagedBodyLengthCannotSkipATombstone(@TempDir Path dir) throws IOException { // P2
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
+            region.write(0, 0, randomChunk(1, 100), 1);
+            region.write(1, 0, randomChunk(2, 100), 1); // M
+            region.delete(0, 0, 2); // a body-less record right after M
+            region.write(2, 0, randomChunk(3, 50), 1);
+        }
+        long m = HEADER + RECORD_HEADER + 100;
+        setByte(file, m + 23, 100 + RECORD_HEADER); // M's bodyLength now spans the tombstone too
+        byte[] before = Files.readAllBytes(file);
+
+        assertThatThrownBy(() -> RegionContainer.open(file, 0, 0, OPTS))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("intact record");
+        assertThat(Files.readAllBytes(file)).isEqualTo(before);
+    }
+
+    @Test
+    void damagedBodyFollowedByATornAppendIsCorruptNotRolledBack(@TempDir Path dir) throws IOException { // P3
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        EncodedChunk x = randomChunk(1, 100);
+        EncodedChunk healed = randomChunk(3, 80);
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
+            region.write(5, 0, x, 1); // X: the only version, acknowledged
+            region.write(6, 0, randomChunk(2, 100), 1); // Y: about to be torn
+        }
+        long y = HEADER + RECORD_HEADER + 100;
+        try (FileChannel ch = FileChannel.open(file, StandardOpenOption.WRITE)) {
+            ch.truncate(y + RECORD_HEADER + 50); // Y's header is complete, its body is not
+        }
+        flipByte(file, HEADER + RECORD_HEADER + 10); // bit rot in X's body
+
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
+            // A later append had started, so X was complete: its damage is corruption, not a torn append.
+            assertThatThrownBy(() -> region.read(5, 0)).isInstanceOf(StrataFormatException.class);
+            assertThat(region.entry(5, 0).orElseThrow().corrupted()).isTrue();
+            assertThat(region.read(6, 0)).isNull(); // the torn append never happened
+            assertThat(region.fileBytes()).isEqualTo(y);
+            region.write(7, 0, randomChunk(4, 10), 2);
+        }
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
+            assertThatThrownBy(() -> region.read(5, 0)).isInstanceOf(StrataFormatException.class);
+            region.write(5, 0, healed, 3);
+        }
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
+            assertThat(region.read(5, 0)).isEqualTo(healed);
+            assertThat(region.presentIndexes()).containsExactly(5, 7);
+        }
+    }
+
+    @Test
+    void damagedIndexFieldCannotMoveARecordToAnotherSlot(@TempDir Path dir) throws IOException { // P4
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
+            region.write(7, 0, randomChunk(1, 100), 1);
+            region.write(8, 0, randomChunk(2, 100), 1);
+        }
+        flipBits(file, HEADER + 7, 0x01); // index 7 -> 6
+        byte[] before = Files.readAllBytes(file);
+
+        assertThatThrownBy(() -> RegionContainer.open(file, 0, 0, OPTS))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("intact record");
+        assertThat(Files.readAllBytes(file)).isEqualTo(before);
+    }
+
+    @Test
+    void damagedBodyThenDamagedHeaderInFrontOfIntactRecordsRefusesToOpen(@TempDir Path dir) throws IOException {
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
+            region.write(1, 0, randomChunk(1, 100), 1); // X
+            region.write(2, 0, randomChunk(2, 100), 1); // Y
+            region.write(3, 0, randomChunk(3, 100), 1); // Z, intact
+        }
+        long y = HEADER + RECORD_HEADER + 100;
+        flipByte(file, HEADER + RECORD_HEADER + 10); // X's body
+        flipByte(file, y + 1); // Y's magic: X is not followed by a valid header
+        byte[] before = Files.readAllBytes(file);
+
+        assertThatThrownBy(() -> RegionContainer.open(file, 0, 0, OPTS))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("intact record");
+        assertThat(Files.readAllBytes(file)).isEqualTo(before);
+    }
+
+    @Test
+    void damagedHeaderOfTheLastRecordIsATornTail(@TempDir Path dir) throws IOException {
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        EncodedChunk a1 = randomChunk(1, 100);
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
+            region.write(AX, AZ, a1, 1);
+            region.write(AX, AZ, randomChunk(2, 100), 2);
+        }
+        flipBits(file, HEADER + RECORD_HEADER + 100 + 7, 0x01); // last record's index: nothing intact after it
+
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
+            assertThat(region.read(AX, AZ)).isEqualTo(a1);
+            assertThat(region.fileBytes()).isEqualTo(HEADER + RECORD_HEADER + 100);
+        }
+    }
+
     static void flipByte(Path file, long position) throws IOException {
+        flipBits(file, position, 0xFF);
+    }
+
+    static void setByte(Path file, long position, int value) throws IOException {
+        try (FileChannel ch = FileChannel.open(file, StandardOpenOption.WRITE)) {
+            ch.write(ByteBuffer.wrap(new byte[] {(byte) value}), position);
+        }
+    }
+
+    static void flipBits(Path file, long position, int mask) throws IOException {
         try (FileChannel ch = FileChannel.open(file, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
             ByteBuffer one = ByteBuffer.allocate(1);
             ch.read(one, position);
-            one.put(0, (byte) (one.get(0) ^ 0xFF));
+            one.put(0, (byte) (one.get(0) ^ mask));
             ch.write(one.clear(), position);
         }
     }

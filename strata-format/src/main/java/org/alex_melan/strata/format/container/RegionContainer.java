@@ -50,38 +50,45 @@ import org.jspecify.annotations.Nullable;
  * header this container would write (a crash while the file was being created); it is rewritten by the first write.
  * The header's {@code checkpointOffset} is not used yet: this version always scans the whole file.
  *
- * <p>Then every record is scanned from offset 64. At position {@code p}, with {@code next = p + 28 + bodyLength}:
+ * <p>Then every record is scanned from offset 64 (rules of controller ruling R6). A record header is <em>valid</em> if
+ * all 32 bytes are in the file and its header checksum, magic, type, index (0..1023, or 0xFFFF for CHECKPOINT) and body
+ * length are right; only then are its fields trusted. A record is <em>intact</em> if its header is valid, its body
+ * lies entirely in the file and the body matches {@code bodyCrc}. At position {@code p}, with
+ * {@code next = p + 32 + bodyLength}:
  *
  * <ol>
  *   <li>{@code p} is the end of the file: the scan is complete.
- *   <li>The header is <em>unparseable</em>: fewer than 28 bytes remain, the magic is wrong, the type is unknown, the
- *       index does not fit the type, or the body would end past the end of the file. Its length cannot be trusted, so
- *       nothing after {@code p} can be located: {@code p} starts the <em>tail</em>.
- *   <li>The checksum (header bytes 0..24 and the body) matches: the record is applied and the scan goes on at
- *       {@code next}. A chunk record whose codec id is unknown is applied as a corrupted entry. CHECKPOINT records are
- *       stepped over.
- *   <li>The checksum fails, {@code next} is before the end of the file and a parseable header (rule 2) starts exactly
- *       at {@code next}: this is a <em>corrupt record in the middle</em>. It becomes the latest record of its slot,
- *       marked {@link ChunkEntry#corrupted() corrupted}, so {@link #read} throws for that slot (it never falls back to
- *       an older version and never reports "no chunk") until a later write or delete replaces it. The scan goes on at
- *       {@code next}.
- *   <li>The checksum fails and the record reaches the end of the file or is not followed by a parseable header:
- *       {@code p} starts the tail.
+ *   <li><b>(a)</b> The header is not valid. Its length and slot cannot be trusted, so nothing after {@code p} can be
+ *       located. If an intact record starts at any byte after {@code p}, the bytes at {@code p} are corruption in front
+ *       of real data, and cutting them off would lose chunks: {@link #open} throws {@link StrataFormatException} and
+ *       leaves the file untouched. Otherwise {@code p} starts the <em>tail</em>.
+ *   <li><b>(b)</b> The header is valid but the body runs past the end of the file: a torn append. {@code p} starts the
+ *       tail.
+ *   <li>The record is intact: it is applied and the scan goes on at {@code next}. A chunk record whose codec id is
+ *       unknown is applied as a corrupted entry. CHECKPOINT records are stepped over.
+ *   <li><b>(c)</b> The header is valid and the body complete, but the body checksum fails.
+ *       <ul>
+ *         <li>If a valid header starts exactly at {@code next} (a later append began, so this record had been written
+ *             completely), it is a <em>corrupt record in the middle</em>. It becomes the latest record of its trusted
+ *             slot, marked {@link ChunkEntry#corrupted() corrupted}: {@link #read} throws for that slot (never falling
+ *             back to an older version, never reporting "no chunk") until a later write or delete replaces it. The
+ *             scan goes on at {@code next}.
+ *         <li>Otherwise the record may be the last append, whose blocks can read back wrong (as zeros) after a crash:
+ *             if an intact record starts at or after {@code next}, {@link #open} throws as in (a); otherwise {@code p}
+ *             starts the tail, and the unacknowledged write is lost.
+ *       </ul>
  * </ol>
  *
- * <p>The tail is what a torn append leaves behind. It is ignored, so each slot it touched keeps its previous version,
- * and it is physically truncated just before the next append. One exception: if an <em>intact</em> record (a parseable
- * header whose checksum matches the body) starts at any byte after {@code p}, the bytes at {@code p} are corruption in
- * front of real data rather than a torn append; cutting them off would lose chunks, so {@link #open} throws
- * {@link StrataFormatException} and leaves the file untouched.
+ * <p>The tail is ignored, so each slot it touched keeps its previous version, and it is physically truncated just
+ * before the next append.
  *
- * <p>Limits of what a log without redundancy can tell: a corrupt record's header fields are untrusted, so a damaged
- * index field marks the wrong slot as corrupted (the real slot keeps its previous version); and damage to the last
- * record of the file looks exactly like a torn append, so that slot falls back to its previous version.
+ * <p>Consequences: damage to the last record of the file looks exactly like a torn append, so that slot falls back to
+ * its previous version. Damage to a header in the middle of the file makes the region refuse to open until it is
+ * repaired, rather than skipping or misattributing records.
  *
  * <h2>Reading</h2>
  *
- * <p>{@link #read} re-reads the record and verifies its header and checksum every time. Anything wrong is a
+ * <p>{@link #read} re-reads the record and verifies its header and both checksums every time. Anything wrong is a
  * {@link StrataFormatException}; {@code null} means only "never written" or "deleted".
  *
  * <h2>Threads</h2>
@@ -100,8 +107,15 @@ public final class RegionContainer implements AutoCloseable {
     private static final int SCAN_BUFFER_BYTES = 64 * 1024;
     private static final byte[] NO_BODY = new byte[0];
 
-    /** The latest record of a slot: its public view, its stored checksum and, if unreadable, why. */
-    private record Slot(ChunkEntry entry, int crc, @Nullable String damage) {}
+    /** The latest record of a slot: its public view, its stored checksums and, if unreadable, why. */
+    private record Slot(ChunkEntry entry, int headerCrc, int bodyCrc, @Nullable String damage) {
+
+        /** The slot of a record this container has just written. */
+        static Slot written(ChunkEntry entry, byte[] header) {
+            RecordHeader h = Objects.requireNonNull(RecordCodec.decodeRecordHeader(header), "own header is valid");
+            return new Slot(entry, h.headerCrc(), h.bodyCrc(), null);
+        }
+    }
 
     private final Path file;
     private final int regionX;
@@ -199,17 +213,20 @@ public final class RegionContainer implements AutoCloseable {
             throw corruptChunk(localX, localZ, entry, "the record extends past the end of the file");
         }
         RecordHeader h = RecordCodec.decodeRecordHeader(header);
-        if (h == null
-                || h.type() != RecordType.CHUNK
+        if (h == null) {
+            throw corruptChunk(localX, localZ, entry, "header checksum mismatch");
+        }
+        if (h.type() != RecordType.CHUNK
                 || h.index() != index
                 || h.bodyLength() != entry.bodyLength()
-                || h.crc() != slot.crc()) {
-            throw corruptChunk(localX, localZ, entry, "the record header changed on disk");
+                || h.headerCrc() != slot.headerCrc()
+                || h.bodyCrc() != slot.bodyCrc()) {
+            throw corruptChunk(localX, localZ, entry, "the record changed on disk since the file was opened");
         }
-        CRC32C crc = RecordCodec.newRecordCrc(header);
+        CRC32C crc = new CRC32C();
         crc.update(body);
-        if ((int) crc.getValue() != h.crc()) {
-            throw corruptChunk(localX, localZ, entry, "checksum mismatch");
+        if ((int) crc.getValue() != h.bodyCrc()) {
+            throw corruptChunk(localX, localZ, entry, "body checksum mismatch");
         }
         return new EncodedChunk(entry.codec(), entry.dictId(), entry.rawLength(), body);
     }
@@ -225,7 +242,7 @@ public final class RegionContainer implements AutoCloseable {
         long offset = append(header, body);
         ChunkEntry entry = new ChunkEntry(
                 index, false, chunk.codec(), chunk.dictId(), chunk.rawLength(), offset, body.length, timestampSec, false);
-        replace(index, new Slot(entry, RecordCodec.storedCrc(header), null));
+        replace(index, Slot.written(entry, header));
     }
 
     /** Appends a tombstone: the slot reads as deleted from now on. On failure the previous version stays current. */
@@ -235,7 +252,7 @@ public final class RegionContainer implements AutoCloseable {
         byte[] header = RecordCodec.encodeRecordHeader(RecordType.TOMBSTONE, 0, index, 0, timestampSec, 0, NO_BODY);
         long offset = append(header, NO_BODY);
         ChunkEntry entry = new ChunkEntry(index, true, null, 0, 0, offset, 0, timestampSec, false);
-        replace(index, new Slot(entry, RecordCodec.storedCrc(header), null));
+        replace(index, Slot.written(entry, header));
     }
 
     /** Forces every completed write to disk. */
@@ -335,17 +352,21 @@ public final class RegionContainer implements AutoCloseable {
         byte[] buffer = new byte[SCAN_BUFFER_BYTES];
         long pos = FILE_HEADER_BYTES;
         while (pos < size) {
-            RecordHeader h = readParseableHeader(ch, pos, size, header);
-            if (h == null) {
-                return startTail(ch, pos, size, buffer);
+            RecordHeader h = readValidHeader(ch, pos, size, header);
+            if (h == null) { // (a): untrusted header
+                return startTail(ch, pos, pos + 1, size, buffer);
             }
             long next = pos + h.recordBytes();
-            if (checksumMatches(ch, pos, h, header, buffer)) {
+            if (next > size) { // (b): torn append
+                tailPending = true;
+                return pos;
+            }
+            if (bodyMatches(ch, pos, h, buffer)) {
                 apply(h, pos);
-            } else if (next < size && readParseableHeader(ch, next, size, header) != null) {
-                applyCorrupt(h, pos, "checksum mismatch");
-            } else {
-                return startTail(ch, pos, size, buffer);
+            } else if (readValidHeader(ch, next, size, header) != null) { // (c), a later append follows
+                applyCorrupt(h, pos, "body checksum mismatch");
+            } else { // (c), possibly the torn last append
+                return startTail(ch, pos, next, size, buffer);
             }
             pos = next;
         }
@@ -368,32 +389,36 @@ public final class RegionContainer implements AutoCloseable {
                 }
                 ChunkEntry entry = new ChunkEntry(h.index(), false, codec, h.dictId(), h.rawLength(), offset,
                         (int) h.bodyLength(), h.timestamp(), false);
-                replace(h.index(), new Slot(entry, h.crc(), null));
+                replace(h.index(), new Slot(entry, h.headerCrc(), h.bodyCrc(), null));
             }
             case TOMBSTONE -> {
                 ChunkEntry entry = new ChunkEntry(
                         h.index(), true, null, 0, 0, offset, (int) h.bodyLength(), h.timestamp(), false);
-                replace(h.index(), new Slot(entry, h.crc(), null));
+                replace(h.index(), new Slot(entry, h.headerCrc(), h.bodyCrc(), null));
             }
             // Checkpoints only speed up opening; a full scan does not need them.
             case CHECKPOINT -> garbage += h.recordBytes();
         }
     }
 
+    /** Records a corrupt record at its slot; its header is valid, so the slot and length are trusted. */
     private void applyCorrupt(RecordHeader h, long offset, String damage) {
         if (h.type() == RecordType.CHECKPOINT) {
             garbage += h.recordBytes(); // belongs to no slot
             return;
         }
         ChunkEntry entry = new ChunkEntry(h.index(), false, null, 0, 0, offset, (int) h.bodyLength(), 0, true);
-        replace(h.index(), new Slot(entry, h.crc(), damage));
+        replace(h.index(), new Slot(entry, h.headerCrc(), h.bodyCrc(), damage));
     }
 
-    /** The tail starts at {@code pos}, unless intact records follow it: then cutting it off would lose data. */
-    private long startTail(FileChannel ch, long pos, long size, byte[] buffer) throws IOException {
-        long intact = findIntactRecord(ch, pos + 1, size, buffer);
+    /**
+     * The tail starts at {@code pos}, unless an intact record starts at or after {@code searchFrom}: then the bytes at
+     * {@code pos} are corruption in front of real data, and cutting them off would lose it.
+     */
+    private long startTail(FileChannel ch, long pos, long searchFrom, long size, byte[] buffer) throws IOException {
+        long intact = findIntactRecord(ch, searchFrom, size, buffer);
         if (intact >= 0) {
-            throw new StrataFormatException(file + ": unreadable record at offset " + pos
+            throw new StrataFormatException(file + ": damaged record at offset " + pos
                     + " is followed by an intact record at offset " + intact
                     + "; refusing to discard the records after it (the file was not modified)");
         }
@@ -415,8 +440,8 @@ public final class RegionContainer implements AutoCloseable {
                     continue;
                 }
                 long candidate = base + i;
-                RecordHeader h = readParseableHeader(ch, candidate, size, header);
-                if (h != null && checksumMatches(ch, candidate, h, header, buffer)) {
+                RecordHeader h = readValidHeader(ch, candidate, size, header);
+                if (h != null && candidate + h.recordBytes() <= size && bodyMatches(ch, candidate, h, buffer)) {
                     return candidate;
                 }
             }
@@ -428,24 +453,19 @@ public final class RegionContainer implements AutoCloseable {
         return -1;
     }
 
-    /** The header at {@code pos} if it is parseable and its body fits the file, else null. Fills {@code dst}. */
-    private static @Nullable RecordHeader readParseableHeader(FileChannel ch, long pos, long size, byte[] dst)
+    /** The header at {@code pos} if all of it is in the file and it is valid, else null. Fills {@code dst}. */
+    private static @Nullable RecordHeader readValidHeader(FileChannel ch, long pos, long size, byte[] dst)
             throws IOException {
         if (size - pos < RECORD_HEADER_BYTES) {
             return null;
         }
         readFully(ch, ByteBuffer.wrap(dst), pos);
-        RecordHeader h = RecordCodec.decodeRecordHeader(dst);
-        if (h == null || h.bodyLength() > size - pos - RECORD_HEADER_BYTES) {
-            return null;
-        }
-        return h;
+        return RecordCodec.decodeRecordHeader(dst);
     }
 
-    /** Streams the body of the record at {@code pos} through its checksum; {@code header} holds its header bytes. */
-    private static boolean checksumMatches(FileChannel ch, long pos, RecordHeader h, byte[] header, byte[] buffer)
-            throws IOException {
-        CRC32C crc = RecordCodec.newRecordCrc(header);
+    /** Streams the body of the record at {@code pos}, which must lie in the file, through {@code bodyCrc}. */
+    private static boolean bodyMatches(FileChannel ch, long pos, RecordHeader h, byte[] buffer) throws IOException {
+        CRC32C crc = new CRC32C();
         long bodyPos = pos + RECORD_HEADER_BYTES;
         long remaining = h.bodyLength();
         while (remaining > 0) {
@@ -455,7 +475,7 @@ public final class RegionContainer implements AutoCloseable {
             bodyPos += n;
             remaining -= n;
         }
-        return (int) crc.getValue() == h.crc();
+        return (int) crc.getValue() == h.bodyCrc();
     }
 
     // --- Writing -------------------------------------------------------------------------------------------------

@@ -8,7 +8,7 @@ import org.alex_melan.strata.format.StrataFormatException;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Byte layout of a region file, format version 1: the 64-byte file header and the 28-byte record header, with their
+ * Byte layout of a region file, format version 1: the 64-byte file header and the 32-byte record header, with their
  * CRC32C checksums. Big-endian throughout. Pure functions over arrays; all I/O is in {@link RegionContainer}.
  *
  * <pre>
@@ -19,22 +19,26 @@ import org.jspecify.annotations.Nullable;
  *   [20..28) u64 checkpointOffset (0 = no checkpoint)
  *   [28..60) zeros (reserved)             [60..64) u32 crc32c(bytes 0..60)
  *
- * Records follow from offset 64, back to back, unaligned. Record header, 28 bytes:
+ * Records follow from offset 64, back to back, unaligned. Record header, 32 bytes:
  *   [0..4)   u32 magic 0x53524331 ("SRC1")
  *   [4]      u8 type (1 = CHUNK, 2 = TOMBSTONE, 3 = CHECKPOINT)
  *   [5]      u8 codec
  *   [6..8)   u16 index (0..1023; 0xFFFF for CHECKPOINT)
  *   [8..12)  u32 dictId                   [12..16) u32 timestamp
  *   [16..20) u32 rawLength                [20..24) u32 bodyLength
- *   [24..28) u32 crc32c(header bytes 0..24, then the body)
+ *   [24..28) u32 headerCrc = crc32c(header bytes 0..24)
+ *   [28..32) u32 bodyCrc = crc32c(body)
  * followed by the body (bodyLength bytes).
  * </pre>
+ *
+ * <p>The header has its own checksum so that a damaged {@code bodyLength} or {@code index} is detected before it is
+ * used: with one checksum over header and body, a corrupt record's length and slot could not be trusted.
  */
 final class RecordCodec {
 
     static final int FORMAT_VERSION = 1;
     static final int FILE_HEADER_BYTES = 64;
-    static final int RECORD_HEADER_BYTES = 28;
+    static final int RECORD_HEADER_BYTES = 32;
     static final int RECORD_MAGIC = 0x53524331;
     /** Chunk slots in a region: 32 × 32. */
     static final int CHUNKS = 1024;
@@ -45,7 +49,8 @@ final class RecordCodec {
 
     private static final byte[] FILE_MAGIC = "STRATA\r\n".getBytes(StandardCharsets.US_ASCII);
     private static final int FILE_CRC_OFFSET = 60;
-    private static final int RECORD_CRC_OFFSET = 24;
+    private static final int HEADER_CRC_OFFSET = 24;
+    private static final int BODY_CRC_OFFSET = 28;
 
     private RecordCodec() {}
 
@@ -75,15 +80,24 @@ final class RecordCodec {
     record FileHeader(int regionX, int regionZ, long checkpointOffset) {}
 
     /**
-     * A record header whose structure is plausible: valid magic, a known type and an index that fits the type. Its
-     * checksum has not been verified yet, so none of the fields can be trusted until it is.
+     * A valid record header: its header checksum matches, the magic is right, the type is known, the index fits the
+     * type and the body length is at most {@link #MAX_BODY_BYTES}. Its fields can be trusted; the body is not checked.
      *
      * @param codec the raw codec byte, unvalidated
      * @param bodyLength u32 body length, 0..{@link #MAX_BODY_BYTES}
-     * @param crc the stored checksum
+     * @param headerCrc the stored checksum of header bytes 0..24
+     * @param bodyCrc the stored checksum of the body (bytes 28..32 are not covered by {@code headerCrc})
      */
     record RecordHeader(
-            RecordType type, int codec, int index, int dictId, int timestamp, int rawLength, long bodyLength, int crc) {
+            RecordType type,
+            int codec,
+            int index,
+            int dictId,
+            int timestamp,
+            int rawLength,
+            long bodyLength,
+            int headerCrc,
+            int bodyCrc) {
 
         long recordBytes() {
             return RECORD_HEADER_BYTES + bodyLength;
@@ -136,7 +150,7 @@ final class RecordCodec {
     }
 
     /**
-     * The 28-byte header of a record with the given fields and body, checksum included.
+     * The 32-byte header of a record with the given fields and body, both checksums included.
      *
      * @throws IllegalArgumentException if a field does not fit its slot
      */
@@ -160,22 +174,23 @@ final class RecordCodec {
                 .putInt(timestamp)
                 .putInt(rawLength)
                 .putInt(body.length);
-        CRC32C crc = newRecordCrc(header.array());
-        crc.update(body);
-        header.putInt(RECORD_CRC_OFFSET, (int) crc.getValue());
+        header.putInt(crc(header.array(), HEADER_CRC_OFFSET));
+        CRC32C bodyCrc = new CRC32C();
+        bodyCrc.update(body);
+        header.putInt((int) bodyCrc.getValue());
         return header.array();
     }
 
     /**
-     * Decodes a record header if its structure is plausible, else returns null: wrong magic, unknown type, an index
-     * outside 0..1023 (or other than 0xFFFF for CHECKPOINT), or a body length over {@link #MAX_BODY_BYTES}. Whether
-     * the body fits the file is for the caller to check. The checksum is not verified here.
+     * Decodes a record header if it is valid, else returns null: wrong magic, header checksum mismatch, unknown type,
+     * an index outside 0..1023 (or other than 0xFFFF for CHECKPOINT), or a body length over {@link #MAX_BODY_BYTES}.
+     * Whether the body fits the file, and whether it matches {@code bodyCrc}, is for the caller to check.
      *
-     * @param header 28 bytes
+     * @param header 32 bytes
      */
     static @Nullable RecordHeader decodeRecordHeader(byte[] header) {
         ByteBuffer in = ByteBuffer.wrap(header, 0, RECORD_HEADER_BYTES);
-        if (in.getInt(0) != RECORD_MAGIC) {
+        if (in.getInt(0) != RECORD_MAGIC || in.getInt(HEADER_CRC_OFFSET) != crc(header, HEADER_CRC_OFFSET)) {
             return null;
         }
         RecordType type = RecordType.of(Byte.toUnsignedInt(in.get(4)));
@@ -198,19 +213,8 @@ final class RecordCodec {
                 in.getInt(12),
                 in.getInt(16),
                 bodyLength,
-                in.getInt(RECORD_CRC_OFFSET));
-    }
-
-    /** The checksum stored in an encoded record header. */
-    static int storedCrc(byte[] header) {
-        return ByteBuffer.wrap(header).getInt(RECORD_CRC_OFFSET);
-    }
-
-    /** A CRC32C primed with the checksummed part of a record header; feed it the body, then compare. */
-    static CRC32C newRecordCrc(byte[] header) {
-        CRC32C crc = new CRC32C();
-        crc.update(header, 0, RECORD_CRC_OFFSET);
-        return crc;
+                in.getInt(HEADER_CRC_OFFSET),
+                in.getInt(BODY_CRC_OFFSET));
     }
 
     private static int crc(byte[] bytes, int length) {
