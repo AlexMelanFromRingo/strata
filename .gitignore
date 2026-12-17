@@ -18,3 +18,6 @@ corpus/
 
 # Tooling state
 .remember/
+
+# Subagent-driven development workspace
+.superpowers/
