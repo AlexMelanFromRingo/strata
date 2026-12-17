@@ -1,0 +1,38 @@
+plugins {
+    id("com.gradleup.shadow")
+}
+
+// Adapter jars (compiled against different Paper dev bundles) that are bundled into the plugin jar.
+// The adapters depend on this project through compileOnly, so this separate configuration is what
+// keeps the project graph free of cycles.
+val adapters = configurations.create("adapters") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+}
+
+dependencies {
+    compileOnly("io.papermc.paper:paper-api:26.1.2.build.74-stable")
+    // Provided by Paper at runtime
+    compileOnly("at.yawk.lz4:lz4-java:1.10.1")
+
+    // strata-format brings zstd-jni transitively (api); it is shaded in as-is, without relocation
+    implementation(project(":strata-format"))
+
+    // Explicit configuration: paperweight also publishes a "reobf" variant, which we do not want
+    // (Paper 26.x ships Mojang-mapped, so the plain jar is the final artifact).
+    adapters(project(path = ":strata-paper-v26_1_2", configuration = "runtimeElements")) { isTransitive = false }
+    adapters(project(path = ":strata-paper-v26_3", configuration = "runtimeElements")) { isTransitive = false }
+}
+
+// shadowJar is the only deliverable; a plain jar next to it would only invite shipping the wrong one
+tasks.jar {
+    enabled = false
+}
+
+tasks.shadowJar {
+    // strata-<version>.jar (no "-all" classifier)
+    archiveBaseName = "strata"
+    archiveClassifier = ""
+    // Replaces the default (runtimeClasspath only): keep it and add the adapter jars
+    configurations = listOf(project.configurations.runtimeClasspath.get(), adapters)
+}
