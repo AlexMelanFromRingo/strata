@@ -6,11 +6,11 @@ package org.alex_melan.strata.format.container;
  * @param sync whether every appended record is forced to disk ({@code FileChannel.force(false)}) before
  *     {@code write}/{@code delete} returns; without it, data reaches the disk on {@code flush()}, on {@code close()}
  *     or whenever the OS writes it back
- * @param checkpointEvery number of appended records between automatic checkpoints, at least 1 (not used yet: this
- *     version writes no checkpoints)
- * @param compactGarbageRatio share of the file, in 0..1, that superseded records must reach before compaction is due
- *     (not used yet: this version does not compact)
- * @param compactMinGarbageBytes minimum superseded bytes before compaction is due, never negative (not used yet)
+ * @param checkpointEvery appended records between automatic checkpoints, at least 1: the checkpoint is written just
+ *     before the record that would be the {@code checkpointEvery + 1}-th after the last one
+ * @param compactGarbageRatio share of the file, in 0..1, that garbage (superseded records) must reach before
+ *     {@link RegionContainer#needsCompaction()} reports compaction as due
+ * @param compactMinGarbageBytes minimum garbage, in bytes, before compaction is due; never negative
  */
 public record ContainerOptions(
         boolean sync, int checkpointEvery, double compactGarbageRatio, long compactMinGarbageBytes) {
@@ -25,7 +25,8 @@ public record ContainerOptions(
             throw new IllegalArgumentException("compactGarbageRatio must be in 0..1: " + compactGarbageRatio);
         }
         if (compactMinGarbageBytes < 0) {
-            throw new IllegalArgumentException("compactMinGarbageBytes must not be negative: " + compactMinGarbageBytes);
+            throw new IllegalArgumentException(
+                    "compactMinGarbageBytes must not be negative: " + compactMinGarbageBytes);
         }
     }
 }

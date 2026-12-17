@@ -33,6 +33,12 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>The header has its own checksum so that a damaged {@code bodyLength} or {@code index} is detected before it is
  * used: with one checksum over header and body, a corrupt record's length and slot could not be trusted.
+ *
+ * <p>The body of a CHECKPOINT record is described in {@link CheckpointCodec}.
+ *
+ * <p>Compatibility rule for later format versions: the magic, the {@code formatVersion} field and the checksum at
+ * bytes 60..64 over bytes 0..60 keep their places, so that this build recognises a newer file (valid checksum,
+ * higher version) and refuses it instead of mistaking it for a damaged header.
  */
 final class RecordCodec {
 
@@ -57,7 +63,7 @@ final class RecordCodec {
     enum RecordType {
         CHUNK(1),
         TOMBSTONE(2),
-        /** Reserved for checkpoints of the chunk table; a full scan steps over them. */
+        /** A snapshot of the chunk table ({@link CheckpointCodec}); a scan of the records steps over it. */
         CHECKPOINT(3);
 
         final int id;
@@ -117,27 +123,30 @@ final class RecordCodec {
     }
 
     /**
-     * Checks, in this order: magic, format version (a newer version is reported as such even if its header layout no
-     * longer matches this checksum), checksum, flags.
+     * Decodes a file header. The checksum is checked first: if it fails, no field can be trusted, not even the format
+     * version (a damaged version byte must not pass for a newer format), and the result is null. Only a header whose
+     * checksum matches is then checked for magic, format version, and flags.
      *
      * @param header the first 64 bytes of the file
+     * @return the header, or null if its checksum fails (a header torn by a crash while it was rewritten, or damaged)
+     * @throws StrataFormatException if the checksum matches but the header is not one this build reads: another
+     *     file type, a newer format version ("unsupported format version"), or unknown flags
      */
-    static FileHeader decodeFileHeader(byte[] header) throws StrataFormatException {
+    static @Nullable FileHeader decodeFileHeader(byte[] header) throws StrataFormatException {
         if (header.length != FILE_HEADER_BYTES) {
             throw new IllegalArgumentException("file header must be 64 bytes");
+        }
+        ByteBuffer in = ByteBuffer.wrap(header);
+        if (in.getInt(FILE_CRC_OFFSET) != crc(header, FILE_CRC_OFFSET)) {
+            return null;
         }
         if (!Arrays.equals(header, 0, FILE_MAGIC.length, FILE_MAGIC, 0, FILE_MAGIC.length)) {
             throw new StrataFormatException("not a Strata region file (bad magic)");
         }
-        ByteBuffer in = ByteBuffer.wrap(header);
         int version = Short.toUnsignedInt(in.getShort(8));
-        boolean crcOk = in.getInt(FILE_CRC_OFFSET) == crc(header, FILE_CRC_OFFSET);
         if (version > FORMAT_VERSION) {
             throw new StrataFormatException("unsupported format version " + version + " (this build reads version "
-                    + FORMAT_VERSION + (crcOk ? "; update Strata" : "; the header checksum also fails") + ")");
-        }
-        if (!crcOk) {
-            throw new StrataFormatException("corrupt header: checksum mismatch");
+                    + FORMAT_VERSION + "; update Strata)");
         }
         if (version < FORMAT_VERSION) {
             throw new StrataFormatException("corrupt header: invalid format version " + version);

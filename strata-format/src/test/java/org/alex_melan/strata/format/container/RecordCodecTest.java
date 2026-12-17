@@ -1,9 +1,12 @@
 package org.alex_melan.strata.format.container;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.ByteBuffer;
 import java.util.zip.CRC32C;
+import org.alex_melan.strata.format.StrataFormatException;
+import org.alex_melan.strata.format.container.RecordCodec.FileHeader;
 import org.alex_melan.strata.format.container.RecordCodec.RecordHeader;
 import org.alex_melan.strata.format.container.RecordCodec.RecordType;
 import org.junit.jupiter.api.Test;
@@ -78,6 +81,47 @@ class RecordCodecTest {
                 RecordType.CHECKPOINT, 0, RecordCodec.CHECKPOINT_INDEX, 0, 0, 0, new byte[0]);
 
         assertThat(RecordCodec.decodeRecordHeader(checkpoint)).isNotNull();
+    }
+
+    @Test
+    void fileHeaderRoundTrips() throws StrataFormatException {
+        FileHeader h = RecordCodec.decodeFileHeader(RecordCodec.encodeFileHeader(-7, 12, 123_456_789_012L));
+
+        assertThat(h).isEqualTo(new FileHeader(-7, 12, 123_456_789_012L));
+    }
+
+    @Test
+    void fileHeaderChecksumIsCheckedBeforeAnyField() throws StrataFormatException {
+        byte[] newer = RecordCodec.encodeFileHeader(1, 2, 0);
+        newer[9] = 2; // version 1 -> 2 by damage: the checksum no longer matches
+        byte[] badMagic = RecordCodec.encodeFileHeader(1, 2, 0);
+        badMagic[0] = 'X';
+
+        assertThat(RecordCodec.decodeFileHeader(newer)).isNull();
+        assertThat(RecordCodec.decodeFileHeader(badMagic)).isNull();
+    }
+
+    @Test
+    void fileHeaderWithValidChecksumIsStillValidated() {
+        assertThatThrownBy(() -> RecordCodec.decodeFileHeader(withValidCrc(h -> h.putShort(8, (short) 2))))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("unsupported format version 2");
+        assertThatThrownBy(() -> RecordCodec.decodeFileHeader(withValidCrc(h -> h.put(0, (byte) 'X'))))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("bad magic");
+        assertThatThrownBy(() -> RecordCodec.decodeFileHeader(withValidCrc(h -> h.putShort(8, (short) 0))))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("corrupt header");
+        assertThatThrownBy(() -> RecordCodec.decodeFileHeader(withValidCrc(h -> h.putShort(10, (short) 1))))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("flags");
+    }
+
+    private static byte[] withValidCrc(java.util.function.Consumer<ByteBuffer> patch) {
+        ByteBuffer header = ByteBuffer.wrap(RecordCodec.encodeFileHeader(0, 0, 0));
+        patch.accept(header);
+        header.putInt(60, crc32c(header.array(), 0, 60));
+        return header.array();
     }
 
     private static int crc32c(byte[] bytes, int off, int len) {

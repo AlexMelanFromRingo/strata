@@ -199,18 +199,20 @@ class RegionContainerTest {
     }
 
     @Test
-    void headerWithBadChecksumIsRejected(@TempDir Path dir) throws IOException {
+    void headerWithBadChecksumFallsBackToFullScan(@TempDir Path dir) throws IOException {
         Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        EncodedChunk chunk = randomChunk(1, 10);
         try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
-            region.write(0, 0, randomChunk(1, 10), 1);
+            region.write(0, 0, chunk, 1);
         }
         try (FileChannel ch = FileChannel.open(file, StandardOpenOption.WRITE)) {
             ch.write(ByteBuffer.wrap(new byte[] {0x55}), 40); // reserved bytes, covered by the header CRC
         }
 
-        assertThatThrownBy(() -> RegionContainer.open(file, 0, 0, OPTS))
-                .isInstanceOf(StrataFormatException.class)
-                .hasMessageContaining("corrupt header");
+        // A torn header write (Task 4 rewrites the header in place) must not lock the region's chunks away.
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
+            assertThat(region.read(0, 0)).isEqualTo(chunk);
+        }
     }
 
     @Test
@@ -230,7 +232,7 @@ class RegionContainerTest {
         }
         try (RegionContainer region = RegionContainer.open(file, 5, 6, OPTS)) {
             assertThat(region.read(1, 2)).isEqualTo(chunk);
-            assertThat(Files.size(file)).isEqualTo(64 + RECORD_HEADER + 100);
+            assertThat(region.entry(1, 2).orElseThrow().offset()).isEqualTo(64); // the partial header was replaced
         }
 
         Path junk = dir.resolve("junk.strata");
