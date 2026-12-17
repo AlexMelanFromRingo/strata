@@ -24,8 +24,11 @@
 - Корневой пакет `org.alex_melan.strata`; подпакеты указаны в задачах.
 - Java 25 (toolchain), Gradle wrapper 9.9.4 с `distributionSha256Sum` с services.gradle.org.
 - Paper: 26.1.2 build 74 (dev bundle `26.1.2.build.74-stable`) и 26.3 build 277 (`26.3.build.277-stable`).
-  Список допустимых сборок: `{"26.1.2": [74], "26.3": [277]}`; обход — только
-  `-Dstrata.allowUntestedPaper=true` с предупреждением в логе (spec 6.2).
+  Проверенные сборки: `{"26.1.2": [74], "26.3": [277]}`. Другая сборка той же версии Minecraft
+  допускается, если её отпечаток (spec 6.2) совпал с отпечатком проверенной сборки; иначе — только
+  при `paper-compatibility: allow-untested` в `config.yml` или `-Dstrata.allowUntestedPaper=true`,
+  с предупреждением в логе. Режим по умолчанию — `paper-compatibility: fingerprint`; `strict` —
+  только список сборок.
 - zstd-jni входит в jar плагина и **не перемещается** (relocate ломает JNI). lz4-java и fastutil
   в плагине — `compileOnly` (их даёт Paper); в CLI — `implementation`.
 - Без потерь (spec 6.4): на этапе 1 fast-кодек обязан быть побайтно точным — декодированные байты
@@ -438,7 +441,7 @@
 
 **Files:**
 - Create: `strata-plugin/src/main/java/org/alex_melan/strata/plugin/` — `StrataPlugin.java`, `StrataConfig.java`,
-  `Mode.java`, `PaperVersionGate.java`, `PaperAdapter.java`, `AdapterLoader.java`, `StrataBackend.java`,
+  `Mode.java`, `PaperVersionGate.java`, `PaperFingerprint.java`, `PaperAdapter.java`, `AdapterLoader.java`, `StrataBackend.java`,
   `ChunkEncoder.java`, `RegionBridge.java`, `ContainerRegistry.java`, `LazyDecodingInputStream.java`,
   `WorldInitListener.java`, `StrataCommand.java`
 - Create: `strata-plugin/src/main/resources/paper-plugin.yml`, `config.yml`
@@ -452,7 +455,19 @@
   - `interface PaperAdapter { void install(org.bukkit.World world, StrataBackend backend) throws Exception; }`;
     реализации — `org.alex_melan.strata.paper.v26_1_2.Adapter`, `org.alex_melan.strata.paper.v26_3.Adapter`
     с публичным конструктором без аргументов.
-  - `final class PaperVersionGate { record Decision(boolean allowed, @Nullable String adapterClass, String reason) {} static Decision decide(String mcVersion, OptionalInt build, boolean allowUntested); }`
+  - `enum Compatibility { STRICT, FINGERPRINT, ALLOW_UNTESTED }` (ключ `paper-compatibility`, по умолчанию `FINGERPRINT`)
+  - `final class PaperVersionGate { record Decision(boolean allowed, @Nullable String adapterClass, String reason) {} static Decision decide(String mcVersion, OptionalInt build, Compatibility mode, boolean jvmOverride, Supplier<Optional<String>> runningFingerprint, Map<String, String> testedFingerprints); }` —
+    порядок: нет адаптера для версии → запрет; сборка в списке → разрешено; `ALLOW_UNTESTED` или
+    `jvmOverride` → разрешено (reason с предупреждением); `FINGERPRINT` и отпечаток совпал с
+    `testedFingerprints.get(mcVersion)` → разрешено (reason «fingerprint match»); иначе запрет
+    (reason называет сборку и способ переопределения). `runningFingerprint` вызывается только когда нужен.
+  - `final class PaperFingerprint { static String compute(Path serverJar) throws IOException; static Optional<Path> locateServerJar(ClassLoader serverLoader); static Map<String,String> loadTested() /* ресурс /org/alex_melan/strata/paper-fingerprints.properties: <mcVersion>=<hex> */; }` —
+    алгоритм отпечатка — spec 6.2, п. 2: отсортированные строки `<className> <sha256(class bytes)>` для
+    ядра ввода-вывода + отсортированные имена всех классов jar, чей пул констант содержит
+    `net/minecraft/world/level/chunk/storage/RegionFile` или `…/RegionFileStorage`; итог — SHA-256 hex.
+    Запуск как инструмент: `main(String[] args)` печатает отпечаток jar → им заполнить ресурс для
+    26.1.2 b74 и 26.3 b277 (jar уже скачаны: `/tmp/claude-1000/s/894850530883/scratchpad/paper/versions/26.1.2/paper-26.1.2.jar`,
+    `/tmp/claude-1000/s/894850530883/scratchpad/paper263/versions/26.3/paper-26.3.jar`).
   - `final class StrataBackend { Mode mode(); ChunkEncoder encoder(StorageType t); RegionBridge acquire(StorageType t, Path storageDir, int regionX, int regionZ, boolean sync) throws IOException; void release(RegionBridge b) throws IOException; DictionaryStore dictionaries(); }`
   - `final class ChunkEncoder { EncodedChunk encode(byte[] raw, int off, int len) throws IOException; }` —
     ZSTD с уровнем из конфига и словарём `defaultFor(type)`; при `verify-writes` декодирует результат и
@@ -472,13 +487,13 @@
     если все чанки `.mca` перекрыты записями Strata, удаляет `.mca` и его `.mcc`.
   - `config.yml` (значения по умолчанию): `mode: LAZY`, `zstd-level: 3`, `verify-writes: true`,
     `checkpoint-every: 256`, `compaction.garbage-ratio: 0.25`, `compaction.min-garbage-bytes: 262144`,
-    `worlds: ["*"]`.
+    `worlds: ["*"]`, `paper-compatibility: fingerprint`.
   - `paper-plugin.yml`: `name: Strata`, `main: org.alex_melan.strata.plugin.StrataPlugin`,
     `bootstrapper: org.alex_melan.strata.plugin.StrataBootstrap` (класс появится в Task 12; до него — пустая реализация `PluginBootstrap`),
     `load: STARTUP`, `api-version: '26.1'`, команда `strata` с правом `strata.admin` (что обе версии Paper
     принимают этот файл, подтверждает Task 13).
 
-`StrataPlugin.onEnable`: `PaperVersionGate.decide(ServerBuildInfo.buildInfo().minecraftVersionId(), buildNumber(), Boolean.getBoolean("strata.allowUntestedPaper"))`;
+`StrataPlugin.onEnable`: `PaperVersionGate.decide(ServerBuildInfo.buildInfo().minecraftVersionId(), buildNumber(), config.paperCompatibility(), Boolean.getBoolean("strata.allowUntestedPaper"), () -> PaperFingerprint.locateServerJar(...).map(PaperFingerprint::compute), PaperFingerprint.loadTested())`;
 не разрешено → если в каталоге миров есть `.strata` — `Bukkit.shutdown()` с сообщением, что обновить;
 иначе плагин выключается сам. Разрешено и `mode != OFF` → регистрирует `WorldInitListener`, который
 для миров из `worlds` вызывает `adapter.install(world, backend)`; исключение установки → `Bukkit.shutdown()`
@@ -493,13 +508,22 @@
 - [ ] **Step 1: Write the failing tests**
 
 ```java
-// PaperVersionGateTest
-assertThat(decide("26.1.2", OptionalInt.of(74), false).adapterClass()).isEqualTo("org.alex_melan.strata.paper.v26_1_2.Adapter");
-assertThat(decide("26.3", OptionalInt.of(277), false).allowed()).isTrue();
-assertThat(decide("26.3", OptionalInt.of(278), false).allowed()).isFalse();          // reason mentions "untested build 278"
-assertThat(decide("26.3", OptionalInt.of(278), true).allowed()).isTrue();             // override
-assertThat(decide("26.4.1", OptionalInt.of(72), true).allowed()).isFalse();           // no adapter at all
-assertThat(decide("26.1.2", OptionalInt.empty(), false).allowed()).isFalse();         // dev build without number
+// PaperVersionGateTest — tested = Map.of("26.1.2","aa..","26.3","bb..")
+assertThat(decide("26.1.2", OptionalInt.of(74), FINGERPRINT, false, fp("zz"), tested).adapterClass()).isEqualTo("org.alex_melan.strata.paper.v26_1_2.Adapter");
+assertThat(decide("26.3", OptionalInt.of(277), STRICT, false, fp("zz"), tested).allowed()).isTrue();
+assertThat(decide("26.3", OptionalInt.of(278), FINGERPRINT, false, fp("bb.."), tested).allowed()).isTrue();   // reason "fingerprint match"
+assertThat(decide("26.3", OptionalInt.of(278), FINGERPRINT, false, fp("cc"), tested).allowed()).isFalse();    // reason mentions "278" and "paper-compatibility: allow-untested"
+assertThat(decide("26.3", OptionalInt.of(278), STRICT, false, fp("bb.."), tested).allowed()).isFalse();       // strict ignores fingerprint
+assertThat(decide("26.3", OptionalInt.of(278), ALLOW_UNTESTED, false, fp("cc"), tested).allowed()).isTrue();
+assertThat(decide("26.3", OptionalInt.of(278), FINGERPRINT, true, fp("cc"), tested).allowed()).isTrue();      // JVM override
+assertThat(decide("26.4.1", OptionalInt.of(72), ALLOW_UNTESTED, true, fp("x"), tested).allowed()).isFalse();  // no adapter at all
+assertThat(decide("26.1.2", OptionalInt.empty(), FINGERPRINT, false, fp("aa.."), tested).allowed()).isTrue(); // dev build w/o number, fingerprint matches
+assertThat(decide("26.3", OptionalInt.of(278), FINGERPRINT, false, Optional::empty, tested).allowed()).isFalse(); // server jar not locatable
+// fingerprint supplier is not invoked for tested builds (counting supplier == 0)
+
+// PaperFingerprintTest (@EnabledIfSystemProperty strata.it.paperJars) — compute() on the two downloaded jars equals the
+// committed resource values; compute() on a copy of a jar with one byte changed in RegionFile.class differs;
+// adding a synthetic class that references RegionFile changes the fingerprint
 
 // StrataConfigTest: defaults; mode parse case-insensitive; zstd-level outside 1..22 → error naming the key
 
@@ -642,7 +666,8 @@ oversized-механизма нет. Защищённые и открытые м
 - **Снять** — вернуть исходное значение.
 - `StrataBootstrap` (выполняется до проверки `level.dat`): для основного мира (`level-name` из
   `server.properties`, каталог мира из `bukkit.yml settings.world-container` или `--universe`) — если
-  вооружён и версия Paper разрешена (`PaperVersionGate`) и `mode != OFF` — снять защиту на диске. Иначе
+  вооружён и версия Paper разрешена (`PaperVersionGate` с `paper-compatibility` из `plugins/Strata/config.yml`,
+  который бутстрапер читает сам, и с отпечатком запущенного jar) и `mode != OFF` — снять защиту на диске. Иначе
   оставить вооружённым и написать в лог, почему сервер не стартует.
 - `GuardKeeper` (после включения плагина): снова вооружает каждый мир, в который установлен адаптер, после
   каждой записи `level.dat` сервером (`WatchService` на каталог мира: `ENTRY_CREATE`/`ENTRY_MODIFY` для
@@ -703,8 +728,12 @@ sha256 (26.1.2 b74 — `1d70b1dab9cf4a6de615209a536f3a45a2186240253c428213ce2188
   побайтно равны декодированным из `.strata` до экспорта (сравнение по NBT `semanticEquals`).
 - [ ] **Step 6:** `lazyMigrationOfExistingWorld`: мир, созданный чистым Paper (`.mca`) → старт с плагином в LAZY →
   pregen и выход → и старые, и новые чанки читаются; после записи во все чанки региона его `.mca` удалён.
-- [ ] **Step 7:** Run `./gradlew :strata-live-tests:liveTest` → все сценарии PASS для обеих версий.
-- [ ] **Step 8:** Commit: `test(live): end-to-end scenarios on Paper 26.1.2 and 26.3`.
+- [ ] **Step 7:** `untestedBuildPolicy`: Paper 26.3 build 276 (скачать так же, sha256 взять из ответа fill API и
+  записать в тест). Ожидаемый исход определяется заранее инструментом `PaperFingerprint` (совпадает ли отпечаток
+  276 с 277): совпал → сервер с плагином стартует, в логе «fingerprint match»; не совпал → стартует только с
+  `paper-compatibility: allow-untested`, без него останавливается с сообщением, а чистый Paper мир не открывает.
+- [ ] **Step 8:** Run `./gradlew :strata-live-tests:liveTest` → все сценарии PASS для обеих версий.
+- [ ] **Step 9:** Commit: `test(live): end-to-end scenarios on Paper 26.1.2 and 26.3`.
 
 ---
 
