@@ -252,35 +252,98 @@ class RegionContainerCrashTest {
     }
 
     @Test
-    void damagedBodyFollowedByATornAppendIsCorruptNotRolledBack(@TempDir Path dir) throws IOException { // P3
+    void damagedBodyFollowedOnlyByATornAppendRollsBack(@TempDir Path dir) throws IOException { // P3, ruling: literal (c)
         Path file = dir.resolve(RegionContainer.fileName(0, 0));
-        EncodedChunk x = randomChunk(1, 100);
-        EncodedChunk healed = randomChunk(3, 80);
+        EncodedChunk a1 = randomChunk(1, 120);
+        EncodedChunk onlyVersion = randomChunk(2, 90);
         try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
-            region.write(5, 0, x, 1); // X: the only version, acknowledged
-            region.write(6, 0, randomChunk(2, 100), 1); // Y: about to be torn
+            region.write(5, 0, a1, 1);
+            region.write(4, 0, onlyVersion, 1);
+            region.write(5, 0, randomChunk(3, 100), 2); // X: body will read back damaged
+            region.write(6, 0, randomChunk(4, 100), 2); // Y: torn
         }
-        long y = HEADER + RECORD_HEADER + 100;
+        long x = HEADER + RECORD_HEADER + 120 + RECORD_HEADER + 90;
+        long y = x + RECORD_HEADER + 100;
         try (FileChannel ch = FileChannel.open(file, StandardOpenOption.WRITE)) {
             ch.truncate(y + RECORD_HEADER + 50); // Y's header is complete, its body is not
         }
-        flipByte(file, HEADER + RECORD_HEADER + 10); // bit rot in X's body
+        flipByte(file, x + RECORD_HEADER + 10);
+
+        // No intact record follows X, so X and Y are the tail: the slot rolls back, nothing throws.
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
+            assertThat(region.read(5, 0)).isEqualTo(a1);
+            assertThat(region.entry(5, 0).orElseThrow().corrupted()).isFalse();
+            assertThat(region.read(6, 0)).isNull();
+            assertThat(region.read(4, 0)).isEqualTo(onlyVersion);
+            assertThat(region.fileBytes()).isEqualTo(x);
+            region.write(7, 0, randomChunk(5, 10), 3);
+        }
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
+            assertThat(region.read(5, 0)).isEqualTo(a1);
+            assertThat(region.presentIndexes()).containsExactly(4, 5, 7);
+            assertThat(Files.size(file)).isEqualTo(x + RECORD_HEADER + 10); // X, Y cut off before the append
+        }
+    }
+
+    @Test
+    void damagedBodyOfAnOnlyVersionFollowedByATornAppendIsNoChunk(@TempDir Path dir) throws IOException {
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
+            region.write(5, 0, randomChunk(1, 100), 1); // X: the only version
+            region.write(6, 0, randomChunk(2, 100), 1); // Y: torn
+        }
+        long y = HEADER + RECORD_HEADER + 100;
+        try (FileChannel ch = FileChannel.open(file, StandardOpenOption.WRITE)) {
+            ch.truncate(y + RECORD_HEADER + 50);
+        }
+        flipByte(file, HEADER + RECORD_HEADER + 10);
 
         try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
-            // A later append had started, so X was complete: its damage is corruption, not a torn append.
-            assertThatThrownBy(() -> region.read(5, 0)).isInstanceOf(StrataFormatException.class);
-            assertThat(region.entry(5, 0).orElseThrow().corrupted()).isTrue();
-            assertThat(region.read(6, 0)).isNull(); // the torn append never happened
-            assertThat(region.fileBytes()).isEqualTo(y);
-            region.write(7, 0, randomChunk(4, 10), 2);
+            assertThat(region.read(5, 0)).isNull(); // the accepted double fault (see the class Javadoc)
+            assertThat(region.entry(5, 0)).isEmpty();
+            assertThat(region.fileBytes()).isEqualTo(HEADER);
         }
+    }
+
+    @Test
+    void consecutiveDamagedBodiesAreCorruptWhenAnIntactRecordFollows(@TempDir Path dir) throws IOException {
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        EncodedChunk z = randomChunk(3, 100);
         try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
-            assertThatThrownBy(() -> region.read(5, 0)).isInstanceOf(StrataFormatException.class);
-            region.write(5, 0, healed, 3);
+            region.write(1, 0, randomChunk(1, 100), 1); // X
+            region.write(2, 0, randomChunk(2, 100), 1); // Y
+            region.write(3, 0, z, 1); // Z, intact
         }
+        long y = HEADER + RECORD_HEADER + 100;
+        flipByte(file, HEADER + RECORD_HEADER + 10); // X's body
+        flipByte(file, y + RECORD_HEADER + 10); // Y's body: X is followed by Y, which is not intact
+
         try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
-            assertThat(region.read(5, 0)).isEqualTo(healed);
-            assertThat(region.presentIndexes()).containsExactly(5, 7);
+            assertThatThrownBy(() -> region.read(1, 0)).isInstanceOf(StrataFormatException.class);
+            assertThatThrownBy(() -> region.read(2, 0)).isInstanceOf(StrataFormatException.class);
+            assertThat(region.read(3, 0)).isEqualTo(z);
+            assertThat(region.presentIndexes()).containsExactly(1, 2, 3);
+            assertThat(region.fileBytes()).isEqualTo(Files.size(file));
+        }
+    }
+
+    @Test
+    void consecutiveDamagedBodiesAtTheEndAreTail(@TempDir Path dir) throws IOException {
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        EncodedChunk a1 = randomChunk(1, 100);
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
+            region.write(1, 0, a1, 1);
+            region.write(1, 0, randomChunk(2, 100), 2); // X
+            region.write(2, 0, randomChunk(3, 100), 2); // Y, last
+        }
+        long x = HEADER + RECORD_HEADER + 100;
+        flipByte(file, x + RECORD_HEADER + 10);
+        flipByte(file, x + RECORD_HEADER + 100 + RECORD_HEADER + 10);
+
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
+            assertThat(region.read(1, 0)).isEqualTo(a1);
+            assertThat(region.read(2, 0)).isNull();
+            assertThat(region.fileBytes()).isEqualTo(x);
         }
     }
 

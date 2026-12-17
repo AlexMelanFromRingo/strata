@@ -14,7 +14,9 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.stream.IntStream;
@@ -66,30 +68,36 @@ import org.jspecify.annotations.Nullable;
  *       tail.
  *   <li>The record is intact: it is applied and the scan goes on at {@code next}. A chunk record whose codec id is
  *       unknown is applied as a corrupted entry. CHECKPOINT records are stepped over.
- *   <li><b>(c)</b> The header is valid and the body complete, but the body checksum fails.
- *       <ul>
- *         <li>If a valid header starts exactly at {@code next} (a later append began, so this record had been written
- *             completely), it is a <em>corrupt record in the middle</em>. It becomes the latest record of its trusted
- *             slot, marked {@link ChunkEntry#corrupted() corrupted}: {@link #read} throws for that slot (never falling
- *             back to an older version, never reporting "no chunk") until a later write or delete replaces it. The
- *             scan goes on at {@code next}.
- *         <li>Otherwise the record may be the last append, whose blocks can read back wrong (as zeros) after a crash:
- *             if an intact record starts at or after {@code next}, {@link #open} throws as in (a); otherwise {@code p}
- *             starts the tail, and the unacknowledged write is lost.
- *       </ul>
+ *   <li><b>(c)</b> The header is valid and the body complete, but the body checksum fails. The record is
+ *       <em>pending</em> and the scan goes on at {@code next}, so that runs of such records can be judged together.
+ *       If a later record is intact, every pending record before it is a <em>corrupt record in the middle</em>. It
+ *       becomes the latest record of its trusted slot, marked {@link ChunkEntry#corrupted() corrupted}: {@link #read}
+ *       throws for that slot (never falling back to an older version, never reporting "no chunk") until a later write
+ *       or delete replaces it. If the scan instead ends (end of file, rule (a) or rule (b)) while records are pending,
+ *       the tail starts at the first pending record. After a crash the trailing blocks of an unsynced burst can read
+ *       back as zeros: the unacknowledged writes are lost and their slots roll back.
  * </ol>
  *
- * <p>The tail is ignored, so each slot it touched keeps its previous version, and it is physically truncated just
- * before the next append.
+ * <p>The tail is ignored, so each slot it touched keeps its previous version (or has no chunk, if the tail held its
+ * only version), and it is physically truncated just before the next append.
  *
- * <p>Consequences: damage to the last record of the file looks exactly like a torn append, so that slot falls back to
- * its previous version. Damage to a header in the middle of the file makes the region refuse to open until it is
- * repaired, rather than skipping or misattributing records.
+ * <p>Accepted limitations:
+ *
+ * <ul>
+ *   <li>Damage to the last record of the file looks exactly like a torn append, so that slot rolls back.
+ *   <li>Double fault: bit rot in the body of an acknowledged record followed only by damaged or torn records (for
+ *       example a torn later append) also rolls that slot back, to its previous version or to no chunk. Throwing
+ *       instead would not protect the data: Paper regenerates a chunk whose read fails, and this pattern is also what
+ *       an ordinary crash during an unsynced burst leaves behind.
+ *   <li>Damage to a header in the middle of the file makes the region refuse to open until it is repaired, rather
+ *       than skipping or misattributing records.
+ * </ul>
  *
  * <h2>Reading</h2>
  *
  * <p>{@link #read} re-reads the record and verifies its header and both checksums every time. Anything wrong is a
- * {@link StrataFormatException}; {@code null} means only "never written" or "deleted".
+ * {@link StrataFormatException}; {@code null} means only that the slot has no version: never written, deleted, or
+ * written only by appends that recovery discarded as tail.
  *
  * <h2>Threads</h2>
  *
@@ -189,7 +197,8 @@ public final class RegionContainer implements AutoCloseable {
     /**
      * The stored chunk, verified against its checksum.
      *
-     * @return null only if the slot was never written or its latest record is a tombstone
+     * @return null only if the slot has no version: never written, deleted, or its only versions were in a discarded
+     *     tail
      * @throws StrataFormatException if the record is corrupt, or changed on disk since it was indexed
      */
     public synchronized @Nullable EncodedChunk read(int localX, int localZ) throws IOException {
@@ -346,31 +355,53 @@ public final class RegionContainer implements AutoCloseable {
         tailPending = size > 0;
     }
 
+    /** A record whose header is valid but whose body checksum fails, not yet judged (rule (c)). */
+    private record Damaged(RecordHeader header, long offset) {}
+
     /** Builds the index from every record; returns the logical end of the file. See the class description. */
     private long scan(FileChannel ch, long size) throws IOException {
         byte[] header = new byte[RECORD_HEADER_BYTES];
         byte[] buffer = new byte[SCAN_BUFFER_BYTES];
+        List<Damaged> pending = new ArrayList<>();
         long pos = FILE_HEADER_BYTES;
         while (pos < size) {
             RecordHeader h = readValidHeader(ch, pos, size, header);
             if (h == null) { // (a): untrusted header
-                return startTail(ch, pos, pos + 1, size, buffer);
+                refuseIfIntactRecordFollows(ch, pos, size, buffer);
+                return tailFrom(pending, pos);
             }
             long next = pos + h.recordBytes();
             if (next > size) { // (b): torn append
-                tailPending = true;
-                return pos;
+                return tailFrom(pending, pos);
             }
             if (bodyMatches(ch, pos, h, buffer)) {
+                for (Damaged d : pending) { // (c), followed by an intact record
+                    applyCorrupt(d.header(), d.offset(), "body checksum mismatch");
+                }
+                pending.clear();
                 apply(h, pos);
-            } else if (readValidHeader(ch, next, size, header) != null) { // (c), a later append follows
-                applyCorrupt(h, pos, "body checksum mismatch");
-            } else { // (c), possibly the torn last append
-                return startTail(ch, pos, next, size, buffer);
+            } else {
+                pending.add(new Damaged(h, pos)); // (c), judged later
             }
             pos = next;
         }
-        return pos;
+        return pending.isEmpty() ? pos : tailFrom(pending, pos);
+    }
+
+    /** Marks the tail: from the first pending damaged record, or else from {@code pos}. */
+    private long tailFrom(List<Damaged> pending, long pos) {
+        tailPending = true;
+        return pending.isEmpty() ? pos : pending.getFirst().offset();
+    }
+
+    /** Rule (a): an intact record after an untrusted header means corruption in front of real data, not a tail. */
+    private void refuseIfIntactRecordFollows(FileChannel ch, long pos, long size, byte[] buffer) throws IOException {
+        long intact = findIntactRecord(ch, pos + 1, size, buffer);
+        if (intact >= 0) {
+            throw new StrataFormatException(file + ": damaged record header at offset " + pos
+                    + " is followed by an intact record at offset " + intact
+                    + "; refusing to discard the records after it (the file was not modified)");
+        }
     }
 
     private void apply(RecordHeader h, long offset) {
@@ -409,21 +440,6 @@ public final class RegionContainer implements AutoCloseable {
         }
         ChunkEntry entry = new ChunkEntry(h.index(), false, null, 0, 0, offset, (int) h.bodyLength(), 0, true);
         replace(h.index(), new Slot(entry, h.headerCrc(), h.bodyCrc(), damage));
-    }
-
-    /**
-     * The tail starts at {@code pos}, unless an intact record starts at or after {@code searchFrom}: then the bytes at
-     * {@code pos} are corruption in front of real data, and cutting them off would lose it.
-     */
-    private long startTail(FileChannel ch, long pos, long searchFrom, long size, byte[] buffer) throws IOException {
-        long intact = findIntactRecord(ch, searchFrom, size, buffer);
-        if (intact >= 0) {
-            throw new StrataFormatException(file + ": damaged record at offset " + pos
-                    + " is followed by an intact record at offset " + intact
-                    + "; refusing to discard the records after it (the file was not modified)");
-        }
-        tailPending = true;
-        return pos;
     }
 
     /** Offset of the first intact record starting at or after {@code from}, or -1. Slow; only for a damaged tail. */
