@@ -1,0 +1,20 @@
+# Build output
+build/
+out/
+target/
+.gradle/
+*.class
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# Local runtime / test servers and corpora (large, may contain third-party data)
+run/
+corpus/
+*.mca
+*.strata
+
+# Tooling state
+.remember/
