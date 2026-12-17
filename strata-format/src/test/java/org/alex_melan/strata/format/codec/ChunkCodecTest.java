@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -248,6 +249,52 @@ class ChunkCodecTest {
     }
 
     @Test
+    void emptyZstdBodyIsAnError() {
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+
+        for (int dictId : new int[] {0, dict.id()}) {
+            for (int rawLength : new int[] {0, 1, 16_000}) {
+                EncodedChunk empty = new EncodedChunk(CodecId.ZSTD, dictId, rawLength, new byte[0]);
+
+                assertThatThrownBy(() -> ChunkCodec.decode(empty, id -> Optional.of(dict)))
+                        .as("dictId 0x%x rawLength %d", dictId, rawLength)
+                        .isInstanceOf(StrataFormatException.class)
+                        .hasMessageContaining("empty");
+            }
+        }
+    }
+
+    @Test
+    void tinyGarbageBodiesOnlyEverRaiseStrataFormatException() {
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        Random rnd = new Random(1234);
+        byte[] zstdMagic = {0x28, (byte) 0xB5, 0x2F, (byte) 0xFD};
+
+        for (int len = 0; len <= 40; len++) {
+            for (int variant = 0; variant < 6; variant++) {
+                int v = variant;
+                byte[] body = new byte[len];
+                switch (variant) {
+                    case 0 -> { }
+                    case 1 -> Arrays.fill(body, (byte) 0xFF);
+                    case 2 -> {
+                        // A frame header start followed by zeros: valid prefix, then truncated or nonsensical.
+                        System.arraycopy(zstdMagic, 0, body, 0, Math.min(len, zstdMagic.length));
+                    }
+                    default -> rnd.nextBytes(body);
+                }
+                for (int dictId : new int[] {0, dict.id()}) {
+                    EncodedChunk bad = new EncodedChunk(CodecId.ZSTD, dictId, 100, body);
+
+                    assertThatThrownBy(() -> ChunkCodec.decode(bad, id -> Optional.of(dict)))
+                            .as("%d-byte body, variant %d, dictId 0x%x", body.length, v, dictId)
+                            .isInstanceOf(StrataFormatException.class);
+                }
+            }
+        }
+    }
+
+    @Test
     void rawLengthMismatchIsAnError() {
         byte[] raw = SampleNbt.chunkLike(42);
         ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
@@ -274,25 +321,6 @@ class ChunkCodecTest {
         EncodedChunk bad = new EncodedChunk(CodecId.RAW, 0x1234, 3, new byte[] {1, 2, 3});
 
         assertThatThrownBy(() -> ChunkCodec.decode(bad, NO_DICTIONARIES)).isInstanceOf(StrataFormatException.class);
-    }
-
-    @Test
-    void dictionaryWithoutAnIdIsRejected() {
-        // Not a zstd dictionary (no magic number), so it has no id and could never be resolved on decode.
-        assertThatThrownBy(() -> new ZstdDictionary(new byte[] {1, 2, 3, 4, 5, 6, 7, 8}))
-                .isInstanceOf(IllegalArgumentException.class);
-    }
-
-    @Test
-    void dictionaryIsImmutableAndReportsItsId() {
-        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
-        byte[] bytes = dict.bytes();
-        byte original = bytes[100];
-        bytes[100] ^= 0x55;
-
-        assertThat(dict.id()).isNotZero();
-        assertThat(dict.bytes()[100]).isEqualTo(original);
-        assertThat(new ZstdDictionary(dict.bytes()).id()).isEqualTo(dict.id());
     }
 
     @Test

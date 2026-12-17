@@ -112,6 +112,21 @@ class ChunkEnvelopeTest {
     }
 
     @Test
+    void headerOnlyZstdEnvelopeUnwrapsButDoesNotDecode() throws Exception {
+        // 10 bytes: a corrupt or truncated record that kept its header but lost the whole zstd body.
+        byte[] headerOnly = ChunkEnvelope.wrap(new EncodedChunk(CodecId.RAW, 0, 0, new byte[0]));
+        headerOnly[1] = (byte) CodecId.ZSTD.id();
+        ByteBuffer.wrap(headerOnly).putInt(6, 16_000);
+
+        EncodedChunk chunk = ChunkEnvelope.unwrap(ByteBuffer.wrap(headerOnly));
+
+        assertThat(chunk.codec()).isEqualTo(CodecId.ZSTD);
+        assertThat(chunk.body()).isEmpty();
+        assertThatThrownBy(() -> ChunkCodec.decode(chunk, id -> Optional.empty()))
+                .isInstanceOf(StrataFormatException.class);
+    }
+
+    @Test
     void encodedChunkComparesByContent() {
         EncodedChunk a = new EncodedChunk(CodecId.ZSTD, 1, 4, new byte[] {1, 2, 3});
         EncodedChunk same = new EncodedChunk(CodecId.ZSTD, 1, 4, new byte[] {1, 2, 3});

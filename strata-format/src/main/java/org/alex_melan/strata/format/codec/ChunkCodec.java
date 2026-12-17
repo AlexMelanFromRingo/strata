@@ -84,6 +84,12 @@ public final class ChunkCodec {
         int rawLength = chunk.rawLength();
         int dictId = chunk.dictId();
 
+        // Even an empty payload encodes to a frame of several bytes, so an empty body is always damage, and zstd-jni
+        // would answer it with an ArrayIndexOutOfBoundsException instead of an error code.
+        if (body.length == 0) {
+            throw new StrataFormatException("Zstd chunk has an empty body");
+        }
+
         ZstdDictDecompress dictionary = null;
         if (dictId != 0) {
             ZstdDictionary dict = dicts.resolve(dictId)
