@@ -61,5 +61,15 @@ subprojects {
             systemProperty("strata.it.world", itWorld)
             outputs.upToDateWhen { false }
         }
+
+        // Opt-in tests against real Paper server jars (the fingerprint of the tested builds):
+        // -Dstrata.it.paperJars=<jar>[<path separator><jar>...]. Same rules as strata.it.world; the jars are not task
+        // inputs, so such a run is neither UP-TO-DATE nor taken from the build cache.
+        val itPaperJars = providers.systemProperty("strata.it.paperJars").orNull
+        if (!itPaperJars.isNullOrBlank()) {
+            systemProperty("strata.it.paperJars", itPaperJars)
+            outputs.upToDateWhen { false }
+            outputs.doNotCacheIf("it runs against Paper jars that are not task inputs") { true }
+        }
     }
 }

@@ -1,0 +1,39 @@
+# Strata: dense storage for Minecraft worlds.
+#
+# How worlds are stored:
+#   LAZY        - every chunk the server writes goes to Strata (.strata files); chunks Strata does not have yet are
+#                 read from the world's .mca files, which are deleted once Strata holds everything they had.
+#   STRATA_ONLY - only .strata files are used; .mca files are ignored.
+#   OFF         - Strata does nothing. Refused (the server stops) while a world holds Strata data.
+mode: LAZY
+
+# zstd compression level, 1 (fastest) to 22 (smallest).
+zstd-level: 3
+
+# Decode every chunk right after encoding it and compare, before it is written.
+verify-writes: true
+
+# Records between index checkpoints in a region file (a checkpoint makes opening the file fast).
+checkpoint-every: 256
+
+# A region file is rewritten without its dead (superseded) records once they make up at least garbage-ratio of the
+# file and at least min-garbage-bytes.
+compaction:
+  garbage-ratio: 0.25
+  min-garbage-bytes: 262144
+
+# Worlds that use Strata, by name; "*" means all of them.
+worlds: ["*"]
+
+# Which Paper builds Strata runs on:
+#   fingerprint    - the builds Strata was tested on, and other builds of the same Minecraft version whose region I/O
+#                    code is identical to a tested build (checked at startup).
+#   strict         - only the tested builds.
+#   allow-untested - any build of a supported Minecraft version (a loud warning is logged). Use at your own risk.
+# The same as allow-untested: the JVM flag -Dstrata.allowUntestedPaper=true.
+paper-compatibility: fingerprint
+
+# When stored chunk data cannot be read (corruption, a missing dictionary):
+#   quarantine - the server regenerates the chunk; the old data is first copied to <world>/strata/quarantine/.
+#   shutdown   - the same, and the server is stopped at the first such chunk.
+on-corrupt-chunk: quarantine

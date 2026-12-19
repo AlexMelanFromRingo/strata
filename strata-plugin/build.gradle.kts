@@ -18,10 +18,23 @@ dependencies {
     // strata-format brings zstd-jni transitively (api); it is shaded in as-is, without relocation
     implementation(project(":strata-format"))
 
+    // Unit tests run without a server: they touch Bukkit API types (configuration, World as a proxy) and read Anvil
+    // lz4 data (R3), both of which Paper provides at runtime only.
+    testImplementation("io.papermc.paper:paper-api:26.1.2.build.74-stable")
+    testImplementation("at.yawk.lz4:lz4-java:1.10.1")
+
     // Explicit configuration: paperweight also publishes a "reobf" variant, which we do not want
     // (Paper 26.x ships Mojang-mapped, so the plain jar is the final artifact).
     adapters(project(path = ":strata-paper-v26_1_2", configuration = "runtimeElements")) { isTransitive = false }
     adapters(project(path = ":strata-paper-v26_3", configuration = "runtimeElements")) { isTransitive = false }
+}
+
+tasks.processResources {
+    val version = project.version.toString()
+    inputs.property("version", version)
+    filesMatching("paper-plugin.yml") {
+        expand("version" to version)
+    }
 }
 
 // shadowJar is the only deliverable; a plain jar next to it would only invite shipping the wrong one

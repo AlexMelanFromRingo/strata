@@ -1,0 +1,13 @@
+name: Strata
+version: '${version}'
+main: org.alex_melan.strata.plugin.StrataPlugin
+bootstrapper: org.alex_melan.strata.plugin.StrataBootstrap
+description: Dense, crash-safe storage for Minecraft worlds (replaces .mca region files).
+api-version: '26.1'
+# Before the worlds load: Strata must hook every world before its first chunk is read.
+load: STARTUP
+# Paper plugins do not declare commands here: /strata is registered with LifecycleEvents.COMMANDS in StrataPlugin.
+permissions:
+  strata.admin:
+    description: Use /strata (status, export, verify).
+    default: op

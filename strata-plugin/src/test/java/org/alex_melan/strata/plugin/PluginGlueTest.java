@@ -1,0 +1,195 @@
+package org.alex_melan.strata.plugin;
+
+import static org.alex_melan.strata.plugin.TestSupport.NOW;
+import static org.alex_melan.strata.plugin.TestSupport.config;
+import static org.alex_melan.strata.plugin.TestSupport.payload;
+import static org.alex_melan.strata.plugin.TestSupport.rawEnvelope;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.io.IOException;
+import java.lang.classfile.ClassFile;
+import java.lang.constant.ClassDesc;
+import java.lang.reflect.Proxy;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+import org.alex_melan.strata.format.StorageType;
+import org.alex_melan.strata.plugin.TestSupport.CapturedLog;
+import org.alex_melan.strata.plugin.TestSupport.FakeShutdown;
+import org.bukkit.World;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/** The thin glue that does not need a running server: adapter loading, world selection, data detection. */
+class PluginGlueTest {
+
+    @TempDir
+    Path tmp;
+
+    private final CapturedLog log = new CapturedLog();
+    private final FakeShutdown shutdown = new FakeShutdown();
+
+    /** Records the worlds it is installed into; a world named "boom" makes it fail. */
+    public static final class RecordingAdapter implements PaperAdapter {
+        static final List<String> INSTALLED = new ArrayList<>();
+
+        @Override
+        public void install(World world, StrataBackend backend) {
+            if (world.getName().equals("boom")) {
+                throw new IllegalStateException("region storage already in use");
+            }
+            INSTALLED.add(world.getName());
+        }
+    }
+
+    public static final class NotAnAdapter {}
+
+    public static final class FailingConstructor implements PaperAdapter {
+        public FailingConstructor() {
+            throw new IllegalStateException("cannot reflect on this JVM");
+        }
+
+        @Override
+        public void install(World world, StrataBackend backend) {}
+    }
+
+    private World world(String name) {
+        return (World) Proxy.newProxyInstance(World.class.getClassLoader(), new Class<?>[] {World.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getName" -> name;
+                    case "getWorldPath" -> tmp.resolve(name);
+                    case "toString" -> "World[" + name + "]";
+                    case "hashCode" -> name.hashCode();
+                    case "equals" -> proxy == args[0];
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+    }
+
+    @Test
+    void adapterLoaderInstantiatesTheDecidedClass() throws AdapterLoader.AdapterLoadException {
+        PaperAdapter adapter = AdapterLoader.load(RecordingAdapter.class.getName(), getClass().getClassLoader());
+
+        assertThat(adapter).isInstanceOf(RecordingAdapter.class);
+    }
+
+    @Test
+    void adapterLoaderExplainsWhatIsWrong() {
+        ClassLoader loader = getClass().getClassLoader();
+
+        assertThatThrownBy(() -> AdapterLoader.load("org.alex_melan.strata.paper.v99.Adapter", loader))
+                .isInstanceOf(AdapterLoader.AdapterLoadException.class)
+                .hasMessageContaining("org.alex_melan.strata.paper.v99.Adapter")
+                .hasMessageContaining("not found");
+        assertThatThrownBy(() -> AdapterLoader.load(NotAnAdapter.class.getName(), loader))
+                .isInstanceOf(AdapterLoader.AdapterLoadException.class)
+                .hasMessageContaining("PaperAdapter");
+        assertThatThrownBy(() -> AdapterLoader.load(FailingConstructor.class.getName(), loader))
+                .isInstanceOf(AdapterLoader.AdapterLoadException.class)
+                .hasMessageContaining("cannot reflect on this JVM");
+    }
+
+    @Test
+    void worldInitInstallsIntoSelectedWorldsAndStopsTheServerOnFailure() {
+        RecordingAdapter.INSTALLED.clear();
+        StrataConfig cfg = new StrataConfig(Mode.LAZY, 3, true, 256, 0.25, 262_144, List.of("world", "boom"),
+                Compatibility.FINGERPRINT, CorruptChunkPolicy.QUARANTINE);
+        StrataBackend backend = new StrataBackend(cfg, log.logger(), shutdown, () -> NOW);
+        WorldInitListener listener = new WorldInitListener(cfg, new RecordingAdapter(), backend, shutdown,
+                log.logger());
+
+        listener.handle(world("world"));
+        listener.handle(world("world_nether")); // not selected
+        assertThat(RecordingAdapter.INSTALLED).containsExactly("world");
+        assertThat(shutdown.reasons).isEmpty();
+        assertThat(backend.existingWorld(tmp.resolve("world"))).isPresent(); // created before the adapter runs
+        assertThat(backend.existingWorld(tmp.resolve("world_nether"))).isEmpty();
+
+        listener.handle(world("boom"));
+        assertThat(shutdown.reasons).singleElement().satisfies(r -> assertThat(r).contains("boom")
+                .contains("region storage already in use"));
+    }
+
+    @Test
+    void strataDataIsFoundInAnyWorldOfTheContainer() throws IOException {
+        Path container = Files.createDirectories(tmp.resolve("server"));
+        Files.createDirectories(container.resolve("plugins/Strata"));
+        Files.writeString(container.resolve("plugins/Strata/r.0.0.strata"), "not a world");
+        Path world = Files.createDirectories(container.resolve("world"));
+        Files.writeString(world.resolve("level.dat"), "x");
+        Files.createDirectories(world.resolve("region"));
+        Files.writeString(world.resolve("region/r.0.0.mca"), "");
+
+        assertThat(StrataPlugin.worldsHoldStrataData(container)).isFalse();
+
+        Path nether = Files.createDirectories(world.resolve("dimensions/minecraft/the_nether/entities"));
+        Files.writeString(nether.resolve("r.-1.2.strata"), "");
+        assertThat(StrataPlugin.worldsHoldStrataData(container)).isTrue();
+    }
+
+    @Test
+    void strataDataIsFoundInALegacyWorldFolder() throws IOException {
+        Path container = Files.createDirectories(tmp.resolve("server"));
+        Path world = Files.createDirectories(container.resolve("world_nether"));
+        Files.writeString(world.resolve("level.dat"), "x");
+        Files.createDirectories(world.resolve("DIM-1/poi"));
+        Files.writeString(world.resolve("DIM-1/poi/r.0.0.strata"), "");
+
+        assertThat(StrataPlugin.worldsHoldStrataData(container)).isTrue();
+        assertThat(StrataPlugin.worldsHoldStrataData(tmp.resolve("missing"))).isFalse();
+    }
+
+    @Test
+    void preloadedClassesSurviveTheClosedClassLoader() throws Exception {
+        Path jar = tmp.resolve("plugin.jar");
+        try (ZipOutputStream out = new ZipOutputStream(Files.newOutputStream(jar))) {
+            for (String name : List.of("org/alex_melan/strata/plugin/Kept", "org/alex_melan/strata/plugin/Kept$Inner",
+                    "other/Skipped")) {
+                out.putNextEntry(new ZipEntry(name + ".class"));
+                out.write(ClassFile.of().build(ClassDesc.ofInternalName(name),
+                        cb -> cb.withFlags(ClassFile.ACC_PUBLIC)));
+                out.closeEntry();
+            }
+            out.putNextEntry(new ZipEntry("META-INF/versions/22/org/alex_melan/strata/plugin/Kept.class"));
+            out.write(new byte[] {1, 2, 3});
+            out.closeEntry();
+        }
+        URLClassLoader loader = new URLClassLoader(new URL[] {jar.toUri().toURL()}, null);
+
+        int loaded = ClassPreloader.preload(jar, loader, List.of("org/alex_melan/strata/plugin/"));
+        loader.close(); // what Paper does when it disables the plugin
+
+        assertThat(loaded).isEqualTo(2);
+        assertThat(Class.forName("org.alex_melan.strata.plugin.Kept$Inner", false, loader)).isNotNull();
+        assertThatThrownBy(() -> Class.forName("other.Skipped", false, loader))
+                .isInstanceOf(ClassNotFoundException.class);
+    }
+
+    @Test
+    void statusShowsTheCountersOfEveryWorld() throws IOException {
+        StrataBackend strata = new StrataBackend(config(Mode.LAZY), log.logger(), shutdown, () -> NOW);
+        assertThat(StrataCommand.statusLines(strata.worlds())).containsExactly("Strata is not active in any world");
+
+        WorldBackend world = strata.world(Files.createDirectories(tmp.resolve("survival")));
+        RegionBridge bridge = world.acquire(StorageType.CHUNK, tmp.resolve("survival/region"), 0, 0, false);
+        byte[] raw = payload(1, 4096);
+        bridge.writeEnvelope(0, 0, TestSupport.envelope(world.encoder(StorageType.CHUNK).encode(raw, 0, raw.length)));
+        bridge.writeEnvelope(1, 0, rawEnvelope(payload(2, 1024)));
+        world.metrics().recordGenerated();
+
+        List<String> lines = StrataCommand.statusLines(strata.worlds());
+
+        assertThat(String.join("\n", lines))
+                .contains("World survival: mode LAZY, 1 open region files")
+                .contains("0 read, 2 written, 1 generated")
+                .contains("5.0 KiB NBT")
+                .contains("encode p50/p99")
+                .contains("errors: 0, quarantined: 0");
+        world.release(bridge);
+    }
+}
