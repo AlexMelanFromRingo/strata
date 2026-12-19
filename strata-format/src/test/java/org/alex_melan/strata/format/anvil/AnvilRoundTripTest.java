@@ -118,6 +118,7 @@ class AnvilRoundTripTest {
     }
 
     @Test
+    @org.junit.jupiter.api.Tag("exhaustive")
     void externalThresholdIsVanillas255Sectors(@TempDir Path d) throws IOException {
         // Find the shortest payload whose chunk needs 256 sectors; one byte less needs 255 and stays internal.
         byte[] pool = new byte[1_100_000];

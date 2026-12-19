@@ -70,6 +70,7 @@ class ZstdDictionaryTest {
     }
 
     @Test
+    @org.junit.jupiter.api.Tag("exhaustive")
     void aDictionaryThatConstructsAlwaysEncodesAndDecodesWhateverTheDamage() throws Exception {
         // Damage the tables at the front of a real dictionary. Either it is rejected up front with an
         // IllegalArgumentException, or it is fully usable for both directions: nothing else may ever escape.

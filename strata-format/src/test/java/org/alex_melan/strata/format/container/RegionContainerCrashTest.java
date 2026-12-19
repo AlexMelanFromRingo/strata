@@ -31,6 +31,7 @@ class RegionContainerCrashTest {
     private static final int BZ = 0;
 
     @Test
+    @org.junit.jupiter.api.Tag("exhaustive")
     void truncationAtEveryByteOfLastRecordKeepsPreviousVersion(@TempDir Path dir) throws IOException {
         // With a checkpoint before the torn record (opened from it) and without one (full scan).
         for (boolean checkpointFirst : new boolean[] {true, false}) {

@@ -31,8 +31,25 @@ subprojects {
         "testRuntimeOnly"("org.junit.platform:junit-platform-launcher")
     }
 
+    // Slow crash/corruption sweeps are tagged @Tag("exhaustive"). The regular `test` task (and so `check`/`build`)
+    // skips them; `exhaustiveTest` runs only them, over the same test classes and classpath. It is deliberately not
+    // wired into `check`: run it on demand (./gradlew exhaustiveTest) and before a final review.
+    val testSourceSet = the<SourceSetContainer>()["test"]
+    val exhaustiveTest = tasks.register<Test>("exhaustiveTest") {
+        group = "verification"
+        description = "Runs only the slow tests tagged @Tag(\"exhaustive\"), which the regular test task excludes."
+        testClassesDirs = testSourceSet.output.classesDirs
+        classpath = testSourceSet.runtimeClasspath
+        // Modules without any tagged test must not fail merely because nothing was discovered.
+        failOnNoDiscoveredTests = false
+        shouldRunAfter(tasks.named("test"))
+    }
+
     tasks.withType<Test>().configureEach {
-        useJUnitPlatform()
+        val exhaustiveOnly = name == exhaustiveTest.name
+        useJUnitPlatform {
+            if (exhaustiveOnly) includeTags("exhaustive") else excludeTags("exhaustive")
+        }
         // zstd-jni loads its native library via System.loadLibrary
         jvmArgs("--enable-native-access=ALL-UNNAMED")
 

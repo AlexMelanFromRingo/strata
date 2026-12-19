@@ -155,6 +155,7 @@ class RegionContainerTest {
     }
 
     @Test
+    @org.junit.jupiter.api.Tag("exhaustive")
     void hugeChunk64MiB(@TempDir Path dir) throws IOException {
         Path file = dir.resolve(RegionContainer.fileName(0, 0));
         int size = 64 * 1024 * 1024;

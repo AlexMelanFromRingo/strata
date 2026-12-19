@@ -30,6 +30,7 @@ class CheckpointTest {
     private static final int RECORD_HEADER = 32;
 
     @Test
+    @org.junit.jupiter.api.Tag("exhaustive")
     void reopenUsesCheckpointWithoutFullScan(@TempDir Path dir) throws IOException {
         Path file = dir.resolve(RegionContainer.fileName(0, 0));
         EncodedChunk[] chunks = new EncodedChunk[300];
@@ -300,6 +301,7 @@ class CheckpointTest {
     }
 
     @Test
+    @org.junit.jupiter.api.Tag("exhaustive")
     void invalidCheckpointsFallBackToFullScan(@TempDir Path dir) throws IOException {
         Path model = dir.resolve("model.strata");
         EncodedChunk a = randomChunk(1, 300);
