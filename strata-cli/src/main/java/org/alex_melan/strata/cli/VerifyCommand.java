@@ -9,7 +9,6 @@ import org.alex_melan.strata.cli.WorldScanner.StorageDir;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.codec.ChunkCodec;
 import org.alex_melan.strata.format.container.ChunkEntry;
-import org.alex_melan.strata.format.container.ContainerOptions;
 import org.alex_melan.strata.format.container.RegionContainer;
 import picocli.CommandLine.Command;
 
@@ -18,11 +17,12 @@ import picocli.CommandLine.Command;
  * the corrupted and the undecodable ones, naming the file and the chunk. Where a region still has its {@code .mca}
  * too (a conversion that was interrupted or run with {@code --keep-original}), the two are compared chunk by chunk,
  * as {@code convert} does before it deletes an original. Regions that exist only as {@code .mca} are not looked at.
- * Nothing is changed.
+ * Every file is opened read-only: nothing is created, repaired, truncated or deleted (not even a leftover temporary
+ * file), so the command also works on read-only media.
  */
 @Command(name = "verify", mixinStandardHelpOptions = true, sortOptions = false,
         description = "Checks that every chunk in the .strata files can be read back (and matches its .mca, if any).")
-final class VerifyCommand extends WorldCommand {
+final class VerifyCommand extends ReadCommand {
 
     private int regions;
     private int chunks;
@@ -85,7 +85,7 @@ final class VerifyCommand extends WorldCommand {
 
     private static int countChunks(Path strata, RegionFiles region) throws IOException {
         try (RegionContainer container =
-                RegionContainer.open(strata, region.x(), region.z(), ContainerOptions.DEFAULT)) {
+                RegionContainer.openReadOnly(strata, region.x(), region.z())) {
             return (int) container.presentIndexes().count();
         }
     }
@@ -96,7 +96,7 @@ final class VerifyCommand extends WorldCommand {
         String label = ctx.label(strata);
         RegionContainer container;
         try {
-            container = RegionContainer.open(strata, region.x(), region.z(), ContainerOptions.DEFAULT);
+            container = RegionContainer.openReadOnly(strata, region.x(), region.z());
         } catch (StrataFormatException e) {
             problems.add(label + ": " + Text.chunkReason(e, strata, 0, 0));
             return 0;

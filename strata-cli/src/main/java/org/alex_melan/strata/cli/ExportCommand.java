@@ -20,7 +20,6 @@ import org.alex_melan.strata.format.anvil.AnvilRegionReader;
 import org.alex_melan.strata.format.anvil.AnvilRegionWriter;
 import org.alex_melan.strata.format.codec.ChunkCodec;
 import org.alex_melan.strata.format.container.ChunkEntry;
-import org.alex_melan.strata.format.container.ContainerOptions;
 import org.alex_melan.strata.format.container.RegionContainer;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
@@ -105,11 +104,6 @@ final class ExportCommand extends WorldCommand {
     }
 
     @Override
-    boolean changesFiles() {
-        return true;
-    }
-
-    @Override
     void run(WorldContext ctx) {
         Set<Selector> matched = new HashSet<>();
         for (StorageDir storage : ctx.storageDirs()) {
@@ -187,7 +181,7 @@ final class ExportCommand extends WorldCommand {
         Set<Path> externalsBefore = new HashSet<>(externalFiles(mca));
         int written;
         try (RegionContainer container =
-                RegionContainer.open(strata, region.x(), region.z(), ContainerOptions.DEFAULT)) {
+                RegionContainer.openReadOnly(strata, region.x(), region.z())) {
             written = copyChunks(ctx, container, label, strata, mca, externalsBefore);
         }
         if (written == 0) {

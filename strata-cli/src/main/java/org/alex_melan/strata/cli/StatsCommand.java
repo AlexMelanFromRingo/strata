@@ -13,7 +13,6 @@ import org.alex_melan.strata.cli.WorldScanner.StorageDir;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
 import org.alex_melan.strata.format.container.ChunkEntry;
-import org.alex_melan.strata.format.container.ContainerOptions;
 import org.alex_melan.strata.format.container.RegionContainer;
 import picocli.CommandLine.Command;
 
@@ -24,7 +23,7 @@ import picocli.CommandLine.Command;
  */
 @Command(name = "stats", mixinStandardHelpOptions = true, sortOptions = false,
         description = "Prints sizes and codec usage per storage type (region, entities, poi).")
-final class StatsCommand extends WorldCommand {
+final class StatsCommand extends ReadCommand {
 
     private static final class Totals {
         int regions;
@@ -94,7 +93,7 @@ final class StatsCommand extends WorldCommand {
     /** Counts the live chunks of a {@code .strata} file and tallies their codecs. */
     private static long countStrata(RegionFiles region, Path strata, Totals totals) throws IOException {
         try (RegionContainer container =
-                RegionContainer.open(strata, region.x(), region.z(), ContainerOptions.DEFAULT)) {
+                RegionContainer.openReadOnly(strata, region.x(), region.z())) {
             int[] present = container.presentIndexes().toArray();
             for (int index : present) {
                 ChunkEntry entry = container.entry(index & 31, index >> 5).orElseThrow();

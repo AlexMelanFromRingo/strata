@@ -381,7 +381,7 @@ class ConvertExportTest {
     }
 
     @Test
-    void aRunningServerBlocksConvertAndExport(@TempDir Path w) throws IOException {
+    void aRunningServerBlocksEveryCommand(@TempDir Path w) throws IOException {
         TestWorlds.synthetic(w);
         Path lock = w.resolve("session.lock");
         Files.writeString(lock, "\u2603");
@@ -390,16 +390,169 @@ class ConvertExportTest {
         try (FileChannel channel = FileChannel.open(lock, WRITE); FileLock held = channel.tryLock()) {
             assertThat(held).isNotNull();
 
+            // everything that changes a file refuses, and there is no way around it
             assertThat(run("convert", w.toString())).isEqualTo(1);
-            assertThat(err).contains("in use").contains("session.lock");
+            assertThat(err).contains("in use").contains("session.lock").doesNotContain("--allow-live");
             assertThat(run("export", w.toString())).isEqualTo(1);
+            assertThat(err).contains("in use");
+            assertThat(run("train-dict", w.toString(), "--type", "region", "--size", "8192", "--set-default"))
+                    .isEqualTo(1);
+            assertThat(err).contains("in use");
+            assertThat(run("convert", "--allow-live", w.toString())).isEqualTo(2);
             assertThat(glob(w, ".mca")).hasSize(mcaFiles);
             assertThat(glob(w, ".strata")).isEmpty();
+            assertThat(w.resolve("strata")).doesNotExist();
 
-            // reading commands do not care
-            assertThat(run("stats", w.toString())).isZero();
+            // the commands that only read refuse too, unless they are told that reading is what is wanted
+            assertThat(run("stats", w.toString())).isEqualTo(1);
+            assertThat(err).contains("in use").contains("--allow-live");
+            assertThat(run("verify", w.toString())).isEqualTo(1);
+            assertThat(err).contains("in use").contains("--allow-live");
+            assertThat(run("stats", "--allow-live", w.toString())).as(err).isZero();
+            assertThat(err).contains("warning").contains("in use");
+            assertThat(run("verify", "--allow-live", w.toString())).as(err).isZero();
+            assertThat(err).contains("warning").contains("in use");
         }
         assertThat(run("convert", w.toString())).as(err).isZero();
+        assertThat(run("stats", w.toString())).as(err).isZero();
+        assertThat(err).isEmpty();
+    }
+
+    @Test
+    void verifyAndStatsNeverChangeAFileThatNeedsRepair(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        assertThat(run("convert", w.toString())).as(err).isZero();
+        Path strata = file(w, REGION, -1, 0, "strata");
+        Path compactTmp = strata.resolveSibling(strata.getFileName() + ".compact.tmp");
+        Files.writeString(compactTmp, "the compaction of a running plugin");
+        // a header that fails its checksum and a torn tail: opened for writing, both would be repaired
+        flipByte(strata, 25);
+        Files.write(strata, new byte[] {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, java.nio.file.StandardOpenOption.APPEND);
+        Map<Path, byte[]> before = contentsOf(w);
+
+        assertThat(run("verify", w.toString())).as(err).isZero();
+        assertThat(run("stats", w.toString())).as(err).isZero();
+        assertThat(run("train-dict", w.toString(), "--type", "region", "--size", "8192")).as(err).isZero();
+
+        Map<Path, byte[]> after = contentsOf(w);
+        after.keySet().removeIf(p -> p.startsWith(w.resolve("strata"))); // the dictionary train-dict installed
+        assertThat(after.keySet()).isEqualTo(before.keySet());
+        before.forEach((path, bytes) -> assertThat(after.get(path)).as(path.toString()).isEqualTo(bytes));
+        assertThat(compactTmp).exists();
+    }
+
+    @Test
+    void verifyAndStatsWorkOnAWorldThatCannotBeWritten(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        assertThat(run("convert", w.toString())).as(err).isZero();
+        org.junit.jupiter.api.Assumptions.assumeTrue(
+                w.getFileSystem().supportedFileAttributeViews().contains("posix"));
+        List<Path> all;
+        try (Stream<Path> walk = Files.walk(w)) {
+            all = walk.sorted(java.util.Comparator.reverseOrder()).toList(); // children before their folders
+        }
+        try {
+            for (Path p : all) {
+                Files.setPosixFilePermissions(p, Files.isDirectory(p)
+                        ? java.nio.file.attribute.PosixFilePermissions.fromString("r-xr-xr-x")
+                        : java.nio.file.attribute.PosixFilePermissions.fromString("r--r--r--"));
+            }
+            org.junit.jupiter.api.Assumptions.assumeFalse(
+                    Files.isWritable(file(w, REGION, 0, 0, "strata")), "running as root, permissions do not apply");
+
+            assertThat(run("verify", w.toString())).as(err).isZero();
+            assertThat(out).contains("OK");
+            assertThat(run("stats", w.toString())).as(err).isZero();
+            assertThat(out).contains("zstd=99");
+        } finally {
+            for (Path p : all) {
+                Files.setPosixFilePermissions(p, Files.isDirectory(p)
+                        ? java.nio.file.attribute.PosixFilePermissions.fromString("rwxr-xr-x")
+                        : java.nio.file.attribute.PosixFilePermissions.fromString("rw-r--r--"));
+            }
+        }
+    }
+
+    // ---- a header that lists no chunks is not proof that there are none ------------------------------------------
+
+    @Test
+    void aWipedHeaderWithSectorDataBehindItIsReportedAndKept(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        Path wiped = file(w, REGION, -1, 0, "mca");
+        zeroTheHeader(wiped, 8192);
+        byte[] wipedBytes = Files.readAllBytes(wiped);
+        assertThat(wipedBytes.length).isGreaterThan(8192);
+
+        assertThat(run("convert", w.toString())).isEqualTo(1);
+
+        assertThat(err).contains(REGION + "/r.-1.0.mca: the header lists no chunks, but the file has data");
+        assertThat(wiped).exists().hasBinaryContent(wipedBytes);
+        assertThat(file(w, REGION, -1, 0, "strata")).doesNotExist();
+        assertThat(glob(w, ".tmp")).isEmpty();
+        assertThat(glob(w, ".mca")).containsExactly(wiped); // every other region was converted
+        assertThat(glob(w, ".strata")).hasSize(7);
+        assertThat(run("convert", "--keep-original", w.toString())).isEqualTo(1); // and so it stays with this flag
+    }
+
+    @Test
+    void aWipedHeaderWithAnMccFileIsReportedAndBothAreKept(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        Path wiped = file(w, REGION, 0, 0, "mca");
+        zeroTheHeader(wiped, 8192);
+        Path mcc = glob(w, ".mcc").get(0);
+        byte[] wipedBytes = Files.readAllBytes(wiped);
+        byte[] mccBytes = Files.readAllBytes(mcc);
+
+        assertThat(run("convert", w.toString())).isEqualTo(1);
+
+        assertThat(err).contains(REGION + "/r.0.0.mca: the header lists no chunks").contains("1 .mcc files");
+        assertThat(wiped).exists().hasBinaryContent(wipedBytes);
+        assertThat(mcc).exists().hasBinaryContent(mccBytes);
+        assertThat(glob(w, ".mca")).containsExactly(wiped);
+    }
+
+    @Test
+    void anEmptyHeaderIsOnlyForgottenIfNothingBelongsToIt(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        Path mcc99 = w.resolve(REGION).resolve("c.288.288.mcc"); // a chunk of region (9, 9)
+        Files.write(mcc99, new byte[] {1, 2, 3});
+        Path headerOnly = Files.write(file(w, REGION, 9, 9, "mca"), new byte[8192]);
+        Path zeroBytes = Files.createFile(file(w, ENTITIES, 8, 8, "mca"));
+        Files.write(w.resolve(ENTITIES).resolve("c.256.256.mcc"), new byte[] {4, 5, 6});
+        Path timestamped = file(w, POI, 7, 7, "mca");
+        byte[] stamps = new byte[8192];
+        stamps[4096 + 3] = 1; // no chunk, but a timestamp: not an all-zero header
+        Files.write(timestamped, stamps);
+        Path truncated = file(w, POI, 6, 6, "mca");
+        Files.write(truncated, new byte[8192 + 10]); // an empty header and a stub of something
+
+        assertThat(run("convert", w.toString())).isEqualTo(1);
+
+        assertThat(err.lines().filter(l -> l.contains("the header lists no chunks")).count()).isEqualTo(4);
+        for (Path kept : List.of(headerOnly, zeroBytes, timestamped, truncated, mcc99)) {
+            assertThat(kept).as(kept.toString()).exists();
+        }
+        assertThat(glob(w, ".mca")).hasSize(4);
+    }
+
+    @Test
+    void anMcaWithAWipedHeaderIsNotProvenByAStrataFileThatHoldsNoChunkEither(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        Path mca = file(w, REGION, 9, 9, "mca");
+        byte[] data = new byte[8192 + 4096];
+        new java.util.Random(1).nextBytes(data);
+        java.util.Arrays.fill(data, 0, 8192, (byte) 0);
+        Files.write(mca, data);
+        try (RegionContainer container = RegionContainer.open(file(w, REGION, 9, 9, "strata"), 9, 9, NO_SYNC)) {
+            container.write(1, 1, new EncodedChunk(CodecId.RAW, 0, 3, new byte[] {1, 2, 3}), 5);
+            container.delete(1, 1, 6); // all it holds is a tombstone: it agrees with a header that lists nothing
+        }
+
+        assertThat(run("convert", w.toString())).isEqualTo(1);
+
+        assertThat(err).contains(REGION + "/r.9.9.mca: the header lists no chunks, but the file has data");
+        assertThat(mca).exists().hasBinaryContent(data);
+        assertThat(file(w, REGION, 9, 9, "strata")).exists();
     }
 
     @Test
@@ -940,6 +1093,32 @@ class ConvertExportTest {
         try (FileChannel channel = FileChannel.open(strata, WRITE)) {
             channel.truncate(end);
         }
+    }
+
+    /** Zeroes the first {@code bytes} of the file: the header of a region file, with its sectors left in place. */
+    private static void zeroTheHeader(Path file, int bytes) throws IOException {
+        try (FileChannel channel = FileChannel.open(file, WRITE)) {
+            channel.write(ByteBuffer.allocate(bytes), 0);
+        }
+    }
+
+    private static void flipByte(Path file, long position) throws IOException {
+        try (FileChannel channel = FileChannel.open(file, READ, WRITE)) {
+            ByteBuffer one = ByteBuffer.allocate(1);
+            channel.read(one, position);
+            channel.write(ByteBuffer.wrap(new byte[] {(byte) (one.get(0) ^ 0x01)}), position);
+        }
+    }
+
+    /** Every regular file below {@code w} with its bytes. */
+    private static Map<Path, byte[]> contentsOf(Path w) throws IOException {
+        Map<Path, byte[]> contents = new java.util.TreeMap<>();
+        try (Stream<Path> walk = Files.walk(w)) {
+            for (Path p : walk.filter(Files::isRegularFile).toList()) {
+                contents.put(p, Files.readAllBytes(p));
+            }
+        }
+        return contents;
     }
 
     /** Sets the stream length of the first chunk of the file to 0 (a chunk that is allocated but empty). */

@@ -14,7 +14,6 @@ import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
 import org.alex_melan.strata.format.codec.ChunkCodec;
 import org.alex_melan.strata.format.codec.ZstdDictionary;
-import org.alex_melan.strata.format.container.ContainerOptions;
 import org.alex_melan.strata.format.container.RegionContainer;
 import org.alex_melan.strata.format.dict.DictionaryTrainer;
 import picocli.CommandLine.Command;
@@ -222,7 +221,7 @@ final class TrainDictCommand extends WorldCommand {
                 }
             };
         }
-        RegionContainer container = RegionContainer.open(file, region.x(), region.z(), ContainerOptions.DEFAULT);
+        RegionContainer container = RegionContainer.openReadOnly(file, region.x(), region.z());
         int[] present = container.presentIndexes().toArray();
         return new ChunkReader() {
             @Override

@@ -144,6 +144,16 @@ import org.jspecify.annotations.Nullable;
  * it), so damage found later is corruption, not a torn append to roll back. {@code null} means only that the slot has
  * no version: never written, deleted, or written only by appends that recovery discarded as tail.
  *
+ * <h2>Read-only mode</h2>
+ *
+ * <p>{@link #openReadOnly} is for tools that must not change anything, such as {@code verify} and {@code stats} of the
+ * CLI, and may look at a region that a server has open. It opens the channel with {@code READ} alone, so the file
+ * cannot be written even by mistake, and it works on read-only media and without write permission. It does not delete
+ * a {@code .compact.tmp} file (a running compaction needs it), and {@link #close} writes no checkpoint or header. The
+ * recovery rules above apply unchanged to what is readable, but only in memory: a torn tail is ignored, not cut off, and
+ * a header that fails its checksum is not rewritten. Everything that would write throws
+ * {@link IllegalStateException}.
+ *
  * <h2>Compaction</h2>
  *
  * <p>{@link #compact} copies the latest record of every slot that holds a chunk, and the tombstones the caller asks
@@ -193,6 +203,8 @@ public final class RegionContainer implements AutoCloseable {
     private final int regionZ;
     private final ContainerOptions options;
     private final ChannelFactory channels;
+    /** Opened by {@link #openReadOnly}: the file is never written, deleted from or truncated. */
+    private final boolean readOnly;
     private final Slot[] slots = new Slot[CHUNKS];
 
     /** Null while there is no file. May be closed by an interrupt; {@link #call} then opens the file again. */
@@ -216,12 +228,14 @@ public final class RegionContainer implements AutoCloseable {
     private boolean headerStale;
     private boolean closed;
 
-    private RegionContainer(Path file, int regionX, int regionZ, ContainerOptions options, ChannelFactory channels) {
+    private RegionContainer(Path file, int regionX, int regionZ, ContainerOptions options, ChannelFactory channels,
+            boolean readOnly) {
         this.file = Objects.requireNonNull(file, "file");
         this.regionX = regionX;
         this.regionZ = regionZ;
         this.options = Objects.requireNonNull(options, "options");
         this.channels = Objects.requireNonNull(channels, "channels");
+        this.readOnly = readOnly;
     }
 
     /**
@@ -237,10 +251,40 @@ public final class RegionContainer implements AutoCloseable {
 
     static RegionContainer open(Path file, int regionX, int regionZ, ContainerOptions opts, ChannelFactory channels)
             throws IOException {
-        RegionContainer container = new RegionContainer(file, regionX, regionZ, opts, channels);
+        return open(file, regionX, regionZ, opts, channels, false);
+    }
+
+    /**
+     * Opens the region for reading only, for tools that look at a region that may be in use (a running server, a
+     * mounted backup, a file the caller may not write): the channel is opened with {@code READ} alone, and the file is
+     * never changed. In particular {@code open} leaves a {@code .compact.tmp} file of a compaction in progress alone,
+     * and {@link #close} writes no checkpoint and no header.
+     *
+     * <p>Recovery (see the class description) still decides what is readable, but only in memory: a torn tail is
+     * ignored and not cut off, a damaged header is not rewritten, and slots are reported as the same R6/R7 rules say.
+     * {@link #write}, {@link #delete}, {@link #flush} and {@link #compact} throw {@link IllegalStateException}. A
+     * missing file is an empty region, as with {@link #open}. The data may of course change under a reader while a
+     * writer is active; what is read is always checked against its checksums.
+     *
+     * @throws StrataFormatException if the file is not a usable region file for these coordinates
+     */
+    public static RegionContainer openReadOnly(Path file, int regionX, int regionZ) throws IOException {
+        return openReadOnly(file, regionX, regionZ, FileChannel::open);
+    }
+
+    static RegionContainer openReadOnly(Path file, int regionX, int regionZ, ChannelFactory channels)
+            throws IOException {
+        return open(file, regionX, regionZ, ContainerOptions.DEFAULT, channels, true);
+    }
+
+    private static RegionContainer open(Path file, int regionX, int regionZ, ContainerOptions opts,
+            ChannelFactory channels, boolean readOnly) throws IOException {
+        RegionContainer container = new RegionContainer(file, regionX, regionZ, opts, channels, readOnly);
         try {
-            // Only a compaction that never reached its rename leaves this: the region file is still the original.
-            Files.deleteIfExists(compactTmp(file));
+            if (!readOnly) {
+                // Only a compaction that never reached its rename leaves this: the region file is still the original.
+                Files.deleteIfExists(compactTmp(file));
+            }
             container.load();
         } catch (Throwable t) {
             RecordIo.closeQuietly(container.channel, t);
@@ -280,6 +324,7 @@ public final class RegionContainer implements AutoCloseable {
      * previous version stays current.
      */
     public synchronized void write(int localX, int localZ, EncodedChunk chunk, int timestampSec) throws IOException {
+        requireWritable();
         int index = index(localX, localZ);
         Objects.requireNonNull(chunk, "chunk");
         byte[] body = chunk.body();
@@ -295,6 +340,7 @@ public final class RegionContainer implements AutoCloseable {
      * previous version stays current.
      */
     public synchronized void delete(int localX, int localZ, int timestampSec) throws IOException {
+        requireWritable();
         int index = index(localX, localZ);
         byte[] header = RecordCodec.encodeRecordHeader(RecordType.TOMBSTONE, 0, index, 0, timestampSec, 0, NO_BODY);
         run(() -> appendSlotRecord(index, header, NO_BODY,
@@ -306,6 +352,7 @@ public final class RegionContainer implements AutoCloseable {
      * every completed write to disk.
      */
     public synchronized void flush() throws IOException {
+        requireWritable();
         run(this::checkpointAndForce);
     }
 
@@ -313,6 +360,10 @@ public final class RegionContainer implements AutoCloseable {
     @Override
     public synchronized void close() throws IOException {
         if (closed) {
+            return;
+        }
+        if (readOnly) {
+            release(null); // nothing to write: a read-only container never changes its file
             return;
         }
         try {
@@ -372,6 +423,7 @@ public final class RegionContainer implements AutoCloseable {
      */
     public synchronized void compact(IntPredicate keepTombstone) throws IOException {
         Objects.requireNonNull(keepTombstone, "keepTombstone");
+        requireWritable();
         run(() -> compactNow(keepTombstone));
     }
 
@@ -381,7 +433,7 @@ public final class RegionContainer implements AutoCloseable {
         if (Files.notExists(file)) {
             return;
         }
-        FileChannel ch = channels.open(file, READ, WRITE);
+        FileChannel ch = openChannel();
         channel = ch;
         long size = ch.size();
         if (size < FILE_HEADER_BYTES) {
@@ -836,7 +888,7 @@ public final class RegionContainer implements AutoCloseable {
         if (old == null) {
             return;
         }
-        channel = channels.open(file, READ, WRITE);
+        channel = openChannel();
         try {
             old.close();
         } catch (IOException e) {
@@ -876,6 +928,17 @@ public final class RegionContainer implements AutoCloseable {
         if (closed) {
             throw new IllegalStateException("region container " + file + " is closed");
         }
+    }
+
+    private void requireWritable() {
+        if (readOnly) {
+            throw new IllegalStateException("region container " + file + " was opened read-only");
+        }
+    }
+
+    /** The region file's channel: read-only containers must not even be able to write. */
+    private FileChannel openChannel() throws IOException {
+        return readOnly ? channels.open(file, READ) : channels.open(file, READ, WRITE);
     }
 
     private StrataFormatException corruptChunk(int index, ChunkEntry entry, String why) {

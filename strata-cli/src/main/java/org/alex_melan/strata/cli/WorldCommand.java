@@ -12,7 +12,12 @@ import picocli.CommandLine.Spec;
 
 /**
  * A command that works on one world folder. Exit codes: 0 success, 1 data errors (some of them are reported and the
- * rest of the world is still processed), 2 wrong arguments or a path that is not a world.
+ * rest of the world is still processed) or a world that a server is using, 2 wrong arguments or a path that is not a
+ * world.
+ *
+ * <p>Every command looks at {@code session.lock} first: Minecraft keeps it locked while a server runs, and a world
+ * under a server is neither converted nor exported nor given a dictionary. Only the read-only commands
+ * ({@link ReadCommand}) can be told to go on with {@code --allow-live}.
  */
 abstract class WorldCommand implements Callable<Integer> {
 
@@ -40,12 +45,19 @@ abstract class WorldCommand implements Callable<Integer> {
                 err.println("error: " + e.getMessage());
                 return EXIT_USAGE;
             }
-            if (changesFiles()) {
-                Optional<String> inUse = ctx.inUse();
-                if (inUse.isPresent()) {
-                    err.println("error: " + inUse.get());
+            Optional<String> inUse = ctx.inUse();
+            if (inUse.isPresent()) {
+                if (!readOnly()) {
+                    err.println("error: " + inUse.get() + " (stop the server first)");
                     return EXIT_DATA_ERRORS;
                 }
+                if (!allowLive()) {
+                    err.println("error: " + inUse.get() + " (stop the server first, or use --allow-live to read it"
+                            + " anyway)");
+                    return EXIT_DATA_ERRORS;
+                }
+                err.println("warning: " + inUse.get() + "; reading anyway (--allow-live). Nothing is changed, but a"
+                        + " chunk that the server is writing right now may be reported as damaged");
             }
             run(ctx);
             return ctx.reporter().hasErrors() ? EXIT_DATA_ERRORS : EXIT_OK;
@@ -58,8 +70,17 @@ abstract class WorldCommand implements Callable<Integer> {
     /** Validates the options beyond what picocli checks; throws {@link picocli.CommandLine.ParameterException}. */
     void checkArguments() {}
 
-    /** Whether the command replaces or deletes files of the world (and so must not run under a server). */
-    boolean changesFiles() {
+    /**
+     * Whether the command opens every file of the world read-only (and writes nothing, not even a dictionary). Any
+     * other command changes files and refuses to run while a server holds the world. A read-only command refuses too,
+     * unless {@link #allowLive()}.
+     */
+    boolean readOnly() {
+        return false;
+    }
+
+    /** Whether the user asked to read a world that a server is using; only read-only commands can be asked. */
+    boolean allowLive() {
         return false;
     }
 

@@ -57,6 +57,9 @@ import picocli.CommandLine.ParameterException;
 final class ConvertCommand extends WorldCommand {
 
     /** The container's own fsyncs would dominate: the file is forced once, when it is closed. */
+    /** The header of an Anvil file: 1024 sector entries and 1024 timestamps of 4 bytes. */
+    private static final int EMPTY_HEADER_BYTES = 8192;
+
     private static final ContainerOptions TEMPORARY_FILE = new ContainerOptions(false, 256, 0.25, 262_144);
 
     @Option(names = "--keep-original", description = "Do not delete the .mca/.mcc files after they are proven.")
@@ -87,11 +90,6 @@ final class ConvertCommand extends WorldCommand {
         if (level < 1 || level > 22) {
             throw new ParameterException(spec.commandLine(), "--level must be between 1 and 22, not " + level);
         }
-    }
-
-    @Override
-    boolean changesFiles() {
-        return true;
     }
 
     @Override
@@ -142,6 +140,11 @@ final class ConvertCommand extends WorldCommand {
             lines.add(ctx.label(strata) + ": does not match " + mca.getFileName() + ", so neither file was touched");
             throw new RegionFailure(lines);
         }
+        if (!keepOriginal && headerListsNoChunks(mca)) {
+            // Equal "no chunks" on both sides proves nothing about an .mca whose header was wiped but whose sectors are
+            // still there.
+            requireNoDataBehindEmptyHeader(ctx, mca, before);
+        }
         completed++;
         if (!keepOriginal) {
             deleteOriginals(ctx, mca, before);
@@ -173,7 +176,7 @@ final class ConvertCommand extends WorldCommand {
         Files.deleteIfExists(tmp); // left by a run that crashed; nothing else ever writes this name
         int count;
         try {
-            count = writeTemporary(ctx, region, mca, tmp, dictionary);
+            count = writeTemporary(ctx, region, mca, tmp, dictionary, before);
             if (count > 0) {
                 beforeProof.accept(tmp);
                 List<String> problems =
@@ -214,11 +217,12 @@ final class ConvertCommand extends WorldCommand {
      * @throws RegionFailure naming every chunk that could not be read or encoded; the caller deletes {@code tmp}
      */
     private int writeTemporary(WorldContext ctx, RegionFiles region, Path mca, Path tmp,
-            @Nullable ZstdDictionary dictionary) throws IOException {
+            @Nullable ZstdDictionary dictionary, FileStates before) throws IOException {
         String label = ctx.label(mca);
         try (AnvilRegionReader reader = AnvilRegionReader.open(mca)) {
             int[] present = reader.presentIndexes().toArray();
             if (present.length == 0) {
+                requireNoDataBehindEmptyHeader(ctx, mca, before);
                 return 0;
             }
             RegionContainer container = RegionContainer.open(tmp, region.x(), region.z(), TEMPORARY_FILE);
@@ -260,6 +264,40 @@ final class ConvertCommand extends WorldCommand {
             }
             return present.length;
         }
+    }
+
+    /**
+     * An {@code .mca} whose header lists no chunk may be deleted without a trace only if it really is empty: a file of
+     * 0 bytes (what vanilla leaves behind), or exactly 8192 bytes that are all zero, and no {@code .mcc} file belongs
+     * to the region. The reader takes any longer file with a zero header as an empty region, but there the header may
+     * have been wiped while the sectors (and {@code .mcc} files) still hold chunks that can be recovered by scanning
+     * them; such a region is reported and everything is kept. Returns normally if the file is empty.
+     *
+     * @throws RegionFailure if the file holds more than an empty header, or a {@code .mcc} file exists
+     */
+    private void requireNoDataBehindEmptyHeader(WorldContext ctx, Path mca, FileStates before) throws IOException {
+        long size = Files.size(mca);
+        if (before.externals().isEmpty() && (size == 0 || size == EMPTY_HEADER_BYTES && allZero(mca))) {
+            return;
+        }
+        throw new RegionFailure(ctx.label(mca) + ": the header lists no chunks, but the file has data (" + size
+                + " bytes" + (before.externals().isEmpty() ? "" : ", " + before.externals().size() + " .mcc files")
+                + "); it may be damaged, so nothing was converted or deleted");
+    }
+
+    private static boolean headerListsNoChunks(Path mca) throws IOException {
+        try (AnvilRegionReader reader = AnvilRegionReader.open(mca)) {
+            return reader.presentIndexes().findAny().isEmpty();
+        }
+    }
+
+    private static boolean allZero(Path file) throws IOException {
+        for (byte b : Files.readAllBytes(file)) {
+            if (b != 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

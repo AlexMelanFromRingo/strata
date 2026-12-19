@@ -9,7 +9,6 @@ import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
 import org.alex_melan.strata.format.codec.ChunkCodec;
 import org.alex_melan.strata.format.container.ChunkEntry;
-import org.alex_melan.strata.format.container.ContainerOptions;
 import org.alex_melan.strata.format.container.RegionContainer;
 
 /**
@@ -43,7 +42,7 @@ final class RegionComparer {
         try (reader) {
             RegionContainer container;
             try {
-                container = RegionContainer.open(strata, regionX, regionZ, ContainerOptions.DEFAULT);
+                container = RegionContainer.openReadOnly(strata, regionX, regionZ);
             } catch (StrataFormatException e) {
                 return List.of(strataLabel + ": " + Text.chunkReason(e, strata, 0, 0));
             }

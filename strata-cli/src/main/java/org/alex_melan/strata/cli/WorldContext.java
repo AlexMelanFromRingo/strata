@@ -97,7 +97,8 @@ final class WorldContext {
 
     /**
      * Whether a running server holds the world: Minecraft keeps {@code session.lock} locked for as long as it runs.
-     * Converting under a server would lose whatever it writes afterwards to the files that were just replaced.
+     * Converting under a server would lose whatever it writes afterwards to the files that were just replaced, and
+     * reading what it is writing may report damage that is only a write in progress.
      *
      * @return what to tell the user, or empty if the world is free (or the file system cannot tell)
      */
@@ -106,8 +107,7 @@ final class WorldContext {
         if (!Files.isRegularFile(lock)) {
             return Optional.empty();
         }
-        String message = "the world is in use: " + label(lock) + " is locked by another process"
-                + " (stop the server first)";
+        String message = "the world is in use: " + label(lock) + " is locked by another process";
         try (FileChannel channel = FileChannel.open(lock, READ);
                 FileLock held = channel.tryLock(0, Long.MAX_VALUE, true)) {
             return held == null ? Optional.of(message) : Optional.empty();
