@@ -4,8 +4,10 @@ import com.github.luben.zstd.Zstd;
 import com.github.luben.zstd.ZstdCompressCtx;
 import com.github.luben.zstd.ZstdDictDecompress;
 import com.github.luben.zstd.ZstdException;
+import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.Optional;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.jspecify.annotations.Nullable;
 
@@ -41,7 +43,9 @@ public final class ChunkCodec {
     /**
      * Decodes a chunk back to its original bytes (a fresh array the caller may modify).
      *
-     * @param dicts supplies the dictionary named by {@code chunk.dictId()}; only consulted when that id is not 0
+     * @param dicts supplies the dictionary named by {@code chunk.dictId()}; only consulted when that id is not 0. An
+     *     {@link UncheckedIOException} it throws (a dictionary that exists but cannot be loaded) is reported as a
+     *     {@code StrataFormatException} whose cause is the underlying {@code IOException}
      * @throws StrataFormatException if the chunk is malformed or corrupt, the dictionary is unavailable or does not
      *     match, or the decoded length differs from {@code chunk.rawLength()}
      */
@@ -92,7 +96,7 @@ public final class ChunkCodec {
 
         ZstdDictDecompress dictionary = null;
         if (dictId != 0) {
-            ZstdDictionary dict = dicts.resolve(dictId)
+            ZstdDictionary dict = resolveDictionary(dicts, dictId)
                     .orElseThrow(() -> new StrataFormatException(
                             "Missing zstd dictionary 0x" + hex(dictId) + " required to decode chunk"));
             if (dict.id() != dictId) {
@@ -123,6 +127,21 @@ public final class ChunkCodec {
             throw new StrataFormatException("Zstd frame decoded to " + decoded + " bytes but rawLength is " + rawLength);
         }
         return out;
+    }
+
+    /**
+     * A resolver cannot throw checked exceptions, so one that fails to read a dictionary it knows about (damaged or
+     * unreadable file) reports it as an {@link UncheckedIOException}. That is an error here, not a missing dictionary,
+     * and decoding promises {@link StrataFormatException} rather than a stray runtime exception.
+     */
+    private static Optional<ZstdDictionary> resolveDictionary(DictionaryResolver dicts, int dictId)
+            throws StrataFormatException {
+        try {
+            return dicts.resolve(dictId);
+        } catch (UncheckedIOException e) {
+            throw new StrataFormatException("Cannot load zstd dictionary 0x" + hex(dictId)
+                    + " required to decode chunk: " + e.getCause().getMessage(), e.getCause());
+        }
     }
 
     private static String hex(int value) {

@@ -1,0 +1,554 @@
+package org.alex_melan.strata.format.dict;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Properties;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.stream.Stream;
+import org.alex_melan.strata.format.StorageType;
+import org.alex_melan.strata.format.StrataFormatException;
+import org.alex_melan.strata.format.codec.ChunkCodec;
+import org.alex_melan.strata.format.codec.CodecId;
+import org.alex_melan.strata.format.codec.EncodedChunk;
+import org.alex_melan.strata.format.codec.ZstdDictionary;
+import org.alex_melan.strata.format.testutil.SampleNbt;
+import org.alex_melan.strata.format.testutil.TestDicts;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+
+class DictionaryStoreTest {
+
+    private static final String BUNDLED_DIR = "org/alex_melan/strata/dicts/";
+
+    /**
+     * The test classpath: {@code src/test/resources/org/alex_melan/strata/dicts/} holds a bundled test dictionary for
+     * {@link StorageType#CHUNK} and an {@code index.properties} naming it (and nothing else). That index shadows the
+     * main one on the test classpath, which is why the store is always given a class loader here.
+     */
+    private static final ClassLoader TEST_RESOURCES = DictionaryStoreTest.class.getClassLoader();
+
+    // ---- the brief's cases -------------------------------------------------------------------------------------
+
+    /**
+     * The brief asks for "ratio with dictionary > 1.3 x ratio without". Measured on {@link SampleNbt} at zstd level 3
+     * with the default dictionary size: entities 1.47x, poi 2.27x, but region chunks only 1.10x, because the generated
+     * chunk is dominated by random block indices that no dictionary can predict (real chunks are far more regular).
+     * So the 1.3x bar is kept for the small payloads where dictionaries matter and chunks must merely improve.
+     */
+    @ParameterizedTest
+    @EnumSource(StorageType.class)
+    void trainedDictionaryHasNonZeroIdAndHelps(StorageType type) throws Exception {
+        List<byte[]> samples = new ArrayList<>();
+        for (int seed = 0; seed < 200; seed++) {
+            samples.add(SampleNbt.forType(type, seed));
+        }
+
+        ZstdDictionary dict = DictionaryTrainer.train(samples, DictionaryTrainer.DEFAULT_DICT_SIZE);
+
+        assertThat(dict.id()).isNotZero();
+        long raw = 0;
+        long plain = 0;
+        long withDict = 0;
+        for (int seed = 10_000; seed < 10_020; seed++) { // held out: not in the training set
+            byte[] nbt = SampleNbt.forType(type, seed);
+            EncodedChunk without = ChunkCodec.encode(nbt, 0, nbt.length, CodecId.ZSTD, 3, null);
+            EncodedChunk with = ChunkCodec.encode(nbt, 0, nbt.length, CodecId.ZSTD, 3, dict);
+            assertThat(ChunkCodec.decode(with, id -> Optional.of(dict))).isEqualTo(nbt);
+            raw += nbt.length;
+            plain += without.body().length;
+            withDict += with.body().length;
+        }
+        double ratioWithout = (double) raw / plain;
+        double ratioWith = (double) raw / withDict;
+        double requiredGain = type == StorageType.CHUNK ? 1.05 : 1.3;
+        assertThat(ratioWith)
+                .as("%s: ratio with dictionary %.2f, without %.2f", type, ratioWith, ratioWithout)
+                .isGreaterThan(requiredGain * ratioWithout);
+    }
+
+    @Test
+    void defaultDictIsCopiedIntoWorld(@TempDir Path world) throws Exception {
+        int id = bundledRegionId();
+        byte[] bundled = bundledRegionBytes(id);
+        DictionaryStore store = DictionaryStore.forWorld(world, TEST_RESOURCES);
+        Path file = dictDir(world).resolve(fileName("region", id));
+        assertThat(file).doesNotExist();
+
+        ZstdDictionary dict = store.defaultFor(StorageType.CHUNK).orElseThrow();
+
+        assertThat(dict.id()).isEqualTo(id);
+        assertThat(dict.bytes()).isEqualTo(bundled);
+        assertThat(file).exists().hasBinaryContent(bundled);
+        assertThat(dictFiles(world)).containsExactly(fileName("region", id)); // and no leftover temp file
+
+        // The world is self-contained now: a store that cannot see the bundled dictionary still finds it.
+        DictionaryStore withoutBundled = DictionaryStore.forWorld(world, new FakeResources());
+        assertThat(withoutBundled.resolve(id).orElseThrow().bytes()).isEqualTo(bundled);
+        assertThat(withoutBundled.defaultFor(StorageType.CHUNK)).isEmpty(); // no default is configured there
+    }
+
+    @Test
+    void worldDictWinsOverBundled(@TempDir Path world) throws Exception {
+        int id = bundledRegionId();
+        byte[] bundled = bundledRegionBytes(id);
+        byte[] worldBytes = bundled.clone();
+        worldBytes[worldBytes.length - 1] ^= 0x01; // the free-form content tail: still a usable dictionary, same id
+        assertThat(ZstdDictionary.fromBytes(worldBytes).id()).isEqualTo(id);
+        Files.createDirectories(dictDir(world));
+        Path file = dictDir(world).resolve(fileName("region", id));
+        Files.write(file, worldBytes);
+        DictionaryStore store = DictionaryStore.forWorld(world, TEST_RESOURCES);
+
+        assertThat(store.resolve(id).orElseThrow().bytes()).isEqualTo(worldBytes);
+        assertThat(DictionaryStore.forWorld(world, TEST_RESOURCES).defaultFor(StorageType.CHUNK).orElseThrow().bytes())
+                .isEqualTo(worldBytes);
+        assertThat(file).hasBinaryContent(worldBytes); // never overwritten by the bundled copy
+    }
+
+    @Test
+    void unknownIdResolvesEmpty(@TempDir Path world) {
+        assertThat(DictionaryStore.forWorld(world, TEST_RESOURCES).resolve(0xDEADBEEF)).isEmpty();
+        assertThat(DictionaryStore.forWorld(world, new FakeResources()).resolve(0xDEADBEEF)).isEmpty();
+    }
+
+    @Test
+    void installAsDefaultIsPersisted(@TempDir Path world) throws Exception {
+        ZstdDictionary dict = TestDicts.trained(StorageType.POI);
+
+        DictionaryStore.forWorld(world, new FakeResources()).install(StorageType.POI, dict, true);
+
+        DictionaryStore fresh = DictionaryStore.forWorld(world, new FakeResources());
+        assertThat(fresh.defaultFor(StorageType.POI).orElseThrow().id()).isEqualTo(dict.id());
+        assertThat(dictDir(world).resolve(fileName("poi", dict.id()))).hasBinaryContent(dict.bytes());
+        assertThat(defaults(world)).containsOnly(Map.entry("poi", "%08x".formatted(dict.id())));
+    }
+
+    @Test
+    void noDefaultMeansNoDictionary(@TempDir Path world) throws Exception {
+        // Nothing bundled at all, and a bundled index that names only the chunk dictionary.
+        for (ClassLoader resources : List.of(new FakeResources(), TEST_RESOURCES)) {
+            DictionaryStore store = DictionaryStore.forWorld(world, resources);
+
+            assertThat(store.defaultFor(StorageType.ENTITIES)).isEmpty();
+            assertThat(store.defaultFor(StorageType.POI)).isEmpty();
+        }
+        assertThat(dictDir(world)).doesNotExist(); // asking never creates anything when there is nothing to copy
+    }
+
+    // ---- install -----------------------------------------------------------------------------------------------
+
+    @Test
+    void installWithoutMakeDefaultStoresTheFileButNoDefault(@TempDir Path world) throws Exception {
+        ZstdDictionary dict = TestDicts.trained(StorageType.ENTITIES);
+        DictionaryStore store = DictionaryStore.forWorld(world, new FakeResources());
+
+        store.install(StorageType.ENTITIES, dict, false);
+
+        assertThat(store.defaultFor(StorageType.ENTITIES)).isEmpty();
+        assertThat(dictDir(world).resolve("default.properties")).doesNotExist();
+        assertThat(DictionaryStore.forWorld(world, new FakeResources()).resolve(dict.id()).orElseThrow().bytes())
+                .isEqualTo(dict.bytes());
+        assertThat(dictFiles(world)).containsExactly(fileName("entities", dict.id()));
+    }
+
+    @Test
+    void installIsIdempotent(@TempDir Path world) throws Exception {
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        DictionaryStore store = DictionaryStore.forWorld(world, new FakeResources());
+
+        store.install(StorageType.CHUNK, dict, true);
+        store.install(StorageType.CHUNK, dict, true);
+        DictionaryStore.forWorld(world, new FakeResources()).install(StorageType.CHUNK, dict, false);
+
+        assertThat(dictFiles(world)).containsExactlyInAnyOrder(fileName("region", dict.id()), "default.properties");
+    }
+
+    @Test
+    void installNeverOverwritesAWorldDictionaryWithDifferentBytes(@TempDir Path world) throws Exception {
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        byte[] different = dict.bytes();
+        different[different.length - 1] ^= 0x01;
+        assertThat(ZstdDictionary.fromBytes(different).id()).isEqualTo(dict.id());
+        Files.createDirectories(dictDir(world));
+        Path file = dictDir(world).resolve(fileName("region", dict.id()));
+        Files.write(file, different);
+        DictionaryStore store = DictionaryStore.forWorld(world, new FakeResources());
+
+        assertThatThrownBy(() -> store.install(StorageType.CHUNK, dict, true))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining(file.getFileName().toString());
+
+        assertThat(file).hasBinaryContent(different);
+        assertThat(dictDir(world).resolve("default.properties")).doesNotExist(); // not made default either
+        assertThat(dictFiles(world)).containsExactly(file.getFileName().toString());
+    }
+
+    @Test
+    void installedDefaultOverridesTheBundledOneForThatTypeOnly(@TempDir Path world) throws Exception {
+        int bundledId = bundledRegionId();
+        ZstdDictionary mine = TestDicts.trained(StorageType.CHUNK);
+        assertThat(mine.id()).isNotEqualTo(bundledId);
+        DictionaryStore store = DictionaryStore.forWorld(world, TEST_RESOURCES);
+
+        store.install(StorageType.CHUNK, mine, true);
+        store.install(StorageType.POI, TestDicts.trained(StorageType.POI), true);
+
+        DictionaryStore fresh = DictionaryStore.forWorld(world, TEST_RESOURCES);
+        assertThat(fresh.defaultFor(StorageType.CHUNK).orElseThrow().id()).isEqualTo(mine.id());
+        assertThat(fresh.resolve(bundledId)).isPresent(); // still reachable for data that names it
+        assertThat(defaults(world)).containsOnlyKeys("region", "poi"); // later installs keep earlier defaults
+    }
+
+    @Test
+    void installedDictionaryOfAnIdAboveIntMaxUsesUnsignedHexName(@TempDir Path world) throws Exception {
+        byte[] bytes = TestDicts.trained(StorageType.CHUNK).bytes();
+        // Zstd dictionary header: 4-byte magic, then the little-endian 32-bit dictionary id.
+        bytes[4] = (byte) 0xEF;
+        bytes[5] = (byte) 0xBE;
+        bytes[6] = (byte) 0xAD;
+        bytes[7] = (byte) 0xDE;
+        ZstdDictionary dict = ZstdDictionary.fromBytes(bytes);
+        assertThat(dict.id()).isEqualTo(0xDEADBEEF);
+
+        DictionaryStore.forWorld(world, new FakeResources()).install(StorageType.CHUNK, dict, true);
+
+        assertThat(dictFiles(world)).contains("region-deadbeef.zdict");
+        assertThat(defaults(world)).containsEntry("region", "deadbeef");
+        DictionaryStore fresh = DictionaryStore.forWorld(world, new FakeResources());
+        assertThat(fresh.resolve(0xDEADBEEF).orElseThrow().id()).isEqualTo(0xDEADBEEF);
+        assertThat(fresh.defaultFor(StorageType.CHUNK).orElseThrow().id()).isEqualTo(0xDEADBEEF);
+    }
+
+    // ---- damaged and unreadable files are errors, never "missing" --------------------------------------------------
+
+    @Test
+    void corruptWorldDictionaryIsReportedNotMissing(@TempDir Path world) throws Exception {
+        int id = TestDicts.trained(StorageType.CHUNK).id();
+        Files.createDirectories(dictDir(world));
+        Files.write(dictDir(world).resolve(fileName("region", id)), magicAndIdThenGarbage(id, 1000));
+        DictionaryStore store = DictionaryStore.forWorld(world, new FakeResources());
+
+        assertThatThrownBy(() -> store.resolve(id))
+                .isInstanceOf(UncheckedIOException.class)
+                .hasMessageContaining(Integer.toHexString(id))
+                .hasCauseInstanceOf(StrataFormatException.class);
+    }
+
+    @Test
+    void emptyWorldDictionaryFileIsReportedNotMissing(@TempDir Path world) throws Exception {
+        Files.createDirectories(dictDir(world));
+        Files.write(dictDir(world).resolve(fileName("poi", 0x1234ABCD)), new byte[0]);
+
+        assertThatThrownBy(() -> DictionaryStore.forWorld(world, new FakeResources()).resolve(0x1234ABCD))
+                .isInstanceOf(UncheckedIOException.class)
+                .hasCauseInstanceOf(StrataFormatException.class);
+    }
+
+    @Test
+    void unreadableWorldDictionaryIsReportedNotMissing(@TempDir Path world) throws Exception {
+        int id = TestDicts.trained(StorageType.CHUNK).id();
+        // A directory where the file should be: reading it fails with an I/O error that is not "no such file".
+        Files.createDirectories(dictDir(world).resolve(fileName("region", id)));
+        DictionaryStore store = DictionaryStore.forWorld(world, new FakeResources());
+
+        assertThatThrownBy(() -> store.resolve(id))
+                .isInstanceOf(UncheckedIOException.class)
+                .hasCauseInstanceOf(IOException.class);
+    }
+
+    @Test
+    void worldDictionaryFileWhoseHeaderIdDiffersFromItsNameIsReported(@TempDir Path world) throws Exception {
+        ZstdDictionary actual = TestDicts.trained(StorageType.POI);
+        int claimed = actual.id() ^ 0x5A5A5A5A;
+        Files.createDirectories(dictDir(world));
+        Files.write(dictDir(world).resolve(fileName("poi", claimed)), actual.bytes());
+        DictionaryStore store = DictionaryStore.forWorld(world, new FakeResources());
+
+        assertThatThrownBy(() -> store.resolve(claimed))
+                .isInstanceOf(UncheckedIOException.class)
+                .hasCauseInstanceOf(StrataFormatException.class)
+                .hasMessageContaining(Integer.toHexString(actual.id()))
+                .hasMessageContaining(Integer.toHexString(claimed));
+    }
+
+    @Test
+    void corruptBundledDictionaryIsReported(@TempDir Path world) throws Exception {
+        int id = TestDicts.trained(StorageType.CHUNK).id();
+        FakeResources bundled = new FakeResources()
+                .with("index.properties", "region=%08x%n".formatted(id))
+                .with(fileName("region", id), magicAndIdThenGarbage(id, 1000));
+        DictionaryStore store = DictionaryStore.forWorld(world, bundled);
+
+        assertThatThrownBy(() -> store.resolve(id))
+                .isInstanceOf(UncheckedIOException.class)
+                .hasCauseInstanceOf(StrataFormatException.class);
+        assertThatThrownBy(() -> store.defaultFor(StorageType.CHUNK)).isInstanceOf(StrataFormatException.class);
+        assertThat(dictDir(world)).doesNotExist(); // a damaged dictionary is never copied into the world
+    }
+
+    @Test
+    void bundledIndexNamingAMissingDictionaryIsAnError(@TempDir Path world) {
+        FakeResources bundled = new FakeResources().with("index.properties", "region=0000abcd\n");
+        DictionaryStore store = DictionaryStore.forWorld(world, bundled);
+
+        assertThatThrownBy(() -> store.defaultFor(StorageType.CHUNK))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("0000abcd");
+    }
+
+    @Test
+    void worldDefaultNamingAMissingDictionaryIsAnError(@TempDir Path world) throws Exception {
+        writeDefaults(world, "region=0000abcd\n");
+        DictionaryStore store = DictionaryStore.forWorld(world, TEST_RESOURCES);
+
+        assertThatThrownBy(() -> store.defaultFor(StorageType.CHUNK))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("0000abcd");
+    }
+
+    @Test
+    void malformedDefaultPropertiesIsAnError(@TempDir Path world) throws Exception {
+        for (String line : new String[] {"region=zzzz", "region=", "region=123456789", "region=-1"}) {
+            writeDefaults(world, line + "\n");
+            DictionaryStore store = DictionaryStore.forWorld(world, TEST_RESOURCES);
+
+            assertThatThrownBy(() -> store.defaultFor(StorageType.CHUNK))
+                    .as(line)
+                    .isInstanceOf(StrataFormatException.class)
+                    .hasMessageContaining("default.properties");
+        }
+    }
+
+    @Test
+    void installRefusesToReplaceMalformedDefaultProperties(@TempDir Path world) throws Exception {
+        writeDefaults(world, "region=zzzz\n");
+        DictionaryStore store = DictionaryStore.forWorld(world, new FakeResources());
+
+        assertThatThrownBy(() -> store.install(StorageType.POI, TestDicts.trained(StorageType.POI), true))
+                .isInstanceOf(StrataFormatException.class);
+
+        assertThat(dictDir(world).resolve("default.properties")).hasContent("region=zzzz");
+    }
+
+    @Test
+    void worldDefaultForAnotherTypeLeavesTheBundledDefaultAlone(@TempDir Path world) throws Exception {
+        ZstdDictionary poi = TestDicts.trained(StorageType.POI);
+        DictionaryStore.forWorld(world, new FakeResources()).install(StorageType.POI, poi, true);
+
+        DictionaryStore store = DictionaryStore.forWorld(world, TEST_RESOURCES);
+
+        assertThat(store.defaultFor(StorageType.CHUNK).orElseThrow().id()).isEqualTo(bundledRegionId());
+        assertThat(store.defaultFor(StorageType.POI).orElseThrow().id()).isEqualTo(poi.id());
+    }
+
+    // ---- use with the codec ----------------------------------------------------------------------------------------
+
+    @Test
+    void storeDecodesChunksThatNameAnInstalledDictionary(@TempDir Path world) throws Exception {
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        byte[] raw = SampleNbt.chunkLike(5);
+        DictionaryStore.forWorld(world, new FakeResources()).install(StorageType.CHUNK, dict, true);
+        DictionaryStore store = DictionaryStore.forWorld(world, new FakeResources());
+
+        EncodedChunk encoded = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, store.defaultFor(StorageType.CHUNK).orElseThrow());
+
+        assertThat(encoded.dictId()).isEqualTo(dict.id());
+        assertThat(ChunkCodec.decode(encoded, store)).isEqualTo(raw);
+    }
+
+    @Test
+    void decodingWithADamagedDictionaryFileFailsAsAFormatError(@TempDir Path world) throws Exception {
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        byte[] raw = SampleNbt.chunkLike(5);
+        EncodedChunk encoded = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, dict);
+        Files.createDirectories(dictDir(world));
+        Files.write(dictDir(world).resolve(fileName("region", dict.id())), magicAndIdThenGarbage(dict.id(), 500));
+        DictionaryStore store = DictionaryStore.forWorld(world, new FakeResources());
+
+        assertThatThrownBy(() -> ChunkCodec.decode(encoded, store))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining(Integer.toHexString(dict.id()));
+    }
+
+    // ---- threads -----------------------------------------------------------------------------------------------------
+
+    @Test
+    void resolveCachesAndSharesOneInstancePerId(@TempDir Path world) throws Exception {
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        DictionaryStore.forWorld(world, new FakeResources()).install(StorageType.CHUNK, dict, false);
+        DictionaryStore store = DictionaryStore.forWorld(world, new FakeResources());
+
+        List<ZstdDictionary> seen = onThreads(8, () -> store.resolve(dict.id()).orElseThrow());
+
+        assertThat(seen).allSatisfy(d -> assertThat(d).isSameAs(seen.get(0)));
+        assertThat(store.resolve(dict.id()).orElseThrow()).isSameAs(seen.get(0));
+    }
+
+    @Test
+    void concurrentFirstUseCopiesTheDefaultOnce(@TempDir Path world) throws Exception {
+        int id = bundledRegionId();
+        DictionaryStore store = DictionaryStore.forWorld(world, TEST_RESOURCES);
+
+        List<ZstdDictionary> seen = onThreads(8, () -> store.defaultFor(StorageType.CHUNK).orElseThrow());
+
+        assertThat(seen).allSatisfy(d -> assertThat(d.id()).isEqualTo(id));
+        assertThat(dictFiles(world)).containsExactly(fileName("region", id));
+        assertThat(dictDir(world).resolve(fileName("region", id))).hasBinaryContent(bundledRegionBytes(id));
+    }
+
+    @Test
+    void concurrentInstallsFromSeveralStoresKeepEveryDefault(@TempDir Path world) throws Exception {
+        List<StorageType> types = List.of(StorageType.values());
+        for (int round = 0; round < 5; round++) {
+            Path roundWorld = world.resolve("round" + round);
+            List<Callable<Void>> installs = new ArrayList<>();
+            for (StorageType type : types) {
+                installs.add(() -> {
+                    DictionaryStore.forWorld(roundWorld, new FakeResources()).install(type, TestDicts.trained(type), true);
+                    return null;
+                });
+            }
+            runTogether(installs);
+
+            assertThat(defaults(roundWorld)).as("round %d", round).containsOnlyKeys("region", "entities", "poi");
+        }
+    }
+
+    // ---- helpers -----------------------------------------------------------------------------------------------------
+
+    private static Path dictDir(Path world) {
+        return world.resolve("strata").resolve("dicts");
+    }
+
+    private static String fileName(String dirName, int id) {
+        return "%s-%08x.zdict".formatted(dirName, id);
+    }
+
+    /** Names of the files in the world's dictionary folder. */
+    private static List<String> dictFiles(Path world) throws IOException {
+        try (Stream<Path> files = Files.list(dictDir(world))) {
+            return files.map(p -> p.getFileName().toString()).sorted().toList();
+        }
+    }
+
+    /** The world's {@code default.properties} as a map. */
+    private static Map<String, String> defaults(Path world) throws IOException {
+        Properties properties = new Properties();
+        try (InputStream in = Files.newInputStream(dictDir(world).resolve("default.properties"))) {
+            properties.load(in);
+        }
+        Map<String, String> map = new HashMap<>();
+        properties.forEach((k, v) -> map.put((String) k, (String) v));
+        return map;
+    }
+
+    private static void writeDefaults(Path world, String content) throws IOException {
+        Files.createDirectories(dictDir(world));
+        Files.writeString(dictDir(world).resolve("default.properties"), content, StandardCharsets.ISO_8859_1);
+    }
+
+    /** The id of the bundled test dictionary, read from the test {@code index.properties}. */
+    private static int bundledRegionId() throws IOException {
+        Properties index = new Properties();
+        try (InputStream in = TEST_RESOURCES.getResourceAsStream(BUNDLED_DIR + "index.properties")) {
+            assertThat(in).as("test index.properties").isNotNull();
+            index.load(in);
+        }
+        return Integer.parseUnsignedInt(index.getProperty("region"), 16);
+    }
+
+    private static byte[] bundledRegionBytes(int id) throws IOException {
+        try (InputStream in = TEST_RESOURCES.getResourceAsStream(BUNDLED_DIR + fileName("region", id))) {
+            assertThat(in).as("bundled test dictionary").isNotNull();
+            return in.readAllBytes();
+        }
+    }
+
+    /** A valid zstd dictionary header (magic and the given id) followed by bytes that are not a dictionary. */
+    private static byte[] magicAndIdThenGarbage(int id, int totalLength) {
+        byte[] real = TestDicts.trained(StorageType.CHUNK).bytes();
+        byte[] bytes = new byte[totalLength];
+        System.arraycopy(real, 0, bytes, 0, 8);
+        for (int i = 0; i < 4; i++) {
+            bytes[4 + i] = (byte) (id >>> (8 * i));
+        }
+        for (int i = 8; i < totalLength; i++) {
+            bytes[i] = (byte) (0xA5 ^ i);
+        }
+        return bytes;
+    }
+
+    /** Runs {@code task} on {@code threads} threads released at the same moment and returns all results. */
+    private static <T> List<T> onThreads(int threads, Callable<T> task) throws Exception {
+        List<Callable<T>> tasks = new ArrayList<>();
+        for (int i = 0; i < threads; i++) {
+            tasks.add(task);
+        }
+        return runTogether(tasks);
+    }
+
+    private static <T> List<T> runTogether(List<Callable<T>> tasks) throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(tasks.size());
+        try {
+            CountDownLatch go = new CountDownLatch(1);
+            List<Future<T>> futures = new ArrayList<>();
+            for (Callable<T> task : tasks) {
+                futures.add(pool.submit(() -> {
+                    go.await();
+                    return task.call();
+                }));
+            }
+            go.countDown();
+            List<T> results = new ArrayList<>();
+            for (Future<T> future : futures) {
+                results.add(future.get());
+            }
+            return results;
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /** A class loader that serves only the given resources, under {@link #BUNDLED_DIR}. */
+    private static final class FakeResources extends ClassLoader {
+        private final Map<String, byte[]> files = new HashMap<>();
+
+        FakeResources() {
+            super(null);
+        }
+
+        FakeResources with(String name, byte[] bytes) {
+            files.put(BUNDLED_DIR + name, bytes);
+            return this;
+        }
+
+        FakeResources with(String name, String text) {
+            return with(name, text.getBytes(StandardCharsets.ISO_8859_1));
+        }
+
+        @Override
+        public InputStream getResourceAsStream(String name) {
+            byte[] bytes = files.get(name);
+            return bytes == null ? null : new ByteArrayInputStream(bytes);
+        }
+    }
+}

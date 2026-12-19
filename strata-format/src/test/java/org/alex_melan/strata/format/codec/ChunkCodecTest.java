@@ -3,6 +3,8 @@ package org.alex_melan.strata.format.codec;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -196,6 +198,25 @@ class ChunkCodecTest {
                 .isInstanceOf(StrataFormatException.class)
                 .hasMessageContaining("dictionary")
                 .hasMessageContaining(Integer.toHexString(chunkDict.id()));
+    }
+
+    @Test
+    void resolverFailingWithUncheckedIoExceptionIsAFormatException() {
+        byte[] raw = SampleNbt.chunkLike(42);
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        EncodedChunk e = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, dict);
+        IOException disk = new IOException("disk on fire");
+
+        // A resolver cannot throw checked exceptions, so a dictionary it cannot read arrives as UncheckedIOException.
+        // decode() promises StrataFormatException only (never a stray RuntimeException), and never "empty data".
+        assertThatThrownBy(() -> ChunkCodec.decode(e, id -> {
+                    throw new UncheckedIOException(disk);
+                }))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("dictionary")
+                .hasMessageContaining(Integer.toHexString(dict.id()))
+                .hasMessageContaining("disk on fire")
+                .hasCause(disk);
     }
 
     @Test
