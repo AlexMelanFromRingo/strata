@@ -472,8 +472,8 @@
     ядра ввода-вывода + отсортированные имена всех классов jar, чей пул констант содержит
     `net/minecraft/world/level/chunk/storage/RegionFile` или `…/RegionFileStorage`; итог — SHA-256 hex.
     Запуск как инструмент: `main(String[] args)` печатает отпечаток jar → им заполнить ресурс для
-    26.1.2 b74 и 26.3 b277 (jar уже скачаны: `/tmp/claude-1000/s/894850530883/scratchpad/paper/versions/26.1.2/paper-26.1.2.jar`,
-    `/tmp/claude-1000/s/894850530883/scratchpad/paper263/versions/26.3/paper-26.3.jar`).
+    26.1.2 b74 и 26.3 b277 (jar уже скачаны: `/home/young-developer/Java/WorldsCompresser/run/cache/paper/26.1.2/versions/26.1.2/paper-26.1.2.jar`,
+    `/home/young-developer/Java/WorldsCompresser/run/cache/paper/26.3/versions/26.3/paper-26.3.jar`).
   - `final class StrataBackend { Mode mode(); ChunkEncoder encoder(StorageType t); RegionBridge acquire(StorageType t, Path storageDir, int regionX, int regionZ, boolean sync) throws IOException; void release(RegionBridge b) throws IOException; DictionaryStore dictionaries(); }`
   - `final class ChunkEncoder { EncodedChunk encode(byte[] raw, int off, int len) throws IOException; }` —
     ZSTD с уровнем из конфига и словарём `defaultFor(type)`; при `verify-writes` декодирует результат и
@@ -574,7 +574,7 @@ assertThat(decide("26.3", OptionalInt.of(278), FINGERPRINT, false, Optional::emp
 - Consumes: `PaperAdapter`, `StrataBackend`, `RegionBridge`, `ChunkEncoder` (Task 9); `ChunkEnvelope` (Task 2).
 - Produces: `org.alex_melan.strata.paper.v26_1_2.Adapter implements PaperAdapter`.
 
-Факты Paper 26.1.2 build 74 (проверены по байткоду; исходники — `/tmp/claude-1000/s/894850530883/scratchpad/paper/dec/`):
+Факты Paper 26.1.2 build 74 (проверены по байткоду; исходники — `/home/young-developer/Java/WorldsCompresser/run/cache/paper/26.1.2/dec/`):
 - Хранилища мира: `MoonriseRegionFileIO.getControllerFor(level, type).getCache()` для
   `RegionFileType.CHUNK_DATA → CHUNK`, `POI_DATA → POI`, `ENTITY_DATA → ENTITIES`; `level = ((CraftWorld) world).getHandle()`.
 - `RegionFileStorage.regionCache` — `public final Long2ObjectLinkedOpenHashMap<RegionFile>`; приватные поля `folder`, `sync`, `info`.
@@ -645,7 +645,7 @@ assertThat(decide("26.3", OptionalInt.of(278), FINGERPRINT, false, Optional::emp
 **Interfaces:**
 - Consumes/Produces: как Task 10; класс `org.alex_melan.strata.paper.v26_3.Adapter`.
 
-Отличия 26.3 build 277 (исходники `/tmp/claude-1000/s/894850530883/scratchpad/paper263/dec/`):
+Отличия 26.3 build 277 (исходники `/home/young-developer/Java/WorldsCompresser/run/cache/paper/26.3/dec/`):
 `regionCache` — `private final Long2ObjectLinkedOpenHashMap<Optional<RegionFile>>`, поэтому кэш
 возвращает `Optional.of(strataRegionFile)`; конструктор `RegionFileStorage(info, folder, sync)` публичный;
 `getRegionFile(ChunkPos)` убран, есть приватный `getRegionFile(ChunkPos, boolean create)`; у `RegionFile`
