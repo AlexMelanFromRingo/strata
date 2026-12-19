@@ -18,7 +18,12 @@ tasks.shadowJar {
     // strata-cli-<version>.jar (no "-all" classifier)
     archiveClassifier = ""
     manifest {
-        // The class itself is added together with the commands in a later task.
-        attributes("Main-Class" to "org.alex_melan.strata.cli.StrataCli")
+        attributes(
+            "Main-Class" to "org.alex_melan.strata.cli.StrataCli",
+            // zstd-jni loads its native library (and, on JDK 22+, uses FFM): without this the JVM prints a
+            // "restricted method" warning on first use.
+            "Enable-Native-Access" to "ALL-UNNAMED",
+            "Implementation-Version" to project.version,
+        )
     }
 }

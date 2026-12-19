@@ -1,0 +1,215 @@
+package org.alex_melan.strata.cli;
+
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.Random;
+import java.util.TreeMap;
+import java.util.stream.Stream;
+import org.alex_melan.strata.format.anvil.AnvilRegionReader;
+import org.alex_melan.strata.format.anvil.AnvilRegionWriter;
+import org.alex_melan.strata.format.anvil.RegionFileNames;
+import org.alex_melan.strata.format.nbt.ArrayTags.LongArrayTag;
+import org.alex_melan.strata.format.nbt.CompoundTag;
+import org.alex_melan.strata.format.nbt.ListTag;
+import org.alex_melan.strata.format.nbt.NbtIo;
+import org.alex_melan.strata.format.nbt.NumericTags.IntTag;
+import org.alex_melan.strata.format.nbt.StringTag;
+
+/** Builds small Minecraft-like worlds for the CLI tests and snapshots every chunk of a world. */
+final class TestWorlds {
+
+    static final String OVERWORLD = "dimensions/minecraft/overworld";
+    static final String NETHER = "dimensions/minecraft/the_nether";
+
+    /** Chunk (5, 7) of region (0, 0) is stored in a {@code .mcc} file: it needs 256 sectors or more. */
+    static final int OVERSIZED_X = 5;
+    static final int OVERSIZED_Z = 7;
+
+    private static final String[] VOCABULARY = {
+        "minecraft:stone", "minecraft:deepslate", "minecraft:dirt", "minecraft:grass_block", "minecraft:sand",
+        "minecraft:water", "minecraft:oak_log", "minecraft:oak_leaves", "minecraft:cobblestone", "minecraft:gravel",
+        "minecraft:coal_ore", "minecraft:iron_ore", "minecraft:tuff", "minecraft:andesite", "minecraft:air",
+    };
+
+    private TestWorlds() {}
+
+    /** A chunk as it sits in an Anvil file: the decompressed stream and the header timestamp. */
+    record Chunk(int timestamp, byte[] bytes) {
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof Chunk other && timestamp == other.timestamp && Arrays.equals(bytes, other.bytes);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * timestamp + Arrays.hashCode(bytes);
+        }
+
+        @Override
+        public String toString() {
+            return "Chunk[timestamp=" + timestamp + ", " + bytes.length + " bytes, hash " + Arrays.hashCode(bytes)
+                    + "]";
+        }
+    }
+
+    /** Only a fingerprint of a chunk, for worlds too big to hold in memory. */
+    record Digest(int timestamp, int length, String sha256) {}
+
+    /**
+     * {@code level.dat} and, under {@code dimensions/minecraft/overworld}, three region files (with negative
+     * coordinates and one oversized chunk), two entities files and two poi files; one more region file in the nether.
+     */
+    static void synthetic(Path world) throws IOException {
+        writeLevelDat(world);
+        Path overworld = world.resolve(OVERWORLD);
+        writeMca(overworld.resolve("region"), 0, 0, 40, 1L, true);
+        writeMca(overworld.resolve("region"), -1, 0, 25, 2L, false);
+        writeMca(overworld.resolve("region"), -1, -2, 25, 3L, false);
+        writeMca(overworld.resolve("entities"), 0, 0, 12, 4L, false);
+        writeMca(overworld.resolve("entities"), -1, -2, 6, 5L, false);
+        writeMca(overworld.resolve("poi"), 0, 0, 10, 6L, false);
+        writeMca(overworld.resolve("poi"), -1, 0, 4, 7L, false);
+        writeMca(world.resolve(NETHER).resolve("region"), 0, 0, 8, 8L, false);
+    }
+
+    static void writeLevelDat(Path world) throws IOException {
+        Files.createDirectories(world);
+        CompoundTag data = new CompoundTag()
+                .put("LevelName", new StringTag("synthetic"))
+                .put("DataVersion", new IntTag(4671));
+        NbtIo.writeGzipAtomic(world.resolve("level.dat"), new CompoundTag().put("Data", data));
+    }
+
+    /**
+     * Writes {@code r.<x>.<z>.mca} with {@code chunks} chunks at deterministic slots; {@code withOversized} adds the
+     * chunk at ({@value #OVERSIZED_X}, {@value #OVERSIZED_Z}) that goes to a {@code .mcc} file.
+     */
+    static Path writeMca(Path dir, int x, int z, int chunks, long seed, boolean withOversized) throws IOException {
+        Files.createDirectories(dir);
+        Path mca = dir.resolve(RegionFileNames.name(x, z, "mca"));
+        AnvilRegionWriter writer = AnvilRegionWriter.create(mca);
+        try {
+            Random slots = new Random(seed);
+            boolean[] used = new boolean[1024];
+            for (int i = 0; i < chunks; i++) {
+                int slot;
+                do {
+                    slot = slots.nextInt(1024);
+                } while (used[slot] || withOversized && slot == OVERSIZED_Z * 32 + OVERSIZED_X);
+                used[slot] = true;
+                writer.write(slot & 31, slot >> 5, payload(seed * 1000 + i), timestamp(seed, i));
+            }
+            if (withOversized) {
+                byte[] noise = new byte[1_300_000];
+                new Random(seed).nextBytes(noise); // incompressible: more than 255 sectors even after deflate
+                writer.write(OVERSIZED_X, OVERSIZED_Z, noise, timestamp(seed, 999));
+            }
+            writer.close();
+        } catch (Throwable t) {
+            writer.abort();
+            throw t;
+        }
+        return mca;
+    }
+
+    private static int timestamp(long seed, int i) {
+        return 1_700_000_000 + (int) seed * 1000 + i;
+    }
+
+    /** A valid NBT document of a few KiB with the repetitive structure real chunks have. */
+    static byte[] payload(long seed) throws IOException {
+        Random rnd = new Random(seed);
+        CompoundTag root = new CompoundTag();
+        root.put("DataVersion", new IntTag(4671));
+        root.put("xPos", new IntTag(rnd.nextInt(2000) - 1000));
+        root.put("zPos", new IntTag(rnd.nextInt(2000) - 1000));
+        root.put("Status", new StringTag("minecraft:full"));
+        ListTag sections = new ListTag();
+        for (int s = 0; s < 4; s++) {
+            CompoundTag section = new CompoundTag();
+            section.put("Y", new IntTag(s - 4));
+            ListTag palette = new ListTag();
+            for (int p = 0; p < 4 + rnd.nextInt(6); p++) {
+                palette.add(new CompoundTag().put("Name", new StringTag(VOCABULARY[rnd.nextInt(VOCABULARY.length)])));
+            }
+            section.put("palette", palette);
+            long[] states = new long[256];
+            for (int i = 0; i < states.length; i++) {
+                states[i] = rnd.nextInt(8) == 0 ? rnd.nextLong() : 0x1111_1111_1111_1111L * rnd.nextInt(3);
+            }
+            section.put("data", new LongArrayTag(states));
+            sections.add(section);
+        }
+        root.put("sections", sections);
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        NbtIo.writeNamedRoot(new DataOutputStream(bytes), "", root);
+        return bytes.toByteArray();
+    }
+
+    /** Every chunk of every {@code .mca} below {@code world}, by {@code <path relative to world>#<x>,<z>}. */
+    static TreeMap<String, Chunk> allRawChunks(Path world) throws IOException {
+        TreeMap<String, Chunk> chunks = new TreeMap<>();
+        for (Path mca : mcaFiles(world)) {
+            try (AnvilRegionReader reader = AnvilRegionReader.open(mca)) {
+                for (int index : reader.presentIndexes().toArray()) {
+                    int x = index & 31;
+                    int z = index >> 5;
+                    chunks.put(key(world, mca, x, z), new Chunk(reader.timestamp(x, z), reader.readRaw(x, z)));
+                }
+            }
+        }
+        return chunks;
+    }
+
+    /** Like {@link #allRawChunks} but keeps only a SHA-256 of each chunk. */
+    static TreeMap<String, Digest> allDigests(Path world) throws IOException {
+        TreeMap<String, Digest> digests = new TreeMap<>();
+        for (Path mca : mcaFiles(world)) {
+            try (AnvilRegionReader reader = AnvilRegionReader.open(mca)) {
+                for (int index : reader.presentIndexes().toArray()) {
+                    int x = index & 31;
+                    int z = index >> 5;
+                    byte[] raw = reader.readRaw(x, z);
+                    digests.put(key(world, mca, x, z),
+                            new Digest(reader.timestamp(x, z), raw.length, sha256(raw)));
+                }
+            }
+        }
+        return digests;
+    }
+
+    private static String sha256(byte[] bytes) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static String key(Path world, Path mca, int x, int z) {
+        return world.relativize(mca).toString().replace('\\', '/') + "#" + x + "," + z;
+    }
+
+    private static Iterable<Path> mcaFiles(Path world) throws IOException {
+        try (Stream<Path> walk = Files.walk(world)) {
+            return walk.filter(p -> p.getFileName().toString().endsWith(".mca")).sorted().toList();
+        }
+    }
+
+    /** All regular files below {@code world} whose name ends with {@code suffix}, sorted. */
+    static java.util.List<Path> files(Path world, String suffix) throws IOException {
+        try (Stream<Path> walk = Files.walk(world)) {
+            return walk.filter(Files::isRegularFile)
+                    .filter(p -> p.getFileName().toString().endsWith(suffix))
+                    .sorted()
+                    .toList();
+        }
+    }
+}

@@ -1,0 +1,51 @@
+package org.alex_melan.strata.cli;
+
+import java.io.PrintWriter;
+import java.util.List;
+
+/** Prints data errors as they are found and counts them; a command exits with 1 if there was any. */
+final class Reporter {
+
+    /** More problems than this in one region are summarized: one rotten file must not bury the rest of the output. */
+    private static final int MAX_LINES_PER_REGION = 20;
+
+    private final PrintWriter err;
+    private int errors;
+
+    Reporter(PrintWriter err) {
+        this.err = err;
+    }
+
+    void error(String message) {
+        errors++;
+        err.println("error: " + message);
+    }
+
+    /** The problems of one region, each already a full line ({@code <file> chunk (x,z): <reason>}). */
+    void errors(List<String> lines) {
+        for (int i = 0; i < Math.min(lines.size(), MAX_LINES_PER_REGION); i++) {
+            error(lines.get(i));
+        }
+        if (lines.size() > MAX_LINES_PER_REGION) {
+            errors += lines.size() - MAX_LINES_PER_REGION;
+            err.println("error: ... and " + (lines.size() - MAX_LINES_PER_REGION) + " more problems in this region");
+        }
+    }
+
+    void warning(String message) {
+        err.println("warning: " + message);
+    }
+
+    /** A closing line of a failed run; it is not an error of its own. */
+    void failure(String message) {
+        err.println("FAILED: " + message);
+    }
+
+    boolean hasErrors() {
+        return errors > 0;
+    }
+
+    int errorCount() {
+        return errors;
+    }
+}
