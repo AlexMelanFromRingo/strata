@@ -55,9 +55,12 @@ import org.jspecify.annotations.Nullable;
  * exactly once more (the final save comes after the plugins are disabled); the watcher then arms on its own thread
  * as soon as that write is complete, and the {@link ExitGuard} arms once more when the JVM exits.
  *
- * <p>What stays open: the moment between a save and the check after it (milliseconds), and the startup until
- * {@code ServerLoadEvent} (the guard is lifted from the bootstrapper on). A {@code kill -9} or a power loss in those
- * windows leaves the world unarmed until Strata runs again.
+ * <p><b>Known limits (accepted, ruling T12-a).</b> {@code level.dat} is unarmed on disk (a server without Strata
+ * would open the world) in three windows: the whole startup, from the bootstrapper until {@code ServerLoadEvent}
+ * (seconds to tens of seconds; arming earlier would make Paper's own dimension migration fail); the milliseconds
+ * between each save and the check after it; the milliseconds between the final save and the watcher's re-arm. A
+ * {@code kill -9} or a power loss in one of them leaves the world unarmed until Strata runs again. Closing them would
+ * need Paper itself to write the armed series (reflection on the server's version), deferred to stage 1b.
  */
 final class GuardKeeper implements Listener {
 
@@ -120,6 +123,21 @@ final class GuardKeeper implements Listener {
     @EventHandler(priority = EventPriority.MONITOR)
     public void onWorldSave(WorldSaveEvent event) {
         checkAll();
+    }
+
+    /** Whether the server has finished starting ({@code ServerLoadEvent}); worlds created later come from plugins. */
+    boolean serverStarted() {
+        return active;
+    }
+
+    /**
+     * Arms every protected world now, whether the server has started or not: before the JVM is halted during the
+     * startup ({@link StrataStop}), when no exit hook will run.
+     */
+    void armAll() {
+        for (Path root : roots) {
+            arm(root);
+        }
     }
 
     /** The server has started: arms every world and starts watching them. */

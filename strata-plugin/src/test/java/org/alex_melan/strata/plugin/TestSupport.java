@@ -75,6 +75,16 @@ final class TestSupport {
         }
     }
 
+    /** Records every halt request instead of halting the JVM. */
+    static final class FakeHalt implements ServerHalt {
+        final List<String> reasons = new CopyOnWriteArrayList<>();
+
+        @Override
+        public void halt(String reason) {
+            reasons.add(reason);
+        }
+    }
+
     static StrataConfig config(Mode mode) {
         return config(mode, CorruptChunkPolicy.QUARANTINE, 0.25, 262_144);
     }

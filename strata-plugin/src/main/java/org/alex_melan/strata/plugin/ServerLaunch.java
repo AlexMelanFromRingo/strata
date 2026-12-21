@@ -51,6 +51,13 @@ import org.jspecify.annotations.Nullable;
  * wrong (the world is then not found, and a protected world stays protected). Without {@code sun.java.command} (a JVM
  * that was not started by the {@code java} launcher) the arguments are unknown.
  *
+ * <p><b>Known limits (accepted, ruling T12-a):</b> the space split is used on Windows, with {@code @argfiles}, and
+ * when the command line is longer than the page of {@code /proc/self/cmdline} the JDK reads; a {@code --world} or
+ * {@code --universe} value with spaces may then be misread (normally: the world stays armed and the server refuses it;
+ * in a contrived case another folder named like the first word is disarmed, and armed again when the JVM exits).
+ * Paper's parser (jopt-simple) must be visible to the plugin's class loader at bootstrap time. The JVM flags
+ * {@code -DMC_DEBUG_ENABLED -DMC_DEBUG_OPEN_INCOMPATIBLE_WORLDS} make Minecraft skip the series check altogether.
+ *
  * @param worldRoot the folder of the world the server opens first: container / world name, relative to the working
  *     folder unless absolute
  * @param levelName the world name

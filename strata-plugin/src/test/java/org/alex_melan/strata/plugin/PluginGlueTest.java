@@ -21,6 +21,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.plugin.TestSupport.CapturedLog;
+import org.alex_melan.strata.plugin.TestSupport.FakeHalt;
 import org.alex_melan.strata.plugin.TestSupport.FakeShutdown;
 import org.bukkit.World;
 import org.junit.jupiter.api.Test;
@@ -34,6 +35,7 @@ class PluginGlueTest {
 
     private final CapturedLog log = new CapturedLog();
     private final FakeShutdown shutdown = new FakeShutdown();
+    private final FakeHalt halt = new FakeHalt();
 
     /** Records the worlds it is installed into; a world named "boom" makes it fail. */
     public static final class RecordingAdapter implements PaperAdapter {
@@ -101,11 +103,20 @@ class PluginGlueTest {
     }
 
     private WorldInitListener listener(StrataConfig cfg, StrataBackend backend, GuardKeeper keeper) {
-        return new WorldInitListener(cfg, new RecordingAdapter(), backend, shutdown, log.logger(), keeper);
+        return new WorldInitListener(cfg, new RecordingAdapter(), backend, new StrataStop(keeper, shutdown, halt),
+                log.logger(), keeper);
+    }
+
+    /** A world folder of its own (level.dat) that holds Strata data, so that its guard can be observed. */
+    private Path worldWithStrataData(String name) throws IOException {
+        Path folder = Files.createDirectories(tmp.resolve(name).resolve("region"));
+        Files.write(folder.resolve("r.0.0.strata"), new byte[8]);
+        StrataBootstrapTest.writeLevelDat(tmp.resolve(name));
+        return tmp.resolve(name);
     }
 
     @Test
-    void worldInitInstallsIntoSelectedWorldsAndStopsTheServerOnFailure() {
+    void worldInitInstallsIntoSelectedWorldsAndKeepsThemArmed() {
         RecordingAdapter.INSTALLED.clear();
         StrataConfig cfg = new StrataConfig(Mode.LAZY, 3, true, 256, 0.25, 262_144, List.of("world", "boom"),
                 Compatibility.FINGERPRINT, CorruptChunkPolicy.QUARANTINE);
@@ -121,10 +132,58 @@ class PluginGlueTest {
         assertThat(backend.existingWorld(tmp.resolve("world_nether"))).isEmpty();
         assertThat(keeper.roots()).containsExactly(tmp.resolve("world")); // kept armed from now on
 
-        listener.handle(world("boom"));
+        keeper.close();
+    }
+
+    // ---- ruling R15: a world with Strata data that cannot get Strata ----------------------------------------------
+
+    @Test
+    void aFailureDuringStartupHaltsTheJvmAtOnceWithTheWorldArmed() throws IOException {
+        StrataConfig cfg = config(Mode.LAZY);
+        StrataBackend backend = new StrataBackend(cfg, log.logger(), shutdown, () -> NOW);
+        Path boom = worldWithStrataData("boom");
+        GuardKeeper keeper = keeper(); // the server has not finished starting: no ServerLoadEvent yet
+
+        listener(cfg, backend, keeper).handle(world("boom"));
+
+        // Bukkit.shutdown() would let the startup go on loading the world without Strata; halt stops it now
+        assertThat(halt.reasons).singleElement().satisfies(r -> assertThat(r).contains("boom")
+                .contains("region storage already in use"));
+        assertThat(shutdown.reasons).isEmpty();
+        assertThat(org.alex_melan.strata.format.guard.WorldGuard.isArmed(boom)).isTrue(); // no exit hook runs
+        keeper.close();
+    }
+
+    @Test
+    void aFailureAfterStartupStopsTheServerGracefully() throws IOException {
+        StrataConfig cfg = config(Mode.LAZY);
+        StrataBackend backend = new StrataBackend(cfg, log.logger(), shutdown, () -> NOW);
+        Path boom = worldWithStrataData("boom");
+        GuardKeeper keeper = keeper();
+        keeper.activate(); // ServerLoadEvent: a world created now comes from a plugin (Multiverse...)
+
+        listener(cfg, backend, keeper).handle(world("boom"));
+
         assertThat(shutdown.reasons).singleElement().satisfies(r -> assertThat(r).contains("boom")
                 .contains("region storage already in use"));
-        assertThat(keeper.roots()).contains(tmp.resolve("boom")); // a world that may hold Strata data stays armed
+        assertThat(halt.reasons).isEmpty();
+        assertThat(keeper.roots()).containsExactly(boom);
+        assertThat(org.alex_melan.strata.format.guard.WorldGuard.isArmed(boom)).isTrue();
+        keeper.close();
+    }
+
+    @Test
+    void aFailureInAWorldWithoutStrataDataStopsNothing() {
+        StrataConfig cfg = config(Mode.LAZY);
+        StrataBackend backend = new StrataBackend(cfg, log.logger(), shutdown, () -> NOW);
+        GuardKeeper keeper = keeper();
+
+        listener(cfg, backend, keeper).handle(world("boom")); // no .strata file: it runs as a vanilla world
+
+        assertThat(halt.reasons).isEmpty();
+        assertThat(shutdown.reasons).isEmpty();
+        assertThat(keeper.roots()).isEmpty(); // and it is not armed: there is nothing to protect
+        assertThat(log.messages(java.util.logging.Level.SEVERE)).anySatisfy(m -> assertThat(m).contains("boom"));
         keeper.close();
     }
 
@@ -144,6 +203,7 @@ class PluginGlueTest {
         assertThat(RecordingAdapter.INSTALLED).containsExactly("arena");
         assertThat(shutdown.reasons).singleElement().satisfies(r -> assertThat(r).contains("arena")
                 .contains("'worlds'").contains("Strata data"));
+        assertThat(halt.reasons).isEmpty(); // Strata serves its chunks: no need to halt even during the startup
         assertThat(keeper.roots()).containsExactly(tmp.resolve("arena"));
         keeper.close();
     }

@@ -20,10 +20,12 @@ import org.jspecify.annotations.Nullable;
  * The Strata plugin ({@code load: STARTUP}: enabled before the worlds are loaded).
  *
  * <p>{@link #onEnable}: read {@code config.yml}; ask {@link PaperVersionGate} whether this Paper build is supported. If
- * not, or if the configuration is invalid, Strata does not run: when the worlds already hold Strata data the server is
- * stopped (they must not open without Strata, spec 5), otherwise the plugin disables itself. If it may run and the mode
- * is not {@link Mode#OFF}, the adapter is loaded and installed into each selected world on {@code WorldInitEvent};
- * any failure there stops the server too.
+ * not, if the configuration is invalid, or if the adapter cannot be loaded, Strata does not run: when the worlds
+ * already hold Strata data they are armed and the JVM is halted at once (they must not open without Strata, spec 5;
+ * {@code Bukkit.shutdown()} would let the startup load them, ruling R15), otherwise the plugin disables itself. If it
+ * may run and the mode is not {@link Mode#OFF}, the adapter is loaded and installed into each selected world on
+ * {@code WorldInitEvent}; a failure there in a world with Strata data halts the server during the startup and stops it
+ * gracefully after it ({@link StrataStop}).
  *
  * <p>The world guard (spec 6.6): {@link StrataBootstrap} lifts the guard of the main world for this run and hands it
  * over in the constructor; a {@link GuardKeeper} keeps every world Strata is installed in, and every world that holds
@@ -85,9 +87,9 @@ public final class StrataPlugin extends JavaPlugin {
             List<Path> protect = worldsToProtect();
             if (!protect.isEmpty()) {
                 keepArmed(protect, log);
-                shutdown.shutdown("Strata: 'mode' is OFF, but the worlds hold Strata data, which the server cannot"
-                        + " read without Strata (their chunks would be regenerated). Set 'mode' to LAZY or STRATA_ONLY,"
-                        + " or convert the worlds back with 'strata-cli export' first");
+                stopper(log, shutdown).stop("Strata: 'mode' is OFF, but the worlds hold Strata data, which the server"
+                        + " cannot read without Strata (their chunks would be regenerated). Set 'mode' to LAZY or"
+                        + " STRATA_ONLY, or convert the worlds back with 'strata-cli export' first");
             } else {
                 log.info("'mode' is OFF: Strata does nothing");
             }
@@ -100,8 +102,7 @@ public final class StrataPlugin extends JavaPlugin {
             adapter = AdapterLoader.load(adapterClass, getClassLoader());
         } catch (AdapterLoader.AdapterLoadException e) {
             log.log(Level.SEVERE, e.getMessage(), e);
-            keepArmed(worldsToProtect(), log);
-            shutdown.shutdown("Strata cannot start: " + e.getMessage());
+            refuse(e.getMessage(), shutdown);
             return;
         }
         prepareForShutdown(adapterClass, log);
@@ -112,7 +113,7 @@ public final class StrataPlugin extends JavaPlugin {
         }
         StrataBackend backend = new StrataBackend(config, log, shutdown);
         getServer().getPluginManager().registerEvents(
-                new WorldInitListener(config, adapter, backend, shutdown, log, guard), this);
+                new WorldInitListener(config, adapter, backend, stopper(log, shutdown), log, guard), this);
         getServer().getPluginManager().registerEvents(new ChunkGenerationListener(backend), this);
         StrataCommand command = new StrataCommand(this, backend, log);
         getLifecycleManager().registerEventHandler(LifecycleEvents.COMMANDS, event -> event.registrar()
@@ -131,17 +132,47 @@ public final class StrataPlugin extends JavaPlugin {
         }
     }
 
-    /** Strata may not run: stop the server if worlds already depend on it, else just switch the plugin off. */
+    /**
+     * Strata may not run: if worlds already depend on it, arm them and halt the server (it is still starting, ruling
+     * R15), else just switch the plugin off.
+     */
     private void refuse(String reason, ServerShutdown shutdown) {
         List<Path> protect = worldsToProtect();
         if (!protect.isEmpty()) {
             keepArmed(protect, getLogger());
-            shutdown.shutdown("Strata cannot start: " + reason + ". The worlds hold Strata data and must not be"
-                    + " opened without Strata (their chunks would be regenerated), so the server stops");
+            stopper(getLogger(), shutdown).stop("Strata cannot start: " + reason + ". The worlds hold Strata data and"
+                    + " must not be opened without Strata (their chunks would be regenerated)");
         } else {
             getLogger().severe("Strata is disabled: " + reason);
             getServer().getPluginManager().disablePlugin(this);
         }
+    }
+
+    /** Stops the server for a world that cannot get Strata: a halt during the startup, else gracefully (R15). */
+    private StrataStop stopper(Logger log, ServerShutdown shutdown) {
+        return new StrataStop(startKeeper(log), shutdown, reason -> halt(log, reason));
+    }
+
+    /** The real {@link ServerHalt}: log, flush what can be flushed, halt with exit code 1. */
+    private static void halt(Logger log, String reason) {
+        log.severe(reason);
+        for (Logger l = log; l != null; l = l.getParent()) {
+            for (java.util.logging.Handler handler : l.getHandlers()) {
+                try {
+                    handler.flush();
+                } catch (RuntimeException e) {
+                    // best effort
+                }
+            }
+        }
+        System.out.flush();
+        System.err.flush();
+        try {
+            org.apache.logging.log4j.LogManager.shutdown(); // Paper's logs go through log4j: drain its appenders
+        } catch (Throwable t) {
+            // best effort: the halt must happen anyway
+        }
+        Runtime.getRuntime().halt(1);
     }
 
     /** The world guard's keeper of this plugin, created on the first call. */
