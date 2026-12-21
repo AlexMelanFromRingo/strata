@@ -1,0 +1,440 @@
+package org.alex_melan.strata.format.guard;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Properties;
+import java.util.stream.Stream;
+import org.alex_melan.strata.format.StrataFormatException;
+import org.alex_melan.strata.format.nbt.ArrayTags.IntArrayTag;
+import org.alex_melan.strata.format.nbt.ArrayTags.LongArrayTag;
+import org.alex_melan.strata.format.nbt.CompoundTag;
+import org.alex_melan.strata.format.nbt.ListTag;
+import org.alex_melan.strata.format.nbt.NbtEquality;
+import org.alex_melan.strata.format.nbt.NbtIo;
+import org.alex_melan.strata.format.nbt.NumericTags.ByteTag;
+import org.alex_melan.strata.format.nbt.NumericTags.FloatTag;
+import org.alex_melan.strata.format.nbt.NumericTags.IntTag;
+import org.alex_melan.strata.format.nbt.NumericTags.LongTag;
+import org.alex_melan.strata.format.nbt.StringTag;
+import org.alex_melan.strata.format.nbt.Tag;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class WorldGuardTest {
+
+    // ---- the cases the task brief names --------------------------------------------------------------------------
+
+    @Test
+    void armDisarmRoundTrip(@TempDir Path w) throws IOException {
+        CompoundTag original = levelDat("main");
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), original);
+
+        WorldGuard.arm(w);
+
+        assertThat(WorldGuard.isArmed(w)).isTrue();
+        assertThat(series(w.resolve("level.dat"))).isEqualTo("strata");
+        assertThat(record(w)).containsExactly(Map.entry("series", "main"));
+        CompoundTag armed = NbtIo.readGzip(w.resolve("level.dat"));
+        assertThat(NbtEquality.semanticEquals(armed, original)).isFalse();
+
+        WorldGuard.disarm(w);
+
+        assertThat(WorldGuard.isArmed(w)).isFalse();
+        assertThat(series(w.resolve("level.dat"))).isEqualTo("main");
+        assertThat(NbtEquality.semanticEquals(NbtIo.readGzip(w.resolve("level.dat")), original)).isTrue();
+        assertThat(temporaryFiles(w)).isEmpty();
+    }
+
+    @Test
+    void armIsIdempotent(@TempDir Path w) throws IOException {
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
+        WorldGuard.arm(w);
+        byte[] armedOnce = Files.readAllBytes(w.resolve("level.dat"));
+
+        WorldGuard.arm(w);
+
+        assertThat(record(w)).containsExactly(Map.entry("series", "main")); // never "strata"
+        assertThat(w.resolve("level.dat")).hasBinaryContent(armedOnce); // not even rewritten
+        WorldGuard.disarm(w);
+        assertThat(series(w.resolve("level.dat"))).isEqualTo("main");
+    }
+
+    @Test
+    void armAlsoProtectsLevelDatOld(@TempDir Path w) throws IOException {
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
+        CompoundTag old = levelDat("main");
+        old.getCompound("Data").orElseThrow().put("Time", new LongTag(5));
+        NbtIo.writeGzipAtomic(w.resolve("level.dat_old"), old);
+
+        WorldGuard.arm(w);
+
+        // Paper falls back to level.dat_old when level.dat cannot be read: both must refuse
+        assertThat(series(w.resolve("level.dat"))).isEqualTo("strata");
+        assertThat(series(w.resolve("level.dat_old"))).isEqualTo("strata");
+
+        WorldGuard.disarm(w);
+
+        assertThat(series(w.resolve("level.dat_old"))).isEqualTo("main");
+        assertThat(NbtEquality.semanticEquals(NbtIo.readGzip(w.resolve("level.dat_old")), old)).isTrue();
+    }
+
+    @Test
+    void disarmWithoutRecordIsAnError(@TempDir Path w) throws IOException {
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("strata"));
+        byte[] before = Files.readAllBytes(w.resolve("level.dat"));
+
+        assertThatThrownBy(() -> WorldGuard.disarm(w))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("guard.properties")
+                .hasMessageContaining("level.dat");
+
+        assertThat(w.resolve("level.dat")).hasBinaryContent(before);
+    }
+
+    @Test
+    void hasStrataDataScansAllDimensions(@TempDir Path w) throws IOException {
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
+        Files.createDirectories(w.resolve("dimensions/minecraft/overworld/region"));
+        Files.write(w.resolve("dimensions/minecraft/overworld/region/r.0.0.mca"), new byte[8192]);
+        assertThat(WorldGuard.hasStrataData(w)).isFalse();
+
+        Path entities = Files.createDirectories(w.resolve("dimensions/minecraft/the_nether/entities"));
+        Files.write(entities.resolve("r.-3.7.strata"), new byte[64]);
+
+        assertThat(WorldGuard.hasStrataData(w)).isTrue();
+    }
+
+    // ---- reading, editing and writing level.dat ------------------------------------------------------------------
+
+    @Test
+    void readEditWriteChangesOnlyTheSeries(@TempDir Path w) throws IOException {
+        CompoundTag original = levelDat("main");
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), original);
+
+        WorldGuard.arm(w);
+
+        CompoundTag armed = NbtIo.readGzip(w.resolve("level.dat"));
+        // the same keys in the same order at every level, and every other value unchanged
+        assertThat(paths(armed)).containsExactlyElementsOf(paths(original));
+        CompoundTag expected = levelDat("main");
+        version(expected).put("Series", new StringTag("strata"));
+        assertThat(NbtEquality.semanticEquals(armed, expected)).isTrue();
+
+        WorldGuard.disarm(w);
+
+        CompoundTag restored = NbtIo.readGzip(w.resolve("level.dat"));
+        assertThat(paths(restored)).containsExactlyElementsOf(paths(original));
+        assertThat(NbtEquality.semanticEquals(restored, original)).isTrue();
+    }
+
+    @Test
+    void aMissingSeriesIsAddedAndRemovedAgain(@TempDir Path w) throws IOException {
+        CompoundTag original = levelDat("main");
+        version(original).remove("Series"); // Minecraft reads an absent Series as "main"
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), original);
+
+        WorldGuard.arm(w);
+        assertThat(series(w.resolve("level.dat"))).isEqualTo("strata");
+        assertThat(record(w)).containsExactly(Map.entry("series-absent", "true"));
+
+        WorldGuard.disarm(w);
+        CompoundTag restored = NbtIo.readGzip(w.resolve("level.dat"));
+        assertThat(version(restored).containsKey("Series")).isFalse();
+        assertThat(NbtEquality.semanticEquals(restored, original)).isTrue();
+    }
+
+    @Test
+    void aMissingVersionIsCreatedAndRemovedAgain(@TempDir Path w) throws IOException {
+        CompoundTag original = levelDat("main");
+        original.getCompound("Data").orElseThrow().remove("Version"); // Minecraft reads this as series "main" too
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), original);
+
+        WorldGuard.arm(w);
+        assertThat(series(w.resolve("level.dat"))).isEqualTo("strata");
+        assertThat(record(w)).containsExactly(Map.entry("version-absent", "true"));
+
+        WorldGuard.disarm(w);
+        CompoundTag restored = NbtIo.readGzip(w.resolve("level.dat"));
+        assertThat(restored.getCompound("Data").orElseThrow().containsKey("Version")).isFalse();
+        assertThat(NbtEquality.semanticEquals(restored, original)).isTrue();
+    }
+
+    @Test
+    void wrongTypesAreDamageNotAbsence(@TempDir Path w) throws IOException {
+        List<CompoundTag> damaged = new ArrayList<>();
+        damaged.add(new CompoundTag().put("Data", new StringTag("not a compound")));
+        CompoundTag versionNotACompound = levelDat("main");
+        versionNotACompound.getCompound("Data").orElseThrow().put("Version", new IntTag(4750));
+        damaged.add(versionNotACompound);
+        CompoundTag seriesNotAString = levelDat("main");
+        version(seriesNotAString).put("Series", new IntTag(1));
+        damaged.add(seriesNotAString);
+        damaged.add(new CompoundTag().put("data", levelDat("main").get("Data"))); // no Data at all
+
+        for (CompoundTag root : damaged) {
+            NbtIo.writeGzipAtomic(w.resolve("level.dat"), root);
+            byte[] before = Files.readAllBytes(w.resolve("level.dat"));
+
+            assertThatThrownBy(() -> WorldGuard.isArmed(w)).isInstanceOf(StrataFormatException.class)
+                    .hasMessageContaining("level.dat");
+            assertThatThrownBy(() -> WorldGuard.arm(w)).isInstanceOf(StrataFormatException.class);
+            assertThatThrownBy(() -> WorldGuard.disarm(w)).isInstanceOf(StrataFormatException.class);
+
+            assertThat(w.resolve("level.dat")).hasBinaryContent(before);
+            assertThat(w.resolve("strata/guard.properties")).doesNotExist();
+        }
+    }
+
+    @Test
+    void aDamagedLevelDatIsAnError(@TempDir Path w) throws IOException {
+        Files.write(w.resolve("level.dat"), new byte[] {0x1f, (byte) 0x8b, 8, 0, 1, 2, 3});
+
+        assertThatThrownBy(() -> WorldGuard.isArmed(w)).isInstanceOf(StrataFormatException.class);
+        assertThatThrownBy(() -> WorldGuard.arm(w)).isInstanceOf(StrataFormatException.class);
+    }
+
+    @Test
+    void aWorldWithoutLevelDatCannotBeArmed(@TempDir Path w) throws IOException {
+        assertThatThrownBy(() -> WorldGuard.isArmed(w)).isInstanceOf(NoSuchFileException.class);
+        assertThatThrownBy(() -> WorldGuard.arm(w)).isInstanceOf(NoSuchFileException.class);
+        WorldGuard.disarm(w); // nothing is armed: nothing to do
+
+        assertThat(w.resolve("strata")).doesNotExist();
+    }
+
+    @Test
+    void withoutLevelDatPaperReadsLevelDatOldAndSoDoesTheGuard(@TempDir Path w) throws IOException {
+        // a crash between the two renames of Paper's save leaves only level.dat_old
+        NbtIo.writeGzipAtomic(w.resolve("level.dat_old"), levelDat("main"));
+
+        assertThat(WorldGuard.isArmed(w)).isFalse();
+        WorldGuard.arm(w);
+        assertThat(WorldGuard.isArmed(w)).isTrue();
+        assertThat(w.resolve("level.dat")).doesNotExist();
+        assertThat(record(w)).containsExactly(Map.entry("series", "main"));
+
+        WorldGuard.disarm(w);
+        assertThat(series(w.resolve("level.dat_old"))).isEqualTo("main");
+    }
+
+    @Test
+    void disarmingAWorldThatIsNotArmedChangesNothing(@TempDir Path w) throws IOException {
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
+        byte[] before = Files.readAllBytes(w.resolve("level.dat"));
+
+        WorldGuard.disarm(w);
+
+        assertThat(w.resolve("level.dat")).hasBinaryContent(before);
+        assertThat(w.resolve("strata")).doesNotExist();
+    }
+
+    @Test
+    void armingAgainAfterTheServerRewroteLevelDatRecordsWhatTheServerWrote(@TempDir Path w) throws IOException {
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
+        WorldGuard.arm(w);
+        // what Paper's save does: level.dat -> level.dat_old, a new level.dat with the server's own series
+        Files.move(w.resolve("level.dat"), w.resolve("level.dat_old"));
+        CompoundTag saved = levelDat("main");
+        saved.getCompound("Data").orElseThrow().put("Time", new LongTag(99_999));
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), saved);
+        assertThat(WorldGuard.isArmed(w)).isFalse();
+
+        WorldGuard.arm(w);
+
+        assertThat(series(w.resolve("level.dat"))).isEqualTo("strata");
+        assertThat(series(w.resolve("level.dat_old"))).isEqualTo("strata");
+        assertThat(record(w)).containsExactly(Map.entry("series", "main"));
+        WorldGuard.disarm(w);
+        assertThat(NbtEquality.semanticEquals(NbtIo.readGzip(w.resolve("level.dat")), saved)).isTrue();
+    }
+
+    @Test
+    void anArmedWorldWithoutRecordNeverRecordsStrataAsTheOriginal(@TempDir Path w) throws IOException {
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("strata"));
+
+        WorldGuard.arm(w); // it is protected; the original is unknown and must not be guessed
+
+        assertThat(WorldGuard.isArmed(w)).isTrue();
+        assertThat(w.resolve("strata/guard.properties")).doesNotExist();
+        assertThatThrownBy(() -> WorldGuard.disarm(w)).isInstanceOf(StrataFormatException.class);
+    }
+
+    @Test
+    void theOriginalIsRecoveredFromAnUnprotectedLevelDatOld(@TempDir Path w) throws IOException {
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("strata"));
+        NbtIo.writeGzipAtomic(w.resolve("level.dat_old"), levelDat("main"));
+
+        WorldGuard.arm(w);
+
+        assertThat(series(w.resolve("level.dat_old"))).isEqualTo("strata");
+        assertThat(record(w)).containsExactly(Map.entry("series", "main"));
+        WorldGuard.disarm(w);
+        assertThat(series(w.resolve("level.dat"))).isEqualTo("main");
+    }
+
+    @Test
+    void aDamagedRecordIsAnError(@TempDir Path w) throws IOException {
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
+        WorldGuard.arm(w);
+        for (String text : List.of("", "series=strata\n", "series=main\nseries-absent=true\n", "colour=red\n")) {
+            Files.writeString(w.resolve("strata/guard.properties"), text);
+
+            assertThatThrownBy(() -> WorldGuard.disarm(w)).as(text).isInstanceOf(StrataFormatException.class)
+                    .hasMessageContaining("guard.properties");
+            assertThat(WorldGuard.isArmed(w)).isTrue();
+        }
+    }
+
+    @Test
+    void armKeepsThePermissionsOfLevelDat(@TempDir Path w) throws IOException {
+        Assumptions.assumeTrue(w.getFileSystem().supportedFileAttributeViews().contains("posix"));
+        Path levelDat = w.resolve("level.dat");
+        NbtIo.writeGzipAtomic(levelDat, levelDat("main"));
+        Files.setPosixFilePermissions(levelDat, PosixFilePermissions.fromString("rw-------")); // as Paper leaves it
+
+        WorldGuard.arm(w);
+        assertThat(Files.getPosixFilePermissions(levelDat)).isEqualTo(PosixFilePermissions.fromString("rw-------"));
+
+        Files.setPosixFilePermissions(levelDat, PosixFilePermissions.fromString("rw-rw-r--"));
+        WorldGuard.disarm(w);
+        assertThat(Files.getPosixFilePermissions(levelDat)).isEqualTo(PosixFilePermissions.fromString("rw-rw-r--"));
+    }
+
+    @Test
+    void hasStrataDataSkipsStrataOwnFolderAndTemporaryFiles(@TempDir Path w) throws IOException {
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
+        Files.createDirectories(w.resolve("strata/quarantine"));
+        Files.write(w.resolve("strata/quarantine/r.0.0.strata"), new byte[1]);
+        Path region = Files.createDirectories(w.resolve("dimensions/minecraft/overworld/region"));
+        Files.write(region.resolve("r.0.0.strata.tmp"), new byte[1]);
+        Files.write(region.resolve("r.0.0.strata.compact.tmp"), new byte[1]);
+        Files.createDirectories(region.resolve("odd.strata")); // a folder is not a region file
+
+        assertThat(WorldGuard.hasStrataData(w)).isFalse();
+
+        Files.write(region.resolve("r.1.0.strata"), new byte[1]);
+        assertThat(WorldGuard.hasStrataData(w)).isTrue();
+    }
+
+    @Test
+    void hasStrataDataFindsALegacyLayoutAndFollowsLinks(@TempDir Path w, @TempDir Path elsewhere)
+            throws IOException {
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
+        Files.createDirectories(w.resolve("DIM-1/region"));
+        Files.write(w.resolve("DIM-1/region/r.0.0.strata"), new byte[1]);
+        assertThat(WorldGuard.hasStrataData(w)).isTrue();
+
+        Path other = Files.createTempDirectory(elsewhere, "world");
+        NbtIo.writeGzipAtomic(other.resolve("level.dat"), levelDat("main"));
+        Path disk = Files.createDirectories(elsewhere.resolve("disk2/poi"));
+        Files.write(disk.resolve("r.5.5.strata"), new byte[1]);
+        Files.createDirectories(other.resolve("dimensions/minecraft/the_end"));
+        try {
+            Files.createSymbolicLink(other.resolve("dimensions/minecraft/the_end/poi"), disk);
+        } catch (UnsupportedOperationException | IOException e) {
+            Assumptions.abort("symbolic links are not available here: " + e);
+        }
+        assertThat(WorldGuard.hasStrataData(other)).isTrue(); // hosts move dimension folders to other disks
+    }
+
+    @Test
+    void hasStrataDataOfAMissingFolderIsAnError(@TempDir Path w) {
+        assertThatThrownBy(() -> WorldGuard.hasStrataData(w.resolve("missing"))).isInstanceOf(IOException.class);
+    }
+
+    // ---- helpers -------------------------------------------------------------------------------------------------
+
+    /** A level.dat shaped like the one Paper 26.x writes (PrimaryLevelData.setTagData), with every kind of tag. */
+    static CompoundTag levelDat(String series) {
+        CompoundTag version = new CompoundTag()
+                .put("Name", new StringTag("26.3"))
+                .put("Id", new IntTag(4750))
+                .put("Snapshot", new ByteTag((byte) 0))
+                .put("Series", new StringTag(series));
+        ListTag brands = new ListTag();
+        brands.add(new StringTag("Paper"));
+        ListTag history = new ListTag();
+        history.add(new IntTag(4671));
+        history.add(new IntTag(4750));
+        ListTag enabled = new ListTag();
+        enabled.add(new StringTag("vanilla"));
+        ListTag features = new ListTag();
+        features.add(new StringTag("minecraft:vanilla"));
+        CompoundTag data = new CompoundTag()
+                .put("ServerBrands", brands)
+                .put("WasModded", new ByteTag((byte) 0))
+                .put("Version", version)
+                .put("version_history", history)
+                .put("DataVersion", new IntTag(4750))
+                .put("GameType", new IntTag(0))
+                .put("spawn", new CompoundTag()
+                        .put("pos", new IntArrayTag(new int[] {16, 70, -32}))
+                        .put("yaw", new FloatTag(0.0f))
+                        .put("dimension", new StringTag("minecraft:overworld")))
+                .put("Time", new LongTag(123_456))
+                .put("LastPlayed", new LongTag(1_800_000_000_000L))
+                .put("LevelName", new StringTag("world"))
+                .put("version", new IntTag(19133))
+                .put("allowCommands", new ByteTag((byte) 0))
+                .put("initialized", new ByteTag((byte) 1))
+                .put("difficulty_settings", new CompoundTag()
+                        .put("difficulty", new StringTag("normal"))
+                        .put("hardcore", new ByteTag((byte) 0)))
+                .put("DataPacks", new CompoundTag().put("Enabled", enabled).put("Disabled", new ListTag()))
+                .put("enabled_features", features)
+                .put("seeds", new LongArrayTag(new long[] {12345L, -1L}))
+                .put("Bukkit.Version", new StringTag("Paper/26.3-277/26.3-R0.1-SNAPSHOT"));
+        return new CompoundTag().put("Data", data);
+    }
+
+    private static CompoundTag version(CompoundTag root) {
+        return root.getCompound("Data").orElseThrow().getCompound("Version").orElseThrow();
+    }
+
+    private static String series(Path file) throws IOException {
+        return version(NbtIo.readGzip(file)).getString("Series").orElseThrow();
+    }
+
+    private static Map<String, String> record(Path w) throws IOException {
+        Properties p = new Properties();
+        try (var in = Files.newBufferedReader(w.resolve("strata/guard.properties"))) {
+            p.load(in);
+        }
+        java.util.TreeMap<String, String> map = new java.util.TreeMap<>();
+        p.stringPropertyNames().forEach(k -> map.put(k, p.getProperty(k)));
+        return map;
+    }
+
+    /** Every key path of the tree in document order, e.g. "Data/Version/Series". */
+    private static List<String> paths(CompoundTag root) {
+        List<String> out = new ArrayList<>();
+        collect("", root, out);
+        return out;
+    }
+
+    private static void collect(String prefix, CompoundTag compound, List<String> out) {
+        for (Map.Entry<String, Tag> e : compound.entries().entrySet()) {
+            String path = prefix + e.getKey();
+            out.add(path);
+            if (e.getValue() instanceof CompoundTag child) {
+                collect(path + "/", child, out);
+            }
+        }
+    }
+
+    private static List<Path> temporaryFiles(Path w) throws IOException {
+        try (Stream<Path> walk = Files.walk(w)) {
+            return walk.filter(p -> p.getFileName().toString().endsWith(".tmp")).toList();
+        }
+    }
+}

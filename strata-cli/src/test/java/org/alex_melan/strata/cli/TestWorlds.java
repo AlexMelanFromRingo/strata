@@ -19,6 +19,7 @@ import org.alex_melan.strata.format.nbt.ArrayTags.LongArrayTag;
 import org.alex_melan.strata.format.nbt.CompoundTag;
 import org.alex_melan.strata.format.nbt.ListTag;
 import org.alex_melan.strata.format.nbt.NbtIo;
+import org.alex_melan.strata.format.nbt.NumericTags.ByteTag;
 import org.alex_melan.strata.format.nbt.NumericTags.IntTag;
 import org.alex_melan.strata.format.nbt.StringTag;
 
@@ -79,9 +80,16 @@ final class TestWorlds {
         writeMca(world.resolve(NETHER).resolve("region"), 0, 0, 8, 8L, false);
     }
 
+    /** A level.dat with what the world guard and Minecraft's version check look at ({@code Data.Version.Series}). */
     static void writeLevelDat(Path world) throws IOException {
         Files.createDirectories(world);
+        CompoundTag version = new CompoundTag()
+                .put("Name", new StringTag("26.3"))
+                .put("Id", new IntTag(4671))
+                .put("Snapshot", new ByteTag((byte) 0))
+                .put("Series", new StringTag("main"));
         CompoundTag data = new CompoundTag()
+                .put("Version", version)
                 .put("LevelName", new StringTag("synthetic"))
                 .put("DataVersion", new IntTag(4671));
         NbtIo.writeGzipAtomic(world.resolve("level.dat"), new CompoundTag().put("Data", data));

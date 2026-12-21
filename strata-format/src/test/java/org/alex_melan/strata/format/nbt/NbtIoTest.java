@@ -11,6 +11,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -223,6 +224,24 @@ class NbtIoTest {
 
         assertThat(NbtEquality.semanticEquals(NbtIo.readGzip(levelDat), replacement)).isTrue();
         assertThat(d.resolve("level.dat.strata.tmp")).doesNotExist();
+    }
+
+    @Test
+    void writeGzipAtomicKeepsThePermissionsOfTheFileItReplaces(@TempDir Path d) throws IOException {
+        org.junit.jupiter.api.Assumptions.assumeTrue(
+                d.getFileSystem().supportedFileAttributeViews().contains("posix"));
+        Path levelDat = d.resolve("level.dat");
+        NbtIo.writeGzipAtomic(levelDat, new CompoundTag().put("a", new IntTag(1)));
+        for (String mode : List.of("rw-------", "rw-rw-r--", "r--r-----")) {
+            Files.setPosixFilePermissions(levelDat, PosixFilePermissions.fromString(mode));
+            Object owner = Files.getOwner(levelDat);
+
+            NbtIo.writeGzipAtomic(levelDat, new CompoundTag().put("a", new IntTag(2)));
+
+            assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(levelDat))).isEqualTo(mode);
+            assertThat(Files.getOwner(levelDat)).isEqualTo(owner);
+            assertThat(d.resolve("level.dat.strata.tmp")).doesNotExist();
+        }
     }
 
     @Test

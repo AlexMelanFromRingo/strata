@@ -14,6 +14,10 @@ dependencies {
     compileOnly("io.papermc.paper:paper-api:26.1.2.build.74-stable")
     // Provided by Paper at runtime
     compileOnly("at.yawk.lz4:lz4-java:1.10.1")
+    // Paper's own command-line parser (libraries/net/sf/jopt-simple 5.0.4 in Paper 26.1.2 and 26.3): the bootstrapper
+    // reads the server's options (--world, --universe, --forceUpgrade...) exactly as Paper does (world guard, Task 12)
+    compileOnly("net.sf.jopt-simple:jopt-simple:5.0.4")
+    testImplementation("net.sf.jopt-simple:jopt-simple:5.0.4")
 
     // strata-format brings zstd-jni transitively (api); it is shaded in as-is, without relocation
     implementation(project(":strata-format"))

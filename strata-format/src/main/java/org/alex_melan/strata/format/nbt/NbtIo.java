@@ -21,10 +21,17 @@ import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.OpenOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileAttribute;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributes;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 import java.util.zip.ZipException;
@@ -38,6 +45,7 @@ import org.alex_melan.strata.format.nbt.NumericTags.FloatTag;
 import org.alex_melan.strata.format.nbt.NumericTags.IntTag;
 import org.alex_melan.strata.format.nbt.NumericTags.LongTag;
 import org.alex_melan.strata.format.nbt.NumericTags.ShortTag;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Reads and writes uncompressed big-endian NBT: a named root compound, exactly what Minecraft stores in chunks and (gzip
@@ -431,20 +439,32 @@ public final class NbtIo {
      * {@code REPLACE_EXISTING}. A reader sees the old file or the new one, never a mix; on any failure the temporary
      * file is deleted and {@code file} is left as it was.
      *
+     * <p>When {@code file} exists on a POSIX file system, the new file gets its permissions (Paper creates
+     * {@code level.dat} as {@code rw-------}), and its owner and group where the process may set them. A process
+     * that is not allowed to change the owner (any user but root, when the file belongs to someone else) leaves the
+     * new file owned by itself: that is the one difference to the file it replaces.
+     *
      * @throws StrataFormatException if {@code root} cannot be written, see {@link #writeNamedRoot}
      * @throws IOException on an I/O failure
      */
     public static void writeGzipAtomic(Path file, CompoundTag root) throws IOException {
         Objects.requireNonNull(root, "root");
         Path tmp = file.resolveSibling(file.getFileName() + TMP_SUFFIX);
+        PosixFileAttributes replaced = posixAttributes(file);
         try {
-            try (FileChannel channel = FileChannel.open(tmp, CREATE, TRUNCATE_EXISTING, WRITE);
+            Set<OpenOption> options = Set.of(CREATE, TRUNCATE_EXISTING, WRITE);
+            FileAttribute<?>[] attributes = replaced == null ? new FileAttribute<?>[0]
+                    : new FileAttribute<?>[] {PosixFilePermissions.asFileAttribute(replaced.permissions())};
+            try (FileChannel channel = FileChannel.open(tmp, options, attributes);
                     GZIPOutputStream gzip = new GZIPOutputStream(Channels.newOutputStream(channel), IO_BUFFER)) {
                 DataOutputStream out = new DataOutputStream(new BufferedOutputStream(gzip, IO_BUFFER));
                 writeNamedRoot(out, "", root);
                 out.flush();
                 gzip.finish();
                 channel.force(true);
+            }
+            if (replaced != null) {
+                copyOwnership(replaced, tmp);
             }
             Files.move(tmp, file, ATOMIC_MOVE, REPLACE_EXISTING);
         } catch (Throwable t) {
@@ -456,6 +476,36 @@ public final class NbtIo {
             throw t;
         }
         syncDirectory(file);
+    }
+
+    /** The POSIX attributes of {@code file}; null if it does not exist or the file system is not POSIX. */
+    private static @Nullable PosixFileAttributes posixAttributes(Path file) throws IOException {
+        try {
+            return Files.readAttributes(file, PosixFileAttributes.class);
+        } catch (NoSuchFileException | UnsupportedOperationException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Gives {@code tmp} the permissions of the file it replaces (exactly: the umask may have narrowed them at
+     * creation, and a stale {@code tmp} keeps its own), then its owner and group if they differ, as far as the process
+     * may change them.
+     */
+    private static void copyOwnership(PosixFileAttributes replaced, Path tmp) throws IOException {
+        Files.setPosixFilePermissions(tmp, replaced.permissions());
+        PosixFileAttributeView view = Files.getFileAttributeView(tmp, PosixFileAttributeView.class);
+        PosixFileAttributes created = view.readAttributes();
+        try {
+            if (!created.owner().equals(replaced.owner())) {
+                view.setOwner(replaced.owner());
+            }
+            if (!created.group().equals(replaced.group())) {
+                view.setGroup(replaced.group());
+            }
+        } catch (IOException e) {
+            // Not permitted (only root may give a file away): the new file stays the process's own.
+        }
     }
 
     /** Makes the rename durable. Best effort: some platforms (Windows) cannot open a directory. */

@@ -1,0 +1,255 @@
+package org.alex_melan.strata.plugin;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Function;
+import org.alex_melan.strata.format.guard.WorldGuard;
+import org.alex_melan.strata.format.nbt.CompoundTag;
+import org.alex_melan.strata.format.nbt.NbtIo;
+import org.alex_melan.strata.format.nbt.StringTag;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/** The bootstrapper's decision table: when the main world's guard is lifted for this run, and when it stays. */
+class StrataBootstrapTest {
+
+    @TempDir
+    Path server;
+
+    private Path world;
+    private Path config;
+    private final RecordingLog log = new RecordingLog();
+    private final List<Thread> hooks = new ArrayList<>();
+    private ExitGuard exit;
+
+    private static final Function<Compatibility, PaperVersionGate.Decision> TESTED_BUILD =
+            mode -> new PaperVersionGate.Decision(true, "org.alex_melan.strata.paper.v26_3.Adapter",
+                    "Tested Paper build: Paper 26.3 build 277");
+    private static final Function<Compatibility, PaperVersionGate.Decision> UNTESTED_BUILD =
+            mode -> mode == Compatibility.ALLOW_UNTESTED
+                    ? new PaperVersionGate.Decision(true, "x", "UNTESTED Paper build")
+                    : new PaperVersionGate.Decision(false, null, "Paper 26.3 build 999 is not a tested build");
+
+    @BeforeEach
+    void protectedWorldWithStrataData() throws IOException {
+        world = Files.createDirectories(server.resolve("world"));
+        writeLevelDat(world);
+        Files.createDirectories(world.resolve("dimensions/minecraft/overworld/region"));
+        Files.write(world.resolve("dimensions/minecraft/overworld/region/r.0.0.strata"), new byte[16]);
+        WorldGuard.arm(world);
+        config = Files.createDirectories(server.resolve("plugins/Strata")).resolve("config.yml");
+        exit = new ExitGuard(log, () -> false, Duration.ofSeconds(1), hooks::add);
+    }
+
+    private StrataBootstrap.Handover bootstrap(Function<Compatibility, PaperVersionGate.Decision> gate,
+            String... args) {
+        return StrataBootstrap.guardMainWorld(() -> ServerLaunch.resolve(List.of(args), server), config, gate, log,
+                exit);
+    }
+
+    @Test
+    void liftsTheGuardForThisRunWhenStrataCanOpenTheWorld() throws IOException {
+        StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD, "nogui");
+
+        assertThat(WorldGuard.isArmed(world)).isFalse(); // Paper reads level.dat right after the bootstrappers
+        assertThat(handover.disarmedRoot()).isEqualTo(world.toAbsolutePath().normalize());
+        assertThat(handover.launch()).isNotNull();
+        assertThat(exit.roots()).containsExactly(world.toAbsolutePath().normalize()); // armed again at exit at least
+        assertThat(hooks).hasSize(1);
+        assertThat(log.text()).contains("world").contains("protect");
+    }
+
+    @Test
+    void theGuardStaysWhenStrataIsOff() throws IOException {
+        Files.writeString(config, "mode: OFF\n");
+
+        assertStaysArmed(bootstrap(TESTED_BUILD), "'mode' is OFF");
+    }
+
+    @Test
+    void theGuardStaysOnAPaperBuildStrataRefuses() throws IOException {
+        assertStaysArmed(bootstrap(UNTESTED_BUILD), "not a tested build");
+
+        Files.writeString(config, "paper-compatibility: allow-untested\n");
+        bootstrap(UNTESTED_BUILD);
+        assertThat(WorldGuard.isArmed(world)).isFalse(); // the configuration is read by the bootstrapper itself
+    }
+
+    @Test
+    void theGuardStaysWhenTheServerUpgradesWorlds() throws IOException {
+        for (String option : List.of("--forceUpgrade", "--eraseCache", "--recreateRegionFiles")) {
+            StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD, "nogui", option);
+            assertThat(log.text()).contains("does not know Strata");
+            assertStaysArmed(handover, option.substring(2));
+        }
+    }
+
+    @Test
+    void theGuardStaysWhileAWorldWithStrataDataIsNotListed() throws IOException {
+        Files.writeString(config, "worlds: [world_nether]\n");
+        StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD);
+        assertThat(log.severe()).anySatisfy(m -> assertThat(m).contains("'world' hold Strata data"));
+        assertStaysArmed(handover, "'worlds'");
+
+        // only the nether holds Strata data, and it is listed: the overworld may open without Strata
+        Files.delete(world.resolve("dimensions/minecraft/overworld/region/r.0.0.strata"));
+        Files.createDirectories(world.resolve("dimensions/minecraft/the_nether/poi"));
+        Files.write(world.resolve("dimensions/minecraft/the_nether/poi/r.0.0.strata"), new byte[16]);
+        bootstrap(TESTED_BUILD);
+        assertThat(WorldGuard.isArmed(world)).isFalse();
+    }
+
+    @Test
+    void worldsOfPluginsAndDataPacksAreMatchedByName() throws IOException {
+        Files.delete(world.resolve("dimensions/minecraft/overworld/region/r.0.0.strata"));
+        Files.createDirectories(world.resolve("dimensions/minecraft/skyblock/region"));
+        Files.write(world.resolve("dimensions/minecraft/skyblock/region/r.0.0.strata"), new byte[16]);
+
+        Files.writeString(config, "worlds: [world]\n");
+        assertStaysArmed(bootstrap(TESTED_BUILD), "skyblock");
+
+        Files.writeString(config, "worlds: [world, SkyBlock]\n"); // the folder name is the lower-case key
+        bootstrap(TESTED_BUILD);
+        assertThat(WorldGuard.isArmed(world)).isFalse();
+    }
+
+    @Test
+    void theGuardStaysWhenTheConfigurationCannotBeUsed() throws IOException {
+        Files.writeString(config, "mode: [lazy\n");
+        assertStaysArmed(bootstrap(TESTED_BUILD), "config.yml");
+
+        Files.writeString(config, "zstd-level: 99\n");
+        assertStaysArmed(bootstrap(TESTED_BUILD), "zstd-level");
+    }
+
+    @Test
+    void theGuardStaysWhenTheServerCommandLineIsUnknown() throws IOException {
+        StrataBootstrap.Handover handover = StrataBootstrap.guardMainWorld(() -> {
+            throw new ServerLaunch.UnknownLaunchException("the command line of this Java process cannot be read");
+        }, config, TESTED_BUILD, log, exit);
+
+        assertThat(WorldGuard.isArmed(world)).isTrue();
+        assertThat(handover.disarmedRoot()).isNull();
+        assertThat(log.severe()).anySatisfy(m -> assertThat(m).contains("cannot be read"));
+    }
+
+    @Test
+    void aGuardWithoutStrataDataIsRemovedWhateverTheSettings() throws IOException {
+        Files.delete(world.resolve("dimensions/minecraft/overworld/region/r.0.0.strata"));
+        Files.writeString(config, "mode: OFF\n");
+
+        StrataBootstrap.Handover handover = bootstrap(UNTESTED_BUILD, "--forceUpgrade");
+
+        assertThat(WorldGuard.isArmed(world)).isFalse();
+        assertThat(handover.disarmedRoot()).isNull(); // nothing to protect again: the world holds no Strata data
+        assertThat(exit.roots()).isEmpty();
+        assertThat(log.text()).contains("no Strata data");
+    }
+
+    @Test
+    void aWorldThatIsNotProtectedIsLeftAlone() throws IOException {
+        WorldGuard.disarm(world);
+        byte[] before = Files.readAllBytes(world.resolve("level.dat"));
+
+        StrataBootstrap.Handover handover = bootstrap(UNTESTED_BUILD);
+
+        assertThat(world.resolve("level.dat")).hasBinaryContent(before);
+        assertThat(handover.disarmedRoot()).isNull();
+        assertThat(handover.launch()).isNotNull();
+        assertThat(hooks).isEmpty();
+    }
+
+    @Test
+    void aNewWorldIsNothingToDo() throws IOException {
+        StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD, "--world", "fresh");
+
+        assertThat(handover.disarmedRoot()).isNull();
+        assertThat(server.resolve("fresh")).doesNotExist();
+        assertThat(log.severe()).isEmpty();
+    }
+
+    @Test
+    void aDamagedLevelDatIsLeftToPaper() throws IOException {
+        Files.write(world.resolve("level.dat"), new byte[] {1, 2, 3});
+
+        StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD);
+
+        assertThat(world.resolve("level.dat")).hasBinaryContent(new byte[] {1, 2, 3});
+        assertThat(handover.disarmedRoot()).isNull();
+        assertThat(log.severe()).anySatisfy(m -> assertThat(m).contains("level.dat"));
+    }
+
+    @Test
+    void aMissingRecordOfTheOriginalKeepsTheGuard() throws IOException {
+        Files.delete(world.resolve("strata/guard.properties"));
+
+        assertStaysArmed(bootstrap(TESTED_BUILD), "guard.properties");
+    }
+
+    private void assertStaysArmed(StrataBootstrap.Handover handover, String reason) throws IOException {
+        assertThat(WorldGuard.isArmed(world)).as(reason).isTrue();
+        assertThat(handover.disarmedRoot()).isNull();
+        assertThat(hooks).isEmpty();
+        assertThat(log.severe()).as(reason).anySatisfy(m -> assertThat(m).contains(reason)
+                .contains("incompatible version"));
+        log.clear();
+    }
+
+    static void writeLevelDat(Path world) throws IOException {
+        CompoundTag version = new CompoundTag().put("Name", new StringTag("26.3")).put("Series", new StringTag("main"));
+        NbtIo.writeGzipAtomic(world.resolve("level.dat"),
+                new CompoundTag().put("Data", new CompoundTag().put("Version", version)
+                        .put("LevelName", new StringTag(world.getFileName().toString()))));
+    }
+
+    /** Keeps what the guard logs, per level. */
+    static final class RecordingLog implements GuardLog {
+        private final List<String> info = new ArrayList<>();
+        private final List<String> warning = new ArrayList<>();
+        private final List<String> severe = new ArrayList<>();
+
+        @Override
+        public synchronized void info(String message) {
+            info.add(message);
+        }
+
+        @Override
+        public synchronized void warning(String message) {
+            warning.add(message);
+        }
+
+        @Override
+        public synchronized void severe(String message) {
+            severe.add(message);
+        }
+
+        synchronized List<String> severe() {
+            return List.copyOf(severe);
+        }
+
+        synchronized List<String> warnings() {
+            return List.copyOf(warning);
+        }
+
+        synchronized List<String> infos() {
+            return List.copyOf(info);
+        }
+
+        synchronized String text() {
+            return String.join("\n", info) + "\n" + String.join("\n", warning) + "\n" + String.join("\n", severe);
+        }
+
+        synchronized void clear() {
+            info.clear();
+            warning.clear();
+            severe.clear();
+        }
+    }
+}

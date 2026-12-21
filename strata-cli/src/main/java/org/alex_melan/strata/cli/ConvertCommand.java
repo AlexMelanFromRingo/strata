@@ -42,7 +42,14 @@ import picocli.CommandLine.ParameterException;
  * </ol>
  *
  * <p>Any failure before step 3 deletes the temporary file and touches nothing else; after step 3 the {@code .mca}
- * is the only thing that may remain, and the next run finishes the job. If a region has both files (a run that was
+ * is the only thing that may remain, and the next run finishes the job.
+ *
+ * <h2>The world guard</h2>
+ *
+ * <p>Before the first region, the world is armed ({@link org.alex_melan.strata.format.guard.WorldGuard}, spec 6.6): a
+ * server without Strata refuses to open it from then on. If it cannot be armed (a damaged {@code level.dat}), nothing
+ * is converted. After the run it stays armed if it holds {@code .strata} files and is disarmed again if it holds none
+ * (a world whose region files were all empty). If a region has both files (a run that was
  * interrupted after step 3, or {@code --keep-original}), the {@code .strata} is compared with the {@code .mca} and
  * the {@code .mca} is deleted only if they match; a difference is an error that names the region and deletes
  * nothing. A region that fails is reported and skipped; the others are still converted, and the exit code is 1.
@@ -94,19 +101,24 @@ final class ConvertCommand extends WorldCommand {
 
     @Override
     void run(WorldContext ctx) {
+        List<RegionFiles> regions = new ArrayList<>();
         for (StorageDir storage : ctx.storageDirs()) {
-            List<RegionFiles> regions;
             try {
-                regions = WorldScanner.regions(storage);
+                regions.addAll(WorldScanner.regions(storage));
             } catch (IOException e) {
                 ctx.reporter().error(ctx.label(storage.dir()) + ": cannot list the folder: " + Text.message(e));
-                continue;
-            }
-            for (RegionFiles region : regions) {
-                convertRegion(ctx, region);
             }
         }
+        // Protected before the first .strata file is moved into place, so that no interruption can leave converted
+        // regions in a world that a server without Strata would open (spec 6.6).
+        if (!regions.isEmpty() && !WorldProtection.armBeforeConverting(ctx)) {
+            return;
+        }
+        for (RegionFiles region : regions) {
+            convertRegion(ctx, region);
+        }
         printSummary(ctx.out());
+        WorldProtection.settle(ctx);
     }
 
     private void convertRegion(WorldContext ctx, RegionFiles region) {

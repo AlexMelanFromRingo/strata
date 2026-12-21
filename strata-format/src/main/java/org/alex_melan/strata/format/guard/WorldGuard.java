@@ -1,0 +1,394 @@
+package org.alex_melan.strata.format.guard;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
+import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
+import static java.nio.file.StandardOpenOption.CREATE;
+import static java.nio.file.StandardOpenOption.READ;
+import static java.nio.file.StandardOpenOption.TRUNCATE_EXISTING;
+import static java.nio.file.StandardOpenOption.WRITE;
+
+import java.io.IOException;
+import java.io.Reader;
+import java.io.StringWriter;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.FileSystemLoopException;
+import java.nio.file.FileVisitOption;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Properties;
+import org.alex_melan.strata.format.StrataFormatException;
+import org.alex_melan.strata.format.nbt.CompoundTag;
+import org.alex_melan.strata.format.nbt.NbtIo;
+import org.alex_melan.strata.format.nbt.StringTag;
+import org.alex_melan.strata.format.nbt.Tag;
+import org.jspecify.annotations.Nullable;
+
+/**
+ * Keeps a server without Strata from opening a world whose chunks are in {@code .strata} files (spec 6.6): it would
+ * see no chunks, generate new terrain and save it.
+ *
+ * <h2>Mechanism</h2>
+ *
+ * <p>Minecraft refuses a world whose {@code level.dat} names another <i>series</i> of versions: before it loads
+ * anything it compares {@code Data.Version.Series} with its own ({@code "main"}) and stops with "This world was
+ * created by an incompatible version." ({@code LevelSummary.isCompatible}, {@code DataVersion.isCompatible}; Paper
+ * 26.1.2 and 26.3). <b>Arming</b> a world sets that value to {@value #ARMED_SERIES} in {@code level.dat} and in
+ * {@code level.dat_old} (Paper falls back to it when {@code level.dat} cannot be read); <b>disarming</b> puts the
+ * original value back. Nothing else in the files changes: every other tag keeps its value and its position.
+ *
+ * <h2>The original value</h2>
+ *
+ * <p>It is recorded in {@code <world>/strata/guard.properties} (written atomically) <i>before</i> {@code level.dat}
+ * is changed, as {@code series=<value>}; a {@code level.dat} without the value is recorded as
+ * {@code series-absent=true}, one without the {@code Version} compound as {@code version-absent=true} (Minecraft reads
+ * both as {@code "main"}), so disarming restores the file exactly. The record is never written with
+ * {@value #ARMED_SERIES}, and never guessed: an armed world without a record stays armed (disarming it is an error),
+ * unless an unarmed {@code level.dat_old} still shows the value. One record serves both files. It is kept after
+ * disarming.
+ *
+ * <h2>Rules</h2>
+ *
+ * <ul>
+ *   <li>A {@code level.dat} that is not valid gzip NBT, has no {@code Data} compound, or has a {@code Data},
+ *       {@code Data.Version} or {@code Data.Version.Series} of the wrong type is damaged: every method throws
+ *       {@link StrataFormatException} and changes nothing. Damage is never taken for "not armed".
+ *   <li>Files are replaced through a temporary file and an atomic move ({@link NbtIo#writeGzipAtomic}), keeping their
+ *       permissions; a file that is already as it should be is not rewritten.
+ *   <li>The methods that change files are serialised within the JVM. They do not lock out other processes: a
+ *       server that has the world open must be the one that arms it.
+ * </ul>
+ */
+public final class WorldGuard {
+
+    /** The series an armed {@code level.dat} names; no Minecraft release is of this series. */
+    public static final String ARMED_SERIES = "strata";
+
+    /** The world file Minecraft reads first. */
+    public static final String LEVEL_DAT = "level.dat";
+
+    /** The previous {@code level.dat}, which Minecraft reads when {@code level.dat} is missing or damaged. */
+    public static final String LEVEL_DAT_OLD = "level.dat_old";
+
+    /** Where the original value is recorded, relative to the world folder. */
+    public static final String RECORD = "strata/guard.properties";
+
+    private static final String KEY_SERIES = "series";
+    private static final String KEY_SERIES_ABSENT = "series-absent";
+    private static final String KEY_VERSION_ABSENT = "version-absent";
+    private static final String STRATA_FOLDER = "strata";
+
+    /** Serialises the changes made by this JVM (the plugin's keeper, its exit hook and its bootstrapper). */
+    private static final Object LOCK = new Object();
+
+    private WorldGuard() {}
+
+    /**
+     * Whether the world is armed: whether the file Minecraft would read, {@code level.dat} (or {@code level.dat_old}
+     * if there is no {@code level.dat}), names the series {@value #ARMED_SERIES}.
+     *
+     * @throws NoSuchFileException if the world has neither file
+     * @throws StrataFormatException if that file is damaged (see the class description)
+     */
+    public static boolean isArmed(Path worldRoot) throws IOException {
+        List<Path> files = levelFiles(worldRoot);
+        Path file = files.getFirst();
+        return Series.of(NbtIo.readGzip(file), file).armed();
+    }
+
+    /**
+     * Arms the world: records the original value (if it is not recorded yet), then sets the series of
+     * {@code level.dat} and of {@code level.dat_old} (if it exists) to {@value #ARMED_SERIES}. Arming an armed world
+     * changes nothing. Called again after the server rewrote {@code level.dat} (with its own series), it records what
+     * the server wrote and arms the new file.
+     *
+     * @throws NoSuchFileException if the world has neither {@code level.dat} nor {@code level.dat_old}
+     * @throws StrataFormatException if one of them is damaged, or the record is; {@code level.dat} is armed before
+     *     {@code level.dat_old} is looked at
+     */
+    public static void arm(Path worldRoot) throws IOException {
+        synchronized (LOCK) {
+            List<Path> files = levelFiles(worldRoot);
+            for (Path file : files) {
+                CompoundTag root = NbtIo.readGzip(file);
+                Series series = Series.of(root, file);
+                if (series.armed()) {
+                    continue;
+                }
+                Original original = series.original();
+                Optional<Original> recorded;
+                try {
+                    recorded = readRecord(worldRoot);
+                } catch (StrataFormatException damaged) {
+                    recorded = Optional.empty(); // replaced by the value an unarmed file still shows
+                }
+                // The file Minecraft reads first defines the original; level.dat_old only fills in a missing record.
+                boolean primary = file.equals(files.getFirst());
+                if (recorded.isEmpty() || primary && !recorded.get().equals(original)) {
+                    writeRecord(worldRoot, original);
+                }
+                series.setTo(ARMED_SERIES);
+                NbtIo.writeGzipAtomic(file, root);
+            }
+        }
+    }
+
+    /**
+     * Disarms the world: puts the recorded original value back into {@code level.dat} and {@code level.dat_old},
+     * wherever they are armed. A world that is not armed is left as it is.
+     *
+     * @throws StrataFormatException if a file is armed but there is no record of the original value (it is never
+     *     guessed), or a file or the record is damaged; nothing is changed then
+     */
+    public static void disarm(Path worldRoot) throws IOException {
+        synchronized (LOCK) {
+            List<Path> files = new ArrayList<>();
+            List<CompoundTag> roots = new ArrayList<>();
+            List<Series> armed = new ArrayList<>();
+            for (Path file : existingLevelFiles(worldRoot)) {
+                CompoundTag root = NbtIo.readGzip(file);
+                Series series = Series.of(root, file);
+                if (series.armed()) {
+                    files.add(file);
+                    roots.add(root);
+                    armed.add(series);
+                }
+            }
+            if (files.isEmpty()) {
+                return;
+            }
+            Original original = readRecord(worldRoot).orElseThrow(() -> new StrataFormatException(files.getFirst()
+                    + " is protected by Strata (Data.Version.Series is \"" + ARMED_SERIES + "\"), but "
+                    + worldRoot.resolve(RECORD) + ", which holds the original value, is missing; Strata does not guess"
+                    + " it. Restore that file from a backup, or set Data.Version.Series back to \"main\" with an NBT"
+                    + " editor (the value of every release of Minecraft)"));
+            for (int i = 0; i < files.size(); i++) {
+                armed.get(i).restore(original);
+                NbtIo.writeGzipAtomic(files.get(i), roots.get(i));
+            }
+        }
+    }
+
+    /**
+     * Whether the world holds Strata data: a regular file named {@code *.strata} anywhere below {@code worldRoot}
+     * (every dimension and storage folder, in the 26.x layout and the old one), except in Strata's own folder
+     * {@code <world>/strata}. Symbolic links are followed (hosts move dimension folders to other disks); temporary
+     * files ({@code *.strata.tmp}, {@code *.compact.tmp}) do not count. Stops at the first file found.
+     *
+     * @throws IOException if a folder cannot be read: the answer would be a guess, the caller decides
+     */
+    public static boolean hasStrataData(Path worldRoot) throws IOException {
+        Path own = worldRoot.resolve(STRATA_FOLDER);
+        boolean[] found = {false};
+        Files.walkFileTree(worldRoot, EnumSet.of(FileVisitOption.FOLLOW_LINKS), Integer.MAX_VALUE,
+                new SimpleFileVisitor<>() {
+                    @Override
+                    public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+                        return dir.equals(own) ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
+                    }
+
+                    @Override
+                    public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                        if (attrs.isRegularFile() && file.getFileName().toString().endsWith(".strata")) {
+                            found[0] = true;
+                            return FileVisitResult.TERMINATE;
+                        }
+                        return FileVisitResult.CONTINUE;
+                    }
+
+                    @Override
+                    public FileVisitResult visitFileFailed(Path file, IOException e) throws IOException {
+                        if (e instanceof FileSystemLoopException) {
+                            return FileVisitResult.CONTINUE; // a link back to a folder that is visited anyway
+                        }
+                        throw e;
+                    }
+                });
+        return found[0];
+    }
+
+    // ---- the files -----------------------------------------------------------------------------------------------
+
+    /** {@code level.dat} and {@code level.dat_old}, those that exist, in this order. */
+    private static List<Path> existingLevelFiles(Path worldRoot) {
+        List<Path> files = new ArrayList<>(2);
+        for (String name : new String[] {LEVEL_DAT, LEVEL_DAT_OLD}) {
+            Path file = worldRoot.resolve(name);
+            if (Files.exists(file)) {
+                files.add(file);
+            }
+        }
+        return files;
+    }
+
+    /** Like {@link #existingLevelFiles}, but a world without either file is an error. */
+    private static List<Path> levelFiles(Path worldRoot) throws NoSuchFileException {
+        List<Path> files = existingLevelFiles(worldRoot);
+        if (files.isEmpty()) {
+            throw new NoSuchFileException(worldRoot.resolve(LEVEL_DAT).toString(), null,
+                    "not a world folder: there is no level.dat (nor level.dat_old)");
+        }
+        return files;
+    }
+
+    /**
+     * Where the series sits in one {@code level.dat} tree, checked for type. Changing it changes {@code root} in
+     * place: a replaced value keeps its position, an added one goes last.
+     */
+    private record Series(CompoundTag data, @Nullable CompoundTag version, @Nullable String value) {
+
+        static Series of(CompoundTag root, Path file) throws StrataFormatException {
+            Tag data = root.get("Data");
+            if (data == null) {
+                throw new StrataFormatException(file + " has no Data compound: it is not the level.dat of a world");
+            }
+            if (!(data instanceof CompoundTag d)) {
+                throw wrongType(file, "Data", data, "Compound");
+            }
+            Tag version = d.get("Version");
+            if (version == null) {
+                return new Series(d, null, null);
+            }
+            if (!(version instanceof CompoundTag v)) {
+                throw wrongType(file, "Data.Version", version, "Compound");
+            }
+            Tag series = v.get("Series");
+            if (series == null) {
+                return new Series(d, v, null);
+            }
+            if (!(series instanceof StringTag s)) {
+                throw wrongType(file, "Data.Version.Series", series, "String");
+            }
+            return new Series(d, v, s.value());
+        }
+
+        private static StrataFormatException wrongType(Path file, String path, Tag tag, String expected) {
+            return new StrataFormatException(file + " is damaged: " + path + " is a " + Tag.typeName(tag.typeId())
+                    + " tag, not a " + expected);
+        }
+
+        boolean armed() {
+            return ARMED_SERIES.equals(value);
+        }
+
+        Original original() {
+            return new Original(value, version == null);
+        }
+
+        void setTo(String series) {
+            CompoundTag v = version;
+            if (v == null) {
+                v = new CompoundTag();
+                data.put("Version", v);
+            }
+            v.put("Series", new StringTag(series));
+        }
+
+        void restore(Original original) {
+            CompoundTag v = Objects.requireNonNull(version, "an armed file has a Version compound");
+            if (original.series() != null) {
+                v.put("Series", new StringTag(original.series()));
+                return;
+            }
+            v.remove("Series");
+            if (original.versionAbsent() && v.isEmpty()) {
+                data.remove("Version");
+            }
+        }
+    }
+
+    /**
+     * The original value of the series: a string, or absent ({@code series == null}), with or without the
+     * {@code Version} compound around it.
+     */
+    private record Original(@Nullable String series, boolean versionAbsent) {}
+
+    // ---- the record ----------------------------------------------------------------------------------------------
+
+    private static Optional<Original> readRecord(Path worldRoot) throws IOException {
+        Path file = worldRoot.resolve(RECORD);
+        Properties properties = new Properties();
+        try (Reader in = Files.newBufferedReader(file, UTF_8)) {
+            properties.load(in);
+        } catch (NoSuchFileException e) {
+            return Optional.empty();
+        } catch (IllegalArgumentException e) { // a malformed \\uXXXX escape
+            throw damagedRecord(file, e.getMessage());
+        }
+        String series = properties.getProperty(KEY_SERIES);
+        boolean seriesAbsent = "true".equals(properties.getProperty(KEY_SERIES_ABSENT));
+        boolean versionAbsent = "true".equals(properties.getProperty(KEY_VERSION_ABSENT));
+        int forms = (series != null ? 1 : 0) + (seriesAbsent ? 1 : 0) + (versionAbsent ? 1 : 0);
+        if (forms != 1 || properties.size() != 1) {
+            throw damagedRecord(file, "expected exactly one of " + KEY_SERIES + "=<value>, " + KEY_SERIES_ABSENT
+                    + "=true, " + KEY_VERSION_ABSENT + "=true, found " + properties.stringPropertyNames());
+        }
+        if (ARMED_SERIES.equals(series)) {
+            throw damagedRecord(file, "it names \"" + ARMED_SERIES + "\", which is never an original value");
+        }
+        return Optional.of(new Original(series, versionAbsent));
+    }
+
+    private static StrataFormatException damagedRecord(Path file, String why) {
+        return new StrataFormatException(file + " is damaged (" + why + "); it holds the original"
+                + " Data.Version.Series of level.dat. Restore it from a backup");
+    }
+
+    /** Replaces the record atomically: a temporary file, forced to disk, moved into place, the folder synced. */
+    private static void writeRecord(Path worldRoot, Original original) throws IOException {
+        Properties properties = new Properties();
+        if (original.series() != null) {
+            properties.setProperty(KEY_SERIES, original.series());
+        } else if (original.versionAbsent()) {
+            properties.setProperty(KEY_VERSION_ABSENT, "true");
+        } else {
+            properties.setProperty(KEY_SERIES_ABSENT, "true");
+        }
+        StringWriter text = new StringWriter();
+        properties.store(text, " Strata world guard: the original Data.Version.Series of level.dat. level.dat names\n"
+                + " the series \"" + ARMED_SERIES + "\" so that a server without Strata refuses to open this world;\n"
+                + " Strata puts this value back when it starts and 'strata-cli export' when no .strata file is"
+                + " left.\n Do not delete or edit this file.");
+        Path file = worldRoot.resolve(RECORD);
+        Path dir = file.getParent();
+        Files.createDirectories(dir);
+        Path tmp = dir.resolve(file.getFileName() + ".tmp");
+        try {
+            try (FileChannel channel = FileChannel.open(tmp, CREATE, TRUNCATE_EXISTING, WRITE)) {
+                ByteBuffer bytes = ByteBuffer.wrap(text.toString().getBytes(UTF_8));
+                while (bytes.hasRemaining()) {
+                    channel.write(bytes);
+                }
+                channel.force(true);
+            }
+            Files.move(tmp, file, ATOMIC_MOVE, REPLACE_EXISTING);
+        } catch (Throwable t) {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException suppressed) {
+                t.addSuppressed(suppressed);
+            }
+            throw t;
+        }
+        syncDirectory(dir);
+    }
+
+    /** Makes a rename durable. Best effort: some platforms (Windows) cannot open a directory. */
+    private static void syncDirectory(Path dir) {
+        try (FileChannel d = FileChannel.open(dir, READ)) {
+            d.force(true);
+        } catch (IOException | UnsupportedOperationException e) {
+            // Not supported here; the file itself is already forced.
+        }
+    }
+}

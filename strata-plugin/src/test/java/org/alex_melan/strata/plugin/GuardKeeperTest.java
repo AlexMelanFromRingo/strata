@@ -1,0 +1,290 @@
+package org.alex_melan.strata.plugin;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
+import org.alex_melan.strata.format.guard.WorldGuard;
+import org.alex_melan.strata.format.nbt.CompoundTag;
+import org.alex_melan.strata.format.nbt.NbtIo;
+import org.alex_melan.strata.format.nbt.NumericTags.LongTag;
+import org.alex_melan.strata.format.nbt.StringTag;
+import org.alex_melan.strata.plugin.StrataBootstrapTest.RecordingLog;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
+import org.junit.jupiter.api.io.TempDir;
+
+/** Keeping worlds armed while a server with Strata runs and when it stops (spec 6.6). */
+class GuardKeeperTest {
+
+    @TempDir
+    Path server;
+
+    private Path world;
+    private final RecordingLog log = new RecordingLog();
+    private final Queue<Runnable> serverThread = new ConcurrentLinkedQueue<>();
+    private final List<Thread> hooks = new ArrayList<>();
+    private final AtomicBoolean serverCreated = new AtomicBoolean(true);
+    private ExitGuard exit;
+    private GuardKeeper keeper;
+
+    @BeforeEach
+    void world() throws IOException {
+        world = Files.createDirectories(server.resolve("world")).toAbsolutePath().normalize();
+        StrataBootstrapTest.writeLevelDat(world);
+        exit = exitGuard(Duration.ofSeconds(4));
+        keeper = new GuardKeeper(log, exit, serverThread::add, () -> java.util.Optional.of(world));
+    }
+
+    private ExitGuard exitGuard(Duration timeout) {
+        BooleanSupplier created = serverCreated::get;
+        return new ExitGuard(log, created, timeout, hooks::add);
+    }
+
+    @AfterEach
+    void close() {
+        keeper.close();
+    }
+
+    // ---- while the server runs -----------------------------------------------------------------------------------
+
+    @Test
+    void nothingIsArmedBeforeTheServerHasStarted() throws IOException {
+        // Paper migrates the dimensions of the main world after STARTUP plugins are enabled, and that migration reads
+        // level.dat with the same version check: armed too early, the server would not start
+        keeper.protect(world);
+        keeper.checkAll();
+        assertThat(WorldGuard.isArmed(world)).isFalse();
+        assertThat(exit.roots()).containsExactly(world);
+
+        keeper.activate();
+
+        assertThat(WorldGuard.isArmed(world)).isTrue();
+    }
+
+    @Test
+    void aWorldProtectedAfterTheStartIsArmedAtOnce() throws IOException {
+        keeper.activate();
+
+        keeper.protect(world);
+
+        assertThat(WorldGuard.isArmed(world)).isTrue();
+    }
+
+    @Test
+    void everyCheckArmsWhatTheServerSaved() throws IOException {
+        keeper.protect(world);
+        keeper.activate();
+        paperSave(world, 1);
+        assertThat(WorldGuard.isArmed(world)).isFalse();
+
+        keeper.checkAll(); // WorldSaveEvent, the 5 s timer
+
+        assertThat(WorldGuard.isArmed(world)).isTrue();
+        assertThat(series(world.resolve("level.dat_old"))).isEqualTo(WorldGuard.ARMED_SERIES);
+        assertThat(log.severe()).isEmpty();
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.WINDOWS}) // native file watching; elsewhere the JDK polls every few seconds
+    void theWatcherHasTheServerThreadArmASave() throws Exception {
+        keeper.protect(world);
+        keeper.activate();
+
+        paperSave(world, 2);
+
+        await(() -> !serverThread.isEmpty(), "a task for the server thread");
+        assertThat(WorldGuard.isArmed(world)).isFalse(); // the watcher itself never races the server's own writes
+        runServerThread();
+        assertThat(WorldGuard.isArmed(world)).isTrue();
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.WINDOWS})
+    void afterDisableTheWatcherArmsTheFinalSaveItself() throws Exception {
+        keeper.protect(world);
+        keeper.activate();
+        keeper.disable(); // onDisable: Paper's last save of level.dat comes after it
+        Thread.sleep(200); // the watcher has seen the keeper's own writes by now
+        serverThread.clear();
+
+        paperSave(world, 3);
+
+        await(() -> armed(world), "the final save armed");
+        assertThat(serverThread).isEmpty(); // there is no server thread to ask any more
+    }
+
+    @Test
+    void disableArmsEvenIfTheServerNeverStarted() throws IOException {
+        keeper.protect(world);
+
+        keeper.disable();
+
+        assertThat(WorldGuard.isArmed(world)).isTrue();
+    }
+
+    @Test
+    void aWorldThatWasNeverSavedIsSkippedQuietly() throws IOException {
+        Path fresh = Files.createDirectories(server.resolve("fresh"));
+        keeper.protect(fresh);
+        keeper.activate();
+        keeper.checkAll();
+        keeper.disable();
+
+        assertThat(fresh.resolve("level.dat")).doesNotExist();
+        assertThat(log.severe()).isEmpty();
+    }
+
+    @Test
+    void aFailureIsReportedOnceAndSoIsTheRecovery() throws IOException {
+        keeper.protect(world);
+        Files.write(world.resolve("level.dat"), new byte[] {1, 2, 3});
+
+        keeper.activate();
+        keeper.checkAll();
+        keeper.checkAll();
+
+        assertThat(log.severe()).singleElement().satisfies(m -> assertThat(m).contains(world.toString())
+                .contains("not protected"));
+        StrataBootstrapTest.writeLevelDat(world);
+        keeper.checkAll();
+        assertThat(WorldGuard.isArmed(world)).isTrue();
+        assertThat(log.infos()).anySatisfy(m -> assertThat(m).contains("protected again"));
+    }
+
+    // ---- when the JVM exits ----------------------------------------------------------------------------------------
+
+    @Test
+    void atExitWithoutAServerTheWorldIsArmedAtOnce() throws IOException {
+        serverCreated.set(false); // Paper refused to start (an incompatible world, no EULA...): nothing more is saved
+        ExitGuard bootstrapOnly = exitGuard(Duration.ofSeconds(30));
+        bootstrapOnly.add(world);
+        assertThat(hooks).hasSize(1);
+
+        long start = System.nanoTime();
+        bootstrapOnly.run();
+
+        assertThat(WorldGuard.isArmed(world)).isTrue();
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(5));
+    }
+
+    @Test
+    void atExitTheGuardWaitsForTheServersFinalSave() throws Exception {
+        keeper.protect(world);
+        keeper.activate();
+        Thread paper = new Thread(() -> {
+            try {
+                Thread.sleep(300);
+                keeper.disable(); // what Paper's stop does: disable the plugins...
+                Thread.sleep(300);
+                paperSave(world, 4); // ...then save level.dat one last time
+            } catch (InterruptedException | IOException e) {
+                throw new RuntimeException(e);
+            }
+        });
+
+        long start = System.nanoTime();
+        paper.start(); // a SIGTERM: the exit hook runs while the server is still stopping
+        exit.run();
+        paper.join();
+
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isGreaterThanOrEqualTo(Duration.ofMillis(550));
+        assertThat(WorldGuard.isArmed(world)).isTrue();
+        assertThat(timeOf(world)).isEqualTo(4);
+    }
+
+    @Test
+    void atExitAFinalSaveThatAlreadyHappenedIsNotWaitedFor() throws IOException {
+        keeper.protect(world);
+        keeper.activate();
+        keeper.disable();
+        keeper.close(); // no watcher: only the exit hook is left to arm it
+        paperSave(world, 5); // /stop: the server saved, then called System.exit
+
+        long start = System.nanoTime();
+        exit.run();
+
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(2));
+        assertThat(WorldGuard.isArmed(world)).isTrue();
+    }
+
+    @Test
+    void atExitTheWaitEndsAfterTheTimeout() throws IOException {
+        exit = exitGuard(Duration.ofMillis(300));
+        keeper.close();
+        keeper = new GuardKeeper(log, exit, serverThread::add, () -> java.util.Optional.of(world));
+        keeper.protect(world);
+        keeper.activate();
+        paperSave(world, 6); // and the plugin is never disabled
+
+        exit.run();
+
+        assertThat(WorldGuard.isArmed(world)).isTrue();
+        assertThat(log.warnings()).anySatisfy(m -> assertThat(m).contains("final save"));
+    }
+
+    // ---- helpers -------------------------------------------------------------------------------------------------
+
+    /**
+     * What Paper's {@code LevelStorageAccess.saveLevelData} does: write {@code level<random>.dat}, then
+     * {@code Util.safeReplaceFile}: delete level.dat_old, rename level.dat to level.dat_old, rename the new file to
+     * level.dat. The server always writes its own series, "main".
+     */
+    static void paperSave(Path world, long time) throws IOException {
+        Path tmp = Files.createTempFile(world, "level", ".dat");
+        CompoundTag version = new CompoundTag().put("Name", new StringTag("26.3")).put("Series", new StringTag("main"));
+        NbtIo.writeGzipAtomic(tmp, new CompoundTag().put("Data", new CompoundTag().put("Version", version)
+                .put("Time", new LongTag(time))));
+        Files.deleteIfExists(world.resolve("level.dat_old"));
+        if (Files.exists(world.resolve("level.dat"))) {
+            Files.move(world.resolve("level.dat"), world.resolve("level.dat_old"));
+        }
+        Files.move(tmp, world.resolve("level.dat"));
+    }
+
+    private void runServerThread() {
+        Runnable task;
+        while ((task = serverThread.poll()) != null) {
+            task.run();
+        }
+    }
+
+    private static boolean armed(Path world) {
+        try {
+            return WorldGuard.isArmed(world);
+        } catch (IOException e) {
+            return false; // between the two renames of a save
+        }
+    }
+
+    private static void await(BooleanSupplier condition, String what) throws InterruptedException {
+        long deadline = System.nanoTime() + Duration.ofSeconds(4).toNanos();
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("timed out waiting for " + what);
+            }
+            Thread.sleep(20);
+        }
+    }
+
+    private static String series(Path file) throws IOException {
+        return NbtIo.readGzip(file).getCompound("Data").orElseThrow().getCompound("Version").orElseThrow()
+                .getString("Series").orElseThrow();
+    }
+
+    private static long timeOf(Path world) throws IOException {
+        return ((LongTag) NbtIo.readGzip(world.resolve("level.dat")).getCompound("Data").orElseThrow().get("Time"))
+                .value();
+    }
+}

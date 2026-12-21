@@ -1,16 +1,306 @@
 package org.alex_melan.strata.plugin;
 
+import io.papermc.paper.ServerBuildInfo;
 import io.papermc.paper.plugin.bootstrap.BootstrapContext;
 import io.papermc.paper.plugin.bootstrap.PluginBootstrap;
+import io.papermc.paper.plugin.bootstrap.PluginProviderContext;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.function.Function;
+import java.util.stream.Stream;
+import org.alex_melan.strata.format.guard.WorldGuard;
+import org.bukkit.configuration.InvalidConfigurationException;
+import org.bukkit.configuration.file.YamlConfiguration;
+import org.bukkit.plugin.java.JavaPlugin;
+import org.jspecify.annotations.Nullable;
 
 /**
- * Runs before the server reads {@code level.dat}. Stage 1 placeholder: the world guard (Task 12) disarms protected
- * worlds here when Strata can run.
+ * Lifts the world guard ({@link WorldGuard}, spec 6.6) of the main world for this run, when Strata will run in it.
+ *
+ * <p>Paper runs plugin bootstrappers before it reads {@code level.dat} and checks its version series
+ * ({@code net.minecraft.server.Main}: {@code PluginInitializerManager.load}, then {@code Bootstrap.bootStrap()}, which
+ * enters the bootstrappers, then {@code LevelSummary.isCompatible()}; Paper 26.1.2 and 26.3). An armed world fails that
+ * check ("This world was created by an incompatible version.") and the server stops before it creates any chunk. So
+ * the bootstrapper decides, for the world the server opens first ({@link ServerLaunch}):
+ *
+ * <table>
+ *   <caption>The decision</caption>
+ *   <tr><th>Situation</th><th>Guard</th></tr>
+ *   <tr><td>the command line cannot be read</td><td>left as it is (an armed world is refused)</td></tr>
+ *   <tr><td>no {@code level.dat} (a new world)</td><td>nothing to do</td></tr>
+ *   <tr><td>{@code level.dat} cannot be read</td><td>left as it is (Paper reports the damage)</td></tr>
+ *   <tr><td>not armed</td><td>nothing to do</td></tr>
+ *   <tr><td>armed, but no Strata data in the world</td><td>lifted for good (a stale guard)</td></tr>
+ *   <tr><td>{@code --forceUpgrade}, {@code --eraseCache} or {@code --recreateRegionFiles}</td><td>stays</td></tr>
+ *   <tr><td>{@code plugins/Strata/config.yml} cannot be read or is invalid</td><td>stays</td></tr>
+ *   <tr><td>{@link PaperVersionGate} refuses this Paper build</td><td>stays</td></tr>
+ *   <tr><td>{@code mode: OFF}</td><td>stays</td></tr>
+ *   <tr><td>a dimension with Strata data belongs to a world not listed in {@code worlds}</td><td>stays</td></tr>
+ *   <tr><td>otherwise</td><td>lifted for this run</td></tr>
+ * </table>
+ *
+ * <p>Every "stays" is logged with the reason and what to do. A guard lifted for this run is put back by the plugin
+ * ({@link GuardKeeper}) once the server has started, and in any case when the JVM exits ({@link ExitGuard}), also when
+ * the plugin never ran. The bootstrapper reads {@code config.yml} itself (the plugin is not loaded yet).
  */
 public final class StrataBootstrap implements PluginBootstrap {
 
+    private @Nullable Handover handover;
+
+    /**
+     * What the bootstrapper hands to the plugin.
+     *
+     * @param exitGuard arms the worlds when the JVM exits
+     * @param launch which world the server opens; null if unknown
+     * @param disarmedRoot the world whose guard was lifted for this run; null if none
+     */
+    record Handover(ExitGuard exitGuard, @Nullable ServerLaunch launch, @Nullable Path disarmedRoot) {}
+
+    /** {@link ServerLaunch#current()}, replaceable in tests. */
+    @FunctionalInterface
+    interface LaunchSource {
+        ServerLaunch get() throws ServerLaunch.UnknownLaunchException;
+    }
+
     @Override
     public void bootstrap(BootstrapContext context) {
-        // Nothing yet (Task 12).
+        GuardLog log = GuardLog.of(context.getLogger());
+        ExitGuard exitGuard = ExitGuard.forThisJvm(log);
+        Handover result;
+        try {
+            result = guardMainWorld(ServerLaunch::current, context.getDataDirectory().resolve("config.yml"),
+                    StrataBootstrap::decide, log, exitGuard);
+        } catch (Throwable t) { // before anything was changed: a world that is armed stays armed and is refused
+            log.severe("Strata's world guard failed before the worlds were loaded (" + t + "). A world protected by"
+                    + " Strata stays protected, and the server will refuse to open it ('incompatible version')");
+            result = new Handover(exitGuard, null, null);
+        }
+        handover = result;
+        if (result.disarmedRoot() != null) {
+            // The exit hook must work even if the plugin never runs and its class loader is closed by then.
+            try {
+                ClassPreloader.preload(context.getPluginSource(), StrataBootstrap.class.getClassLoader(),
+                        List.of("org/alex_melan/strata/plugin/", "org/alex_melan/strata/format/"));
+            } catch (IOException | RuntimeException e) {
+                log.warning("Could not preload Strata's classes (" + e + "); protecting the world again when the"
+                        + " server exits may fail if the plugin does not start");
+            }
+        }
+    }
+
+    @Override
+    public JavaPlugin createPlugin(PluginProviderContext context) {
+        return handover != null ? new StrataPlugin(handover) : new StrataPlugin();
+    }
+
+    /** The table in the class description. Never throws for a problem of the world, the files or the settings. */
+    static Handover guardMainWorld(LaunchSource launchSource, Path configFile,
+            Function<Compatibility, PaperVersionGate.Decision> gate, GuardLog log, ExitGuard exitGuard) {
+        ServerLaunch launch;
+        try {
+            launch = launchSource.get();
+        } catch (ServerLaunch.UnknownLaunchException e) {
+            log.severe("Strata cannot tell which world this server opens: " + e.getMessage() + ". A world protected"
+                    + " by Strata stays protected, and the server will refuse to open it ('This world was created by"
+                    + " an incompatible version'). Start the server with the java launcher (java -jar paper.jar ...)");
+            return new Handover(exitGuard, null, null);
+        }
+        Path root = launch.worldRoot().toAbsolutePath().normalize();
+        String world = "World '" + launch.levelName() + "' (" + root + ")";
+        if (!GuardKeeper.saved(root)) {
+            return new Handover(exitGuard, launch, null); // a new world: nothing is protected
+        }
+        boolean armed;
+        try {
+            armed = WorldGuard.isArmed(root);
+        } catch (IOException e) {
+            log.severe(world + ": level.dat cannot be read (" + e.getMessage() + "); Strata leaves it as it is");
+            return new Handover(exitGuard, launch, null);
+        }
+        if (!armed) {
+            return new Handover(exitGuard, launch, null);
+        }
+        if (!holdsStrataData(root)) {
+            try {
+                WorldGuard.disarm(root);
+                log.info(world + " was protected against servers without Strata but holds no Strata data; the"
+                        + " protection was removed");
+            } catch (IOException e) {
+                log.severe(world + " is protected against servers without Strata and holds no Strata data, but the"
+                        + " protection cannot be removed: " + e.getMessage());
+            }
+            return new Handover(exitGuard, launch, null);
+        }
+
+        Optional<String> refusal = refusal(launch, root, configFile, gate);
+        if (refusal.isPresent()) {
+            log.severe(world + " holds Strata data and stays protected, so the server will refuse to open it ('This"
+                    + " world was created by an incompatible version'): " + refusal.get());
+            return new Handover(exitGuard, launch, null);
+        }
+        try {
+            WorldGuard.disarm(root);
+        } catch (IOException e) {
+            log.severe(world + " holds Strata data and stays protected, so the server will refuse to open it ('This"
+                    + " world was created by an incompatible version'): its protection cannot be lifted: "
+                    + e.getMessage());
+            return new Handover(exitGuard, launch, null);
+        }
+        exitGuard.add(root);
+        log.info(world + " holds Strata data: its protection against servers without Strata is lifted for this run"
+                + " and put back once the server has started");
+        return new Handover(exitGuard, launch, root);
+    }
+
+    /** Why Strata will not run in the world, if it will not; see the class description. */
+    private static Optional<String> refusal(ServerLaunch launch, Path root, Path configFile,
+            Function<Compatibility, PaperVersionGate.Decision> gate) {
+        if (launch.upgrades()) {
+            return Optional.of("the server was started with " + String.join(", ", launch.upgradeOptions().stream()
+                    .map(o -> "--" + o).toList()) + ", and Minecraft's world upgrade does not know Strata's files."
+                    + " Start the server without it; to upgrade the world, convert it back with 'strata-cli export'"
+                    + " first");
+        }
+        StrataConfig config;
+        try {
+            config = readConfig(configFile);
+        } catch (IOException | InvalidConfigurationException | StrataConfig.InvalidConfigException e) {
+            return Optional.of(configFile + ": " + e.getMessage() + ". Fix plugins/Strata/config.yml");
+        }
+        PaperVersionGate.Decision decision = gate.apply(config.paperCompatibility());
+        if (!decision.allowed()) {
+            return Optional.of(decision.reason());
+        }
+        if (config.mode() == Mode.OFF) {
+            return Optional.of("'mode' is OFF in plugins/Strata/config.yml. Set it to LAZY or STRATA_ONLY, or convert"
+                    + " the world back with 'strata-cli export'");
+        }
+        List<String> excluded = excludedWorldsWithStrataData(root, launch.levelName(), config);
+        if (!excluded.isEmpty()) {
+            return Optional.of(String.join(", ", excluded) + " hold Strata data but are not listed in 'worlds' in"
+                    + " plugins/Strata/config.yml. List them, or convert them back with 'strata-cli export'");
+        }
+        return Optional.empty();
+    }
+
+    /** {@code config.yml} as the plugin reads it; the defaults if there is none yet. */
+    static StrataConfig readConfig(Path file)
+            throws IOException, InvalidConfigurationException, StrataConfig.InvalidConfigException {
+        if (!Files.exists(file)) {
+            return StrataConfig.DEFAULTS;
+        }
+        YamlConfiguration yaml = new YamlConfiguration();
+        yaml.load(file.toFile());
+        return StrataConfig.from(yaml);
+    }
+
+    private static boolean holdsStrataData(Path folder) {
+        try {
+            return WorldGuard.hasStrataData(folder);
+        } catch (NoSuchFileException e) {
+            return false;
+        } catch (IOException e) {
+            return true; // cannot tell: assume it does, which keeps the world from opening without Strata
+        }
+    }
+
+    /**
+     * The worlds of {@code root} that hold Strata data and that {@code config} does not list. A dimension folder
+     * {@code dimensions/<namespace>/<path>} is the world Paper names after it ({@code PaperWorldLoader}): the main
+     * world for {@code minecraft:overworld}, {@code <main>_nether}, {@code <main>_the_end}, {@code <main>_<ns>_<path>}
+     * for other dimensions of data packs, and {@code <path>} for worlds of plugins (their default key). Names are
+     * compared without case. The old layout ({@code region}, {@code DIM-1}, {@code DIM1} in the world folder) counts
+     * too.
+     */
+    static List<String> excludedWorldsWithStrataData(Path root, String levelName, StrataConfig config) {
+        if (config.worlds().contains("*")) {
+            return List.of();
+        }
+        List<String> excluded = new ArrayList<>();
+        Path dimensions = root.resolve("dimensions");
+        if (Files.isDirectory(dimensions)) {
+            List<Path> folders = new ArrayList<>();
+            try {
+                for (Path namespace : children(dimensions)) {
+                    folders.addAll(children(namespace));
+                }
+            } catch (IOException e) {
+                return List.of("the worlds in " + dimensions + " (the folder cannot be read: " + e.getMessage() + ")");
+            }
+            for (Path dimension : folders) {
+                List<String> names = dimensionNames(levelName, dimension.getParent().getFileName().toString(),
+                        dimension.getFileName().toString());
+                if (holdsStrataData(dimension) && names.stream().noneMatch(n -> listed(config, n))) {
+                    excluded.add("'" + names.getFirst() + "'");
+                }
+            }
+        }
+        boolean legacyOverworld = Stream.of("region", "entities", "poi")
+                .map(root::resolve)
+                .anyMatch(storage -> Files.isDirectory(storage) && holdsStrataData(storage));
+        if (legacyOverworld && !listed(config, levelName)) {
+            excluded.add("'" + levelName + "'");
+        }
+        for (String[] legacy : new String[][] {{"DIM-1", "_nether"}, {"DIM1", "_the_end"}}) {
+            Path folder = root.resolve(legacy[0]);
+            String name = levelName + legacy[1];
+            if (Files.isDirectory(folder) && holdsStrataData(folder) && !listed(config, name)) {
+                excluded.add("'" + name + "'");
+            }
+        }
+        return excluded;
+    }
+
+    private static List<String> dimensionNames(String levelName, String namespace, String path) {
+        if (namespace.equals("minecraft")) {
+            switch (path) {
+                case "overworld" -> {
+                    return List.of(levelName);
+                }
+                case "the_nether" -> {
+                    return List.of(levelName + "_nether");
+                }
+                case "the_end" -> {
+                    return List.of(levelName + "_the_end");
+                }
+                default -> {
+                    // a world of a plugin (key minecraft:<name>) or another dimension of a data pack
+                }
+            }
+        }
+        return List.of(path, levelName + "_" + namespace + "_" + path);
+    }
+
+    private static boolean listed(StrataConfig config, String name) {
+        return config.worlds().stream().anyMatch(w -> w.toLowerCase(Locale.ROOT).equals(name.toLowerCase(Locale.ROOT)));
+    }
+
+    private static List<Path> children(Path dir) throws IOException {
+        try (Stream<Path> list = Files.list(dir)) {
+            return list.filter(Files::isDirectory).sorted().toList();
+        }
+    }
+
+    /** {@link PaperVersionGate} for the running server, before Bukkit exists. */
+    private static PaperVersionGate.Decision decide(Compatibility mode) {
+        ServerBuildInfo build = ServerBuildInfo.buildInfo();
+        return PaperVersionGate.decide(build.minecraftVersionId(), build.buildNumber(), mode,
+                Boolean.getBoolean("strata.allowUntestedPaper"), () -> {
+                    Optional<Path> jar = PaperFingerprint.locateServerJar(build.getClass().getClassLoader());
+                    if (jar.isEmpty()) {
+                        return Optional.empty();
+                    }
+                    try {
+                        return Optional.of(PaperFingerprint.compute(jar.get()));
+                    } catch (IOException e) {
+                        throw new IllegalStateException(e.getMessage(), e);
+                    }
+                }, PaperFingerprint.loadTested());
     }
 }

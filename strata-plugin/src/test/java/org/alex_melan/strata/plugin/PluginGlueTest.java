@@ -94,25 +94,58 @@ class PluginGlueTest {
                 .hasMessageContaining("cannot reflect on this JVM");
     }
 
+    private GuardKeeper keeper() {
+        StrataBootstrapTest.RecordingLog guardLog = new StrataBootstrapTest.RecordingLog();
+        ExitGuard exit = new ExitGuard(guardLog, () -> false, java.time.Duration.ofSeconds(1), hook -> {});
+        return new GuardKeeper(guardLog, exit, Runnable::run, java.util.Optional::empty);
+    }
+
+    private WorldInitListener listener(StrataConfig cfg, StrataBackend backend, GuardKeeper keeper) {
+        return new WorldInitListener(cfg, new RecordingAdapter(), backend, shutdown, log.logger(), keeper);
+    }
+
     @Test
     void worldInitInstallsIntoSelectedWorldsAndStopsTheServerOnFailure() {
         RecordingAdapter.INSTALLED.clear();
         StrataConfig cfg = new StrataConfig(Mode.LAZY, 3, true, 256, 0.25, 262_144, List.of("world", "boom"),
                 Compatibility.FINGERPRINT, CorruptChunkPolicy.QUARANTINE);
         StrataBackend backend = new StrataBackend(cfg, log.logger(), shutdown, () -> NOW);
-        WorldInitListener listener = new WorldInitListener(cfg, new RecordingAdapter(), backend, shutdown,
-                log.logger());
+        GuardKeeper keeper = keeper();
+        WorldInitListener listener = listener(cfg, backend, keeper);
 
         listener.handle(world("world"));
-        listener.handle(world("world_nether")); // not selected
+        listener.handle(world("world_nether")); // not selected, and it holds no Strata data
         assertThat(RecordingAdapter.INSTALLED).containsExactly("world");
         assertThat(shutdown.reasons).isEmpty();
         assertThat(backend.existingWorld(tmp.resolve("world"))).isPresent(); // created before the adapter runs
         assertThat(backend.existingWorld(tmp.resolve("world_nether"))).isEmpty();
+        assertThat(keeper.roots()).containsExactly(tmp.resolve("world")); // kept armed from now on
 
         listener.handle(world("boom"));
         assertThat(shutdown.reasons).singleElement().satisfies(r -> assertThat(r).contains("boom")
                 .contains("region storage already in use"));
+        assertThat(keeper.roots()).contains(tmp.resolve("boom")); // a world that may hold Strata data stays armed
+        keeper.close();
+    }
+
+    @Test
+    void anExcludedWorldThatHoldsStrataDataGetsStrataAnywayAndStopsTheServer() throws IOException {
+        RecordingAdapter.INSTALLED.clear();
+        StrataConfig cfg = new StrataConfig(Mode.LAZY, 3, true, 256, 0.25, 262_144, List.of("world"),
+                Compatibility.FINGERPRINT, CorruptChunkPolicy.QUARANTINE);
+        StrataBackend backend = new StrataBackend(cfg, log.logger(), shutdown, () -> NOW);
+        Files.createDirectories(tmp.resolve("arena/region"));
+        Files.write(tmp.resolve("arena/region/r.0.0.strata"), new byte[8]);
+        GuardKeeper keeper = keeper();
+
+        listener(cfg, backend, keeper).handle(world("arena"));
+
+        // its chunks are read through Strata (not regenerated) until the server has stopped
+        assertThat(RecordingAdapter.INSTALLED).containsExactly("arena");
+        assertThat(shutdown.reasons).singleElement().satisfies(r -> assertThat(r).contains("arena")
+                .contains("'worlds'").contains("Strata data"));
+        assertThat(keeper.roots()).containsExactly(tmp.resolve("arena"));
+        keeper.close();
     }
 
     @Test

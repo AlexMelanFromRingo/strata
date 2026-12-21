@@ -11,8 +11,10 @@ import java.util.Optional;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Stream;
+import org.alex_melan.strata.format.guard.WorldGuard;
 import org.bukkit.Bukkit;
 import org.bukkit.plugin.java.JavaPlugin;
+import org.jspecify.annotations.Nullable;
 
 /**
  * The Strata plugin ({@code load: STARTUP}: enabled before the worlds are loaded).
@@ -23,10 +25,26 @@ import org.bukkit.plugin.java.JavaPlugin;
  * is not {@link Mode#OFF}, the adapter is loaded and installed into each selected world on {@code WorldInitEvent};
  * any failure there stops the server too.
  *
+ * <p>The world guard (spec 6.6): {@link StrataBootstrap} lifts the guard of the main world for this run and hands it
+ * over in the constructor; a {@link GuardKeeper} keeps every world Strata is installed in, and every world that holds
+ * Strata data while Strata refuses to run, armed from the end of the startup on, and when the server stops.
+ *
  * <p>{@link #onDisable} deliberately leaves the region files alone: Paper saves and closes them after it has disabled
  * the plugins, through Strata's classes, which are loaded in advance for that reason ({@link ClassPreloader}).
  */
 public final class StrataPlugin extends JavaPlugin {
+
+    private final StrataBootstrap.@Nullable Handover handover;
+    private @Nullable GuardKeeper keeper;
+
+    /** Without the bootstrapper's handover: Paper creates the plugin through {@link StrataBootstrap#createPlugin}. */
+    public StrataPlugin() {
+        this(null);
+    }
+
+    StrataPlugin(StrataBootstrap.@Nullable Handover handover) {
+        this.handover = handover;
+    }
 
     @Override
     public void onEnable() {
@@ -64,7 +82,9 @@ public final class StrataPlugin extends JavaPlugin {
         log.log(decision.warning() ? Level.WARNING : Level.INFO, decision.reason());
 
         if (config.mode() == Mode.OFF) {
-            if (worldsHoldStrataData(Bukkit.getWorldContainer().toPath())) {
+            List<Path> protect = worldsToProtect();
+            if (!protect.isEmpty()) {
+                keepArmed(protect, log);
                 shutdown.shutdown("Strata: 'mode' is OFF, but the worlds hold Strata data, which the server cannot"
                         + " read without Strata (their chunks would be regenerated). Set 'mode' to LAZY or STRATA_ONLY,"
                         + " or convert the worlds back with 'strata-cli export' first");
@@ -80,14 +100,19 @@ public final class StrataPlugin extends JavaPlugin {
             adapter = AdapterLoader.load(adapterClass, getClassLoader());
         } catch (AdapterLoader.AdapterLoadException e) {
             log.log(Level.SEVERE, e.getMessage(), e);
+            keepArmed(worldsToProtect(), log);
             shutdown.shutdown("Strata cannot start: " + e.getMessage());
             return;
         }
         prepareForShutdown(adapterClass, log);
 
+        GuardKeeper guard = startKeeper(log);
+        if (handover != null && handover.disarmedRoot() != null) {
+            guard.protect(handover.disarmedRoot());
+        }
         StrataBackend backend = new StrataBackend(config, log, shutdown);
-        getServer().getPluginManager().registerEvents(new WorldInitListener(config, adapter, backend, shutdown, log),
-                this);
+        getServer().getPluginManager().registerEvents(
+                new WorldInitListener(config, adapter, backend, shutdown, log, guard), this);
         getServer().getPluginManager().registerEvents(new ChunkGenerationListener(backend), this);
         StrataCommand command = new StrataCommand(this, backend, log);
         getLifecycleManager().registerEventHandler(LifecycleEvents.COMMANDS, event -> event.registrar()
@@ -98,18 +123,80 @@ public final class StrataPlugin extends JavaPlugin {
 
     @Override
     public void onDisable() {
-        // Nothing to close: Paper saves and closes the region files after this (see the class description).
+        // No region file to close: Paper saves and closes them after this (see the class description). Paper writes
+        // level.dat once more after this, too: the keeper and the exit hook arm it again.
+        GuardKeeper guard = keeper;
+        if (guard != null) {
+            guard.disable();
+        }
     }
 
     /** Strata may not run: stop the server if worlds already depend on it, else just switch the plugin off. */
     private void refuse(String reason, ServerShutdown shutdown) {
-        if (worldsHoldStrataData(Bukkit.getWorldContainer().toPath())) {
+        List<Path> protect = worldsToProtect();
+        if (!protect.isEmpty()) {
+            keepArmed(protect, getLogger());
             shutdown.shutdown("Strata cannot start: " + reason + ". The worlds hold Strata data and must not be"
                     + " opened without Strata (their chunks would be regenerated), so the server stops");
         } else {
             getLogger().severe("Strata is disabled: " + reason);
             getServer().getPluginManager().disablePlugin(this);
         }
+    }
+
+    /** The world guard's keeper of this plugin, created on the first call. */
+    private GuardKeeper startKeeper(Logger log) {
+        GuardKeeper guard = keeper;
+        if (guard != null) {
+            return guard;
+        }
+        GuardLog guardLog = GuardLog.of(log);
+        ExitGuard exitGuard = handover != null ? handover.exitGuard() : ExitGuard.forThisJvm(guardLog);
+        guard = new GuardKeeper(guardLog, exitGuard, task -> getServer().getScheduler().runTask(this, task),
+                this::mainWorldRoot);
+        keeper = guard;
+        getServer().getPluginManager().registerEvents(guard, this);
+        getServer().getScheduler().runTaskTimer(this, guard::checkAll, GuardKeeper.CHECK_PERIOD_TICKS,
+                GuardKeeper.CHECK_PERIOD_TICKS);
+        return guard;
+    }
+
+    /**
+     * Strata does not run, but these worlds hold Strata data: they are kept armed (spec 6.6), from the end of the
+     * startup on and when the server stops, so that the next start is refused by Paper itself until Strata can run.
+     */
+    private void keepArmed(List<Path> roots, Logger log) {
+        if (roots.isEmpty()) {
+            return;
+        }
+        try {
+            int n = ClassPreloader.preload(getFile().toPath(), getClassLoader(),
+                    List.of("org/alex_melan/strata/plugin/", "org/alex_melan/strata/format/"));
+            log.fine("Preloaded " + n + " classes");
+        } catch (IOException e) {
+            log.log(Level.WARNING, "Could not preload Strata's classes; protecting the worlds on shutdown may fail", e);
+        }
+        GuardKeeper guard = startKeeper(log);
+        roots.forEach(guard::protect);
+    }
+
+    /** The worlds of the world container that hold Strata data, and the one the bootstrapper lifted the guard of. */
+    private List<Path> worldsToProtect() {
+        List<Path> roots = new java.util.ArrayList<>(worldsWithStrataData(Bukkit.getWorldContainer().toPath()));
+        if (handover != null && handover.disarmedRoot() != null && !roots.contains(handover.disarmedRoot())) {
+            roots.add(handover.disarmedRoot());
+        }
+        return roots;
+    }
+
+    /** The folder of the server's first world, whose {@code level.dat} the server writes. */
+    private Optional<Path> mainWorldRoot() {
+        List<org.bukkit.World> worlds = Bukkit.getWorlds();
+        if (!worlds.isEmpty()) {
+            return Optional.of(StrataBackend.worldRootOf(worlds.getFirst().getWorldPath()));
+        }
+        return Optional.ofNullable(handover != null && handover.launch() != null ? handover.launch().worldRoot()
+                : null);
     }
 
     private static Optional<String> runningFingerprint(Logger log) {
@@ -140,26 +227,36 @@ public final class StrataPlugin extends JavaPlugin {
     }
 
     /**
-     * Whether any world in the world container holds {@code .strata} files: a folder with {@code level.dat} directly in
-     * the container, searched to any depth (dimensions, storage folders) except its own {@code strata/} folder.
+     * Whether any world in the world container holds {@code .strata} files (see {@link #worldsWithStrataData}).
      */
     static boolean worldsHoldStrataData(Path container) {
+        return !worldsWithStrataData(container).isEmpty();
+    }
+
+    /**
+     * The worlds in the world container that hold {@code .strata} files: folders with {@code level.dat} directly in the
+     * container, searched to any depth (dimensions, storage folders) except their own {@code strata/} folder
+     * ({@link WorldGuard#hasStrataData}). A world that cannot be searched counts as holding them.
+     */
+    static List<Path> worldsWithStrataData(Path container) {
         List<Path> worlds;
         try (Stream<Path> children = Files.list(container)) {
-            worlds = children.filter(p -> Files.isRegularFile(p.resolve("level.dat"))).toList();
+            worlds = children.filter(p -> Files.isRegularFile(p.resolve("level.dat"))).sorted().toList();
         } catch (IOException e) {
-            return false;
+            return List.of();
         }
+        List<Path> holding = new java.util.ArrayList<>();
         for (Path world : worlds) {
-            Path own = world.resolve("strata");
-            try (Stream<Path> walk = Files.walk(world)) {
-                if (walk.anyMatch(p -> !p.startsWith(own) && p.getFileName().toString().endsWith(".strata"))) {
-                    return true;
-                }
-            } catch (IOException | java.io.UncheckedIOException e) {
-                return true; // cannot tell: assume it does, which errs towards not opening the world without Strata
+            boolean data;
+            try {
+                data = WorldGuard.hasStrataData(world);
+            } catch (IOException e) {
+                data = true; // cannot tell: assume it does, which errs towards not opening the world without Strata
+            }
+            if (data) {
+                holding.add(world.toAbsolutePath().normalize());
             }
         }
-        return false;
+        return holding;
     }
 }

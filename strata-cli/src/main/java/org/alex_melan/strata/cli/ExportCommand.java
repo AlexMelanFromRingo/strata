@@ -44,6 +44,11 @@ import picocli.CommandLine.ParameterException;
  *
  * <p>Chunks that were deleted in the {@code .strata} (tombstones) are simply not in the {@code .mca}. A region that
  * fails is reported and skipped; the others are still exported, and the exit code is 1.
+ *
+ * <p>When no {@code .strata} file is left in the world, it is disarmed
+ * ({@link org.alex_melan.strata.format.guard.WorldGuard}, spec 6.6): {@code level.dat} gets its original series back
+ * and any server opens the world. While one is left (a failed region, {@code --region}, {@code --keep-strata}) it stays
+ * armed: a server without Strata would write to the {@code .mca} files what Strata later shadows with its own copy.
  */
 @Command(name = "export", mixinStandardHelpOptions = true, sortOptions = false,
         description = "Converts .strata files back to vanilla .mca files (the server must be stopped).",
@@ -128,6 +133,7 @@ final class ExportCommand extends WorldCommand {
             }
         }
         printSummary(ctx.out());
+        WorldProtection.settle(ctx);
     }
 
     private void exportRegion(WorldContext ctx, RegionFiles region, Path strata) {

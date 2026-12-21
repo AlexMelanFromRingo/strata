@@ -30,6 +30,11 @@ import org.alex_melan.strata.format.container.ChunkEntry;
 import org.alex_melan.strata.format.container.ContainerOptions;
 import org.alex_melan.strata.format.container.RegionContainer;
 import org.alex_melan.strata.format.dict.DictionaryStore;
+import org.alex_melan.strata.format.guard.WorldGuard;
+import org.alex_melan.strata.format.nbt.CompoundTag;
+import org.alex_melan.strata.format.nbt.NbtEquality;
+import org.alex_melan.strata.format.nbt.NbtIo;
+import org.alex_melan.strata.format.nbt.StringTag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
@@ -435,7 +440,7 @@ class ConvertExportTest {
         assertThat(run("train-dict", w.toString(), "--type", "region", "--size", "8192")).as(err).isZero();
 
         Map<Path, byte[]> after = contentsOf(w);
-        after.keySet().removeIf(p -> p.startsWith(w.resolve("strata"))); // the dictionary train-dict installed
+        after.keySet().removeIf(p -> p.startsWith(w.resolve("strata/dicts"))); // the dictionary train-dict installed
         assertThat(after.keySet()).isEqualTo(before.keySet());
         before.forEach((path, bytes) -> assertThat(after.get(path)).as(path.toString()).isEqualTo(bytes));
         assertThat(compactTmp).exists();
@@ -733,6 +738,113 @@ class ConvertExportTest {
         assertThat(err).contains(REGION + "/r.0.0.");
         assertThat(mca).hasBinaryContent(mcaBefore);
         assertThat(strata).hasBinaryContent(strataBefore);
+    }
+
+    // ---- the world guard (spec 6.6) ------------------------------------------------------------------------------
+
+    @Test
+    void convertArmsAndExportDisarms(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        CompoundTag original = NbtIo.readGzip(w.resolve("level.dat"));
+        assertThat(WorldGuard.isArmed(w)).isFalse();
+
+        assertThat(run("convert", w.toString())).as(err).isZero();
+
+        assertThat(WorldGuard.isArmed(w)).isTrue(); // a server without Strata now refuses the world
+        assertThat(seriesOf(w)).isEqualTo("strata");
+        assertThat(out).contains("protected");
+
+        assertThat(run("export", w.toString())).as(err).isZero();
+
+        assertThat(glob(w, ".strata")).isEmpty();
+        assertThat(WorldGuard.isArmed(w)).isFalse();
+        assertThat(NbtEquality.semanticEquals(NbtIo.readGzip(w.resolve("level.dat")), original)).isTrue();
+        assertThat(out).contains("level.dat");
+    }
+
+    @Test
+    void exportKeepsTheGuardWhileAnyStrataFileRemains(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        assertThat(run("convert", w.toString())).as(err).isZero();
+
+        assertThat(run("export", w.toString(), "--region", "region:-1,0")).as(err).isZero();
+        assertThat(WorldGuard.isArmed(w)).isTrue();
+        assertThat(out).contains("holds .strata files").contains("protected");
+
+        assertThat(run("export", "--keep-strata", w.toString())).as(err).isZero();
+        assertThat(WorldGuard.isArmed(w)).isTrue(); // the .mca files are complete, but the .strata files remain
+
+        assertThat(run("export", w.toString())).as(err).isZero();
+        assertThat(WorldGuard.isArmed(w)).isFalse();
+    }
+
+    @Test
+    void exportThatFailsForARegionKeepsTheGuard(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        assertThat(run("convert", w.toString())).as(err).isZero();
+        flipBodyByte(file(w, REGION, 0, 0, "strata"), 0, 0);
+
+        assertThat(run("export", w.toString())).isEqualTo(1);
+
+        assertThat(glob(w, ".strata")).hasSize(1);
+        assertThat(WorldGuard.isArmed(w)).isTrue();
+    }
+
+    @Test
+    void convertRefusesAWorldItCannotProtect(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"),
+                new CompoundTag().put("Data", new CompoundTag().put("Version", new StringTag("damaged"))));
+        Map<Path, Long> before = sizes(w);
+
+        assertThat(run("convert", w.toString())).isEqualTo(1);
+
+        assertThat(err).contains("level.dat").contains("nothing was converted");
+        assertThat(glob(w, ".strata")).isEmpty();
+        assertThat(sizes(w)).isEqualTo(before);
+    }
+
+    @Test
+    void convertWithNothingToConvertLeavesTheWorldUnprotected(@TempDir Path w) throws IOException {
+        TestWorlds.writeLevelDat(w);
+        Files.createDirectories(w.resolve(REGION));
+        Files.createFile(file(w, REGION, 3, 3, "mca")); // an empty region file: removed, nothing stored
+        byte[] levelDat = Files.readAllBytes(w.resolve("level.dat"));
+
+        assertThat(run("convert", w.toString())).as(err).isZero();
+
+        assertThat(glob(w, ".strata")).isEmpty();
+        assertThat(WorldGuard.isArmed(w)).isFalse();
+        assertThat(w.resolve("level.dat")).hasBinaryContent(levelDat);
+    }
+
+    @Test
+    void convertArmsAWorldThatAlreadyHoldsStrataData(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        assertThat(run("convert", w.toString())).as(err).isZero();
+        WorldGuard.disarm(w); // e.g. the server stopped in a way that left level.dat unprotected
+
+        assertThat(run("convert", w.toString())).as(err).isZero();
+
+        assertThat(WorldGuard.isArmed(w)).isTrue();
+    }
+
+    @Test
+    void exportReportsAGuardThatCannotBeRemoved(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        assertThat(run("convert", w.toString())).as(err).isZero();
+        Files.delete(w.resolve("strata/guard.properties"));
+
+        assertThat(run("export", w.toString())).isEqualTo(1);
+
+        assertThat(glob(w, ".strata")).isEmpty(); // the data was exported
+        assertThat(err).contains("guard.properties");
+        assertThat(WorldGuard.isArmed(w)).isTrue(); // never guessed
+    }
+
+    private static String seriesOf(Path w) throws IOException {
+        return NbtIo.readGzip(w.resolve("level.dat")).getCompound("Data").orElseThrow().getCompound("Version")
+                .orElseThrow().getString("Series").orElseThrow();
     }
 
     // ---- dictionaries --------------------------------------------------------------------------------------------
