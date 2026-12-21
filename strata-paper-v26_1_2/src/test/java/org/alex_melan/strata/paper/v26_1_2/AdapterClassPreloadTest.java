@@ -149,10 +149,10 @@ class AdapterClassPreloadTest {
             storage.regionCache.remove(ChunkPos.pack(0, -1));
         }
         region.close();
-        assertThatThrownBy(() -> region.getChunkDataInputStream(new ChunkPos(3, -7)))
-                .isInstanceOf(IOException.class)
-                .hasMessageContaining("region closed");
-        assertThatThrownBy(() -> region.hasChunk(new ChunkPos(3, -7))).isInstanceOf(IOException.class);
+        // After close, reads go through a temporary reference to the bridge; writes are refused
+        assertThat(region.getChunkDataInputStream(new ChunkPos(3, -7))).isNull(); // deleted above
+        assertThat(region.hasChunk(new ChunkPos(3, -7))).isFalse();
+        assertThatThrownBy(region::flush).isInstanceOf(IOException.class).hasMessageContaining("region closed");
 
         storage.close();
         assertThat(world.world.openRegions()).isZero();

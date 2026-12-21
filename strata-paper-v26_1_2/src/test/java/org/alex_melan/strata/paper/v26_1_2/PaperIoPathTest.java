@@ -10,6 +10,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData;
 import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.WriteData;
 import ca.spottedleaf.moonrise.patches.chunk_system.io.datacontroller.EntityDataController;
+import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -21,6 +22,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtIo;
 import net.minecraft.nbt.StringTag;
@@ -299,8 +301,13 @@ class PaperIoPathTest {
 
     @Test
     void evictionDuringConcurrentWritesLosesNothing() throws Exception {
-        // GlobalConfiguration absent -> cache size 256; 300 distinct regions from 4 threads
+        // GlobalConfiguration absent -> cache size 256; 300 distinct regions from 4 threads, every chunk written twice.
+        // As in Paper's ChunkIOTask: startWrite on the compression pool, then finishWrite on an I/O thread WITHOUT the
+        // storage lock: moonrise$finishWrite only locks inside getRegionFile, write.run(region) runs outside it, so the
+        // region file can be evicted (closed) in between. That write then fails with an IOException, which Moonrise
+        // keeps (failedWrite) and writes again; nothing else may go wrong, and every chunk ends at its last version.
         int regions = 300;
+        AtomicInteger retries = new AtomicInteger();
         ExecutorService pool = Executors.newFixedThreadPool(4);
         try {
             List<Future<?>> done = new ArrayList<>();
@@ -308,9 +315,9 @@ class PaperIoPathTest {
                 int x = chunkX(i);
                 int z = chunkZ(i);
                 done.add(pool.submit(() -> {
-                    WriteData wd = storage.moonrise$startWrite(x, z, sampleChunkTag(x, z)); // compression pool
-                    synchronized (storage) { // the IO step, under the storage monitor
-                        storage.moonrise$finishWrite(x, z, wd);
+                    for (int version = 0; version < 2; version++) {
+                        WriteData wd = storage.moonrise$startWrite(x, z, versioned(x, z, version)); // compression pool
+                        finishWriteLikeMoonrise(x, z, wd, retries); // I/O thread
                     }
                     return null;
                 }));
@@ -325,10 +332,32 @@ class PaperIoPathTest {
         assertThat(storage.regionCache.size()).isEqualTo(256);
         assertThat(world.world.openRegions()).isEqualTo(256);
         for (int i = 0; i < regions; i++) {
-            assertThat(moonriseRead(storage, chunkX(i), chunkZ(i))).isEqualTo(sampleChunkTag(chunkX(i), chunkZ(i)));
+            assertThat(moonriseRead(storage, chunkX(i), chunkZ(i))).isEqualTo(versioned(chunkX(i), chunkZ(i), 1));
         }
         assertThat(glob(dir, "*.strata")).hasSize(regions);
         assertThat(glob(dir, "*.mca")).isEmpty();
+        assertThat(retries.get()).isLessThan(regions); // a race, not the rule
+    }
+
+    /** {@code runWriteIO}: finishWrite with no lock held; a failed write (IOException) is kept and written again. */
+    private void finishWriteLikeMoonrise(int x, int z, WriteData wd, AtomicInteger retries) throws IOException {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                storage.moonrise$finishWrite(x, z, wd);
+                return;
+            } catch (IOException e) {
+                if (attempt == 50 || !String.valueOf(e.getMessage()).contains("region closed")) {
+                    throw e; // only the eviction race is expected here
+                }
+                retries.incrementAndGet();
+            }
+        }
+    }
+
+    private static CompoundTag versioned(int x, int z, int version) {
+        CompoundTag tag = sampleChunkTag(x, z);
+        tag.putInt("TestVersion", version);
+        return tag;
     }
 
     private static int chunkX(int i) {
@@ -436,7 +465,7 @@ class PaperIoPathTest {
     }
 
     @Test
-    void closedRegionFileThrowsIOExceptionAndReleasesOnce() throws IOException {
+    void closedRegionFileRefusesWritesButStillReads() throws IOException {
         ChunkPos pos = new ChunkPos(3, -7);
         moonriseWrite(storage, 3, -7, sampleChunkTag(3, -7));
         RegionFile region = storage.getRegionFile(pos);
@@ -447,31 +476,132 @@ class PaperIoPathTest {
         NbtIo.write(newer, legacy);
         int open = world.world.openRegions();
 
-        synchronized (storage) { // what Paper's eviction does: removeLast().close()
-            assertThat(storage.regionCache.remove(ChunkPos.pack(0, -1))).isSameAs(region);
-        }
-        region.close();
+        evict(region, 0, -1);
         region.close(); // idempotent: the bridge is released exactly once
 
         assertThat(world.world.openRegions()).isEqualTo(open - 1);
-        assertRegionClosed(() -> region.getChunkDataInputStream(pos));
+        // Writes are refused: Paper keeps a failed write and retries it (on a fresh region file)
         assertRegionClosed(() -> region.getChunkDataOutputStream(pos));
         assertRegionClosed(() -> pending.write().run(region));
         assertRegionClosed(() -> region.clear(pos));
-        assertRegionClosed(() -> region.hasChunk(pos));
-        assertRegionClosed(() -> region.doesChunkExist(pos));
         assertRegionClosed(region::flush);
         assertRegionClosed(legacy::close);
+        // Reads are served (R12): Paper would not retry a failed read, it would regenerate the chunk
+        assertThat(region.hasChunk(pos)).isTrue();
+        assertThat(region.doesChunkExist(pos)).isTrue();
+        assertThat(region.hasChunk(new ChunkPos(4, -7))).isFalse();
+        assertThat(NbtIo.read(region.getChunkDataInputStream(pos))).isEqualTo(sampleChunkTag(3, -7));
+        assertThat(world.world.openRegions()).isEqualTo(open - 1); // the temporary references were given back
         assertThat(region.getPath()).isEqualTo(dir.toAbsolutePath().normalize().resolve("r.0.-1.strata"));
 
-        // Paper retries a failed write later: it lands in a fresh region file; the old data stayed intact meanwhile
+        // Paper retries the failed write later: it lands in a fresh region file; the old data stayed intact meanwhile
         assertThat(moonriseRead(storage, 3, -7)).isEqualTo(sampleChunkTag(3, -7));
         storage.moonrise$finishWrite(3, -7, pending);
         assertThat(moonriseRead(storage, 3, -7)).isEqualTo(newer);
     }
 
+    /** What Paper's eviction does to a region file ({@code removeLast().close()}), for a chosen region. */
+    private void evict(RegionFile region, int regionX, int regionZ) throws IOException {
+        synchronized (storage) {
+            assertThat(storage.regionCache.remove(ChunkPos.pack(regionX, regionZ))).isSameAs(region);
+        }
+        region.close();
+    }
+
+    @Test
+    void readSurvivesEvictionBetweenLookupAndRead() throws IOException {
+        // moonrise$readData looks the region file up under the storage lock and reads it without: evicted in between
+        CompoundTag tag = sampleChunkTag(3, -7);
+        moonriseWrite(storage, 3, -7, tag);
+        RegionFile region = storage.moonrise$getRegionFileIfExists(3, -7); // readData's lookup
+        evict(region, 0, -1);
+        int open = world.world.openRegions();
+
+        DataInputStream input = region.getChunkDataInputStream(new ChunkPos(3, -7)); // readData's read
+
+        assertThat(input).isNotNull();
+        assertThat(world.world.openRegions()).isEqualTo(open); // the temporary reference is given back
+        ReadData rd = new ReadData(ReadData.ReadResult.HAS_DATA, input, null, region.getRecalculateCount());
+        assertThat(storage.moonrise$finishRead(3, -7, rd)).isEqualTo(tag); // decoded after the release
+        assertThat(region.getChunkDataInputStream(new ChunkPos(4, -7))).isNull();
+    }
+
+    @Test
+    void readAfterEvictionSharesTheBridgeOfTheReopenedRegion() throws IOException {
+        CompoundTag tag = sampleChunkTag(3, -7);
+        moonriseWrite(storage, 3, -7, tag);
+        RegionFile region = storage.moonrise$getRegionFileIfExists(3, -7);
+        evict(region, 0, -1);
+        RegionFile reopened = storage.getRegionFile(new ChunkPos(3, -7)); // the cache opened the region again
+        int open = world.world.openRegions();
+
+        assertThat(NbtIo.read(region.getChunkDataInputStream(new ChunkPos(3, -7)))).isEqualTo(tag);
+
+        assertThat(world.world.openRegions()).isEqualTo(open);
+        assertThat(reopened.hasChunk(new ChunkPos(3, -7))).isTrue(); // releasing the extra reference closed nothing
+        moonriseWrite(storage, 3, -7, versioned(3, -7, 2));
+        assertThat(moonriseRead(storage, 3, -7)).isEqualTo(versioned(3, -7, 2));
+    }
+
+    @Test
+    void undecodableChunkReadAfterEvictionIsStillQuarantined() throws IOException {
+        // The failure must reach Strata even though the read went through a temporary reference: otherwise the record
+        // would be overwritten without being quarantined first
+        RegionBridge bridge = world.world.acquire(StorageType.CHUNK, dir, 0, 0, false);
+        try {
+            byte[] notZstd = "this is not a zstd frame at all".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            bridge.write(5, 6, new EncodedChunk(CodecId.ZSTD, 0, 77, notZstd));
+        } finally {
+            world.world.release(bridge);
+        }
+        RegionFile region = storage.moonrise$getRegionFileIfExists(5, 6);
+        evict(region, 0, 0);
+        int open = world.world.openRegions();
+
+        DataInputStream input = region.getChunkDataInputStream(new ChunkPos(5, 6));
+        assertThat(world.world.openRegions()).isEqualTo(open);
+        assertThatThrownBy(() -> NbtIo.read(input)).isInstanceOf(IOException.class).hasMessageContaining("does not decode");
+
+        moonriseWrite(storage, 5, 6, sampleChunkTag(5, 6)); // Paper regenerated the chunk and saves it
+        assertThat(glob(root.resolve("strata").resolve("quarantine"), "region-r.0.0-*.rec")).hasSize(1);
+        assertThat(moonriseRead(storage, 5, 6)).isEqualTo(sampleChunkTag(5, 6));
+    }
+
     private static void assertRegionClosed(ThrowingCallable call) {
         assertThatThrownBy(call).isInstanceOf(IOException.class).hasMessageContaining("region closed");
+    }
+
+    @Test
+    void uncheckedBridgeFailuresSurfaceAsIOExceptionAndFlushGoesOn() throws Exception {
+        for (int i = 1; i <= 3; i++) {
+            moonriseWrite(storage, i * 32, 0, sampleChunkTag(i * 32, 0));
+        }
+        moonriseWrite(storage, 0, 0, sampleChunkTag(0, 0)); // region (0, 0) is now first in Paper's flush loop
+        RegionBridge broken = world.world.acquire(StorageType.CHUNK, dir, 0, 0, false);
+        java.lang.reflect.Method close = RegionBridge.class.getDeclaredMethod("close");
+        close.setAccessible(true);
+        close.invoke(broken); // its methods now throw IllegalStateException
+        RegionFile region = storage.getRegionFile(new ChunkPos(0, 0));
+        long[] before = new long[4];
+        for (int i = 1; i <= 3; i++) {
+            before[i] = Files.size(dir.resolve("r." + i + ".0.strata"));
+        }
+
+        try {
+            assertThatThrownBy(storage::flush)
+                    .isInstanceOf(IOException.class)
+                    .hasRootCauseInstanceOf(IllegalStateException.class);
+            for (int i = 1; i <= 3; i++) { // the other regions were flushed all the same (a checkpoint was appended)
+                assertThat(Files.size(dir.resolve("r." + i + ".0.strata"))).isGreaterThan(before[i]);
+            }
+            assertThatThrownBy(() -> region.getChunkDataInputStream(new ChunkPos(0, 0)))
+                    .isInstanceOf(IOException.class)
+                    .hasRootCauseInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> region.hasChunk(new ChunkPos(0, 0))).isInstanceOf(IOException.class);
+            assertThatThrownBy(() -> region.doesChunkExist(new ChunkPos(0, 0))).isInstanceOf(IOException.class);
+        } finally {
+            world.world.release(broken);
+        }
     }
 
     @Test

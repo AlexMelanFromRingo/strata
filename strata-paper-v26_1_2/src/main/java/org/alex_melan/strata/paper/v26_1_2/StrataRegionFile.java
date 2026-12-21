@@ -1,5 +1,6 @@
 package org.alex_melan.strata.paper.v26_1_2;
 
+import com.mojang.logging.LogUtils;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -23,6 +24,7 @@ import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.plugin.RegionBridge;
 import org.alex_melan.strata.plugin.WorldBackend;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
 
 /**
  * A Paper {@link RegionFile} whose I/O is Strata's: every operation Paper 26.1.2 performs on a cached region file is
@@ -36,29 +38,51 @@ import org.jspecify.annotations.Nullable;
  * stub's name is not {@code r.<x>.<z>.mca}), so {@code getRecalculateCount} stays 0.
  *
  * <p>Thread safety: every delegating method holds this object's monitor, and so does {@link #close()}, which releases
- * the bridge. A method called after {@code close()} therefore never reaches the bridge: it throws
- * {@code IOException("region closed: ...")}, which Paper treats as an I/O error (a failed save is kept and retried; a
- * failed read is an error, never "no chunk"). Methods whose signature has no {@code throws IOException}
- * ({@link #hasChunk}, {@link #doesChunkExist}) throw it undeclared, for the same reason. {@link #getPath()} touches
- * nothing and works after closing.
+ * the bridge; after that, this object never uses it again.
+ *
+ * <p>After {@code close()} (Paper evicts region files while other threads may still hold them):
+ *
+ * <ul>
+ *   <li>writes ({@code write}, {@code getChunkDataOutputStream} and its stream, {@code clear}) and {@code flush} throw
+ *       {@code IOException("region closed: ...")}: Paper keeps a failed save and writes it again later (through a fresh
+ *       region file);
+ *   <li>reads ({@code getChunkDataInputStream}, {@code hasChunk}, {@code doesChunkExist}) are still served, through a
+ *       temporary reference to the region's bridge from the world backend, given back before returning (ruling R12):
+ *       Paper does not retry a failed read, it regenerates the chunk. A returned stream holds the bytes it was given
+ *       and needs no open bridge (a decoding failure is still reported to Strata's quarantine);
+ *   <li>{@link #getPath()} touches nothing and works as before.
+ * </ul>
+ *
+ * <p>Every failure leaves as an {@link IOException} (ruling R13): unchecked exceptions of the bridge are wrapped, since
+ * Paper handles only {@code IOException} as an I/O error (an unchecked one would, for instance, abort
+ * {@code RegionFileStorage.flush} before the remaining regions). {@link #hasChunk} and {@link #doesChunkExist}, whose
+ * signatures cannot declare it, throw it undeclared.
  */
 final class StrataRegionFile extends RegionFile {
 
     /** The empty file every Strata region file of a storage folder gives {@code RegionFile}'s constructor. */
     static final String STUB_NAME = ".strata-stub";
 
+    private static final Logger LOGGER = LogUtils.getLogger();
+
     private final WorldBackend world;
     private final RegionBridge bridge;
+    private final StorageType type;
+    private final Path folder;
+    private final boolean sync;
     private final Path strataFile;
     private final int regionX;
     private final int regionZ;
     private volatile boolean closed; // written under this object's monitor
 
     private StrataRegionFile(RegionStorageInfo info, Path stub, Path folder, RegionFileVersion version, boolean sync,
-            WorldBackend world, RegionBridge bridge) throws IOException {
+            WorldBackend world, StorageType type, RegionBridge bridge) throws IOException {
         super(info, stub, folder, version, sync);
         this.world = world;
         this.bridge = bridge;
+        this.type = type;
+        this.folder = folder;
+        this.sync = sync;
         this.strataFile = bridge.file();
         this.regionX = bridge.regionX();
         this.regionZ = bridge.regionZ();
@@ -73,7 +97,7 @@ final class StrataRegionFile extends RegionFile {
         Path stub = prepareStub(folder);
         RegionBridge bridge = world.acquire(type, folder, regionX, regionZ, sync);
         try {
-            return new StrataRegionFile(info, stub, folder, version, sync, world, bridge);
+            return new StrataRegionFile(info, stub, folder, version, sync, world, type, bridge);
         } catch (Throwable t) {
             try {
                 world.release(bridge);
@@ -120,8 +144,21 @@ final class StrataRegionFile extends RegionFile {
 
     @Override
     public synchronized @Nullable DataInputStream getChunkDataInputStream(ChunkPos pos) throws IOException {
-        ensureOpen();
-        InputStream in = bridge.openRead(localX(pos), localZ(pos));
+        int lx = localX(pos);
+        int lz = localZ(pos);
+        InputStream in;
+        if (!closed) {
+            in = openRead(bridge, lx, lz);
+        } else {
+            RegionBridge temporary = acquireTemporarily();
+            try {
+                in = openRead(temporary, lx, lz);
+            } catch (IOException e) {
+                releaseTemporarily(temporary, e);
+                throw e;
+            }
+            releaseTemporarily(temporary, null);
+        }
         return in == null ? null : new DataInputStream(in);
     }
 
@@ -138,10 +175,66 @@ final class StrataRegionFile extends RegionFile {
     /** {@link RegionBridge#has}: a Strata chunk (readable or not), else in lazy mode the region's .mca has it. */
     private boolean exists(ChunkPos pos) {
         try {
-            ensureOpen();
-            return bridge.has(localX(pos), localZ(pos));
+            int lx = localX(pos);
+            int lz = localZ(pos);
+            if (!closed) {
+                return has(bridge, lx, lz);
+            }
+            RegionBridge temporary = acquireTemporarily();
+            boolean exists;
+            try {
+                exists = has(temporary, lx, lz);
+            } catch (IOException e) {
+                releaseTemporarily(temporary, e);
+                throw e;
+            }
+            releaseTemporarily(temporary, null);
+            return exists;
         } catch (IOException e) {
-            throw sneaky(e);
+            throw sneaky(e); // Paper's signature has no throws clause; still an I/O error to Paper
+        }
+    }
+
+    private @Nullable InputStream openRead(RegionBridge b, int lx, int lz) throws IOException {
+        try {
+            return b.openRead(lx, lz);
+        } catch (RuntimeException e) {
+            throw new IOException("reading chunk (" + lx + ", " + lz + ") of " + strataFile + " failed: " + e, e);
+        }
+    }
+
+    private boolean has(RegionBridge b, int lx, int lz) throws IOException {
+        try {
+            return b.has(lx, lz);
+        } catch (RuntimeException e) {
+            throw new IOException("looking up chunk (" + lx + ", " + lz + ") of " + strataFile + " failed: " + e, e);
+        }
+    }
+
+    /** A reference to this region's bridge for one read after close (the same one if the region is open again). */
+    private RegionBridge acquireTemporarily() throws IOException {
+        try {
+            return world.acquire(type, folder, regionX, regionZ, sync);
+        } catch (RuntimeException e) {
+            throw new IOException("reopening " + strataFile + " to read from a closed region file failed: " + e, e);
+        }
+    }
+
+    /**
+     * Gives back a temporary reference. If the read failed, a failure here is added to that one. If the read succeeded,
+     * its result stands (it holds its bytes already): a failure here is logged, never turned into a failed read, which
+     * Paper would answer by regenerating the chunk.
+     */
+    private void releaseTemporarily(RegionBridge temporary, @Nullable IOException readFailure) {
+        try {
+            world.release(temporary);
+        } catch (IOException | RuntimeException e) {
+            if (readFailure != null) {
+                readFailure.addSuppressed(e);
+            } else {
+                LOGGER.error("Closing {} after a read from an evicted region file failed; the read itself succeeded",
+                        strataFile, e);
+            }
         }
     }
 
@@ -188,7 +281,15 @@ final class StrataRegionFile extends RegionFile {
     @Override
     public synchronized DataOutputStream getChunkDataOutputStream(ChunkPos pos) throws IOException {
         ensureOpen();
-        return new DataOutputStream(new GuardedOutputStream(bridge.openWrite(localX(pos), localZ(pos)), pos));
+        int lx = localX(pos);
+        int lz = localZ(pos);
+        OutputStream out;
+        try {
+            out = bridge.openWrite(lx, lz);
+        } catch (RuntimeException e) {
+            throw new IOException("writing chunk " + pos + " to " + strataFile + " failed: " + e, e);
+        }
+        return new DataOutputStream(new GuardedOutputStream(out, pos));
     }
 
     /**
@@ -207,10 +308,15 @@ final class StrataRegionFile extends RegionFile {
         }
     }
 
+    /** Forces this region's writes to disk; an unchecked failure becomes an IOException (R13). */
     @Override
     public synchronized void flush() throws IOException {
         ensureOpen();
-        bridge.flush();
+        try {
+            bridge.flush();
+        } catch (RuntimeException e) { // RegionFileStorage.flush collects IOExceptions only, and would stop here
+            throw new IOException("flushing " + strataFile + " failed: " + e, e);
+        }
     }
 
     // --- closing ---------------------------------------------------------------------------------------------------
