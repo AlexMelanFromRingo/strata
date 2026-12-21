@@ -264,6 +264,40 @@ class PaperIoPathTest {
     }
 
     @Test
+    void strataOnlyDeleteHidesTheMcaCopyAfterSwitchingToLazy() throws IOException {
+        // R11, through Paper's delete path: the region's .mca has the chunk, STRATA_ONLY does not see it
+        Path other = root.resolve("switched");
+        Path region = Files.createDirectories(other.resolve("region"));
+        AnvilRegionWriter writer = AnvilRegionWriter.create(region.resolve("r.0.0.mca"));
+        try {
+            writer.write(1, 1, nbtBytes(sampleChunkTag(1, 1)), 1_700_000_000);
+            writer.close();
+        } catch (Throwable t) {
+            writer.abort();
+            throw t;
+        }
+        TestWorld strataOnly = new TestWorld(other, Mode.STRATA_ONLY);
+        RegionFileStorage before = strataOnly.storage("region", "chunk", false);
+        new Adapter().install(before, StorageType.CHUNK, strataOnly.world);
+        try {
+            assertThat(moonriseRead(before, 1, 1)).isNull();
+            before.moonrise$finishWrite(1, 1, before.moonrise$startWrite(1, 1, null));
+        } finally {
+            before.close();
+        }
+
+        TestWorld lazy = new TestWorld(other, Mode.LAZY);
+        RegionFileStorage after = lazy.storage("region", "chunk", false);
+        new Adapter().install(after, StorageType.CHUNK, lazy.world);
+        try {
+            assertThat(moonriseRead(after, 1, 1)).isNull();
+            assertThat(after.read(new ChunkPos(1, 1))).isNull();
+        } finally {
+            after.close();
+        }
+    }
+
+    @Test
     void evictionDuringConcurrentWritesLosesNothing() throws Exception {
         // GlobalConfiguration absent -> cache size 256; 300 distinct regions from 4 threads
         int regions = 300;

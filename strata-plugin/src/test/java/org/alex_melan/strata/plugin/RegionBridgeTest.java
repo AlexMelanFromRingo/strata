@@ -405,7 +405,7 @@ class RegionBridgeTest {
         backend(config(Mode.STRATA_ONLY, CorruptChunkPolicy.QUARANTINE, 0.0, 1)); // compact on any garbage
         RegionBridge bridge = open(Mode.STRATA_ONLY);
         bridge.delete(2, 2); // the .mca has (2, 2): the tombstone must survive
-        bridge.delete(9, 9); // nothing anywhere: compaction may drop it
+        bridge.delete(9, 9); // nothing anywhere: no tombstone at all (R11)
         bridge.writeEnvelope(5, 5, rawEnvelope(payload(1, 300)));
         bridge.writeEnvelope(5, 5, rawEnvelope(payload(2, 300))); // garbage -> compaction in the write path
         backend.release(bridge);
@@ -414,6 +414,56 @@ class RegionBridgeTest {
             assertThat(c.entry(2, 2)).hasValueSatisfying(e -> assertThat(e.tombstone()).isTrue());
             assertThat(c.entry(9, 9)).isEmpty();
             assertThat(c.garbageBytes()).isZero();
+        }
+    }
+
+    @Test
+    void strataOnlyDeleteOfAChunkOnlyInTheMcaStaysDeletedInLazy() throws IOException {
+        // R11: a leftover .mca copy must not resurrect a chunk deleted under STRATA_ONLY once the world is back on LAZY
+        writeMca();
+        RegionBridge bridge = open(Mode.STRATA_ONLY);
+        assertThat(bridge.has(2, 2)).isFalse(); // STRATA_ONLY does not see the .mca copy...
+
+        bridge.delete(2, 2); // ...but the delete still hides it
+
+        ChunkEntry tombstone = bridge.entry(2, 2).orElseThrow();
+        assertThat(tombstone.tombstone()).isTrue();
+        bridge.delete(2, 2); // already deleted: the tombstone keeps hiding the copy, nothing more is written
+        assertThat(bridge.entry(2, 2)).contains(tombstone);
+        backend.closeAll();
+        backend = null;
+
+        RegionBridge lazy = open(Mode.LAZY); // a new bridge over the same files
+
+        assertThat(lazy.openRead(2, 2)).isNull();
+        assertThat(lazy.has(2, 2)).isFalse();
+        assertThat(lazy.openRead(1, 1)).isNotNull(); // LAZY does read the .mca: the other chunk is still there
+    }
+
+    @Test
+    void strataOnlyDeleteOfAChunkThatExistsNowhereWritesNothing() throws IOException {
+        writeMca(); // has (1, 1) and (2, 2), not (9, 9)
+        RegionBridge bridge = open(Mode.STRATA_ONLY);
+
+        bridge.delete(9, 9);
+
+        assertThat(bridge.entry(9, 9)).isEmpty();
+        backend.release(bridge);
+        assertThat(strataFile()).doesNotExist(); // not even created
+    }
+
+    @Test
+    void deleteOfAChunkOnlyInStrataWritesATombstoneInEveryMode() throws IOException {
+        for (Mode mode : new Mode[] {Mode.LAZY, Mode.STRATA_ONLY}) {
+            backend = null;
+            RegionBridge bridge = open(mode);
+            bridge.writeEnvelope(4, 4, rawEnvelope(payload(4, 100))); // no .mca at all
+
+            bridge.delete(4, 4);
+
+            assertThat(bridge.entry(4, 4)).hasValueSatisfying(e -> assertThat(e.tombstone()).isTrue());
+            assertThat(bridge.openRead(4, 4)).isNull();
+            backend.closeAll();
         }
     }
 

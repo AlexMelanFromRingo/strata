@@ -191,16 +191,17 @@ final class StrataRegionFile extends RegionFile {
         return new DataOutputStream(new GuardedOutputStream(bridge.openWrite(localX(pos), localZ(pos)), pos));
     }
 
-    /** Deletes the chunk if it exists (a tombstone); like vanilla, deleting nothing writes nothing. */
+    /**
+     * Deletes the chunk. The bridge decides what that writes (R11): a tombstone if Strata has the chunk or the region's
+     * {@code .mca} has it, in any mode; nothing if it exists nowhere (like vanilla) or is already deleted.
+     */
     @Override
     public synchronized void clear(ChunkPos pos) throws IOException {
         ensureOpen();
         int lx = localX(pos);
         int lz = localZ(pos);
         try {
-            if (bridge.has(lx, lz)) {
-                bridge.delete(lx, lz);
-            }
+            bridge.delete(lx, lz);
         } catch (RuntimeException e) {
             throw new IOException("deleting chunk " + pos + " from " + strataFile + " failed: " + e, e);
         }

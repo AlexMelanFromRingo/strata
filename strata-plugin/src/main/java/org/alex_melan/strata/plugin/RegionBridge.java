@@ -48,8 +48,12 @@ import org.jspecify.annotations.Nullable;
  *
  * <h2>Writing and quarantine</h2>
  *
- * <p>Writes and deletes append to the container (a delete is always a tombstone, which compaction drops once no
- * {@code .mca} has the chunk). Before a slot whose stored data could not be read is overwritten or deleted, its raw
+ * <p>Writes append a record to the container. A delete appends a tombstone whenever there is something to hide: a
+ * Strata record of the chunk that is not already a tombstone (readable or not), or a copy in the region's {@code .mca}
+ * in <em>any</em> mode, so that a leftover {@code .mca} never resurrects a chunk deleted under {@link Mode#STRATA_ONLY}
+ * once the world is back on {@link Mode#LAZY} (controller ruling R11). A delete of a chunk that exists nowhere writes
+ * nothing; compaction drops a tombstone once no {@code .mca} has the chunk. Before a slot whose stored data could not be
+ * read is overwritten or deleted, its raw
  * record is copied to {@code strata/quarantine/} ({@link Quarantine}); if that fails, nothing is written. After a write,
  * the container is compacted if it asks for it; a failed compaction is logged and never fails the write.
  *
@@ -99,7 +103,10 @@ public final class RegionBridge {
     private @Nullable AnvilRegionReader mcaReader;
     /** Lazy mode: the .mca exists but its header cannot be read. */
     private @Nullable IOException mcaOpenFailure;
-    /** Slots the .mca has (for keeping tombstones); null if unknown (unreadable header): keep every tombstone. */
+    /**
+     * Slots the .mca has, in any mode (for writing and keeping tombstones); null if unknown (unreadable header): every
+     * delete writes a tombstone and compaction keeps every tombstone.
+     */
     private boolean @Nullable [] mcaPresent;
     private boolean closed;
 
@@ -390,13 +397,18 @@ public final class RegionBridge {
     }
 
     /**
-     * Deletes the chunk (a tombstone, which also hides a copy in the {@code .mca}).
+     * Deletes the chunk: appends a tombstone if Strata has a record of it that is not already a tombstone, or if the
+     * region's {@code .mca} has it, whatever the mode (R11; the tombstone hides that copy should the world go back to
+     * lazy mode). A chunk that exists nowhere, or is already deleted, is left alone: nothing is written.
      *
      * @throws IOException if the slot's old data cannot be quarantined or the write fails; the chunk then stays
      */
     public synchronized void delete(int localX, int localZ) throws IOException {
         int index = index(localX, localZ);
         ensureOpen();
+        if (!needsTombstone(localX, localZ, index)) {
+            return;
+        }
         try {
             protect(localX, localZ, index, "delete");
             container.delete(localX, localZ, now());
@@ -406,6 +418,21 @@ public final class RegionBridge {
         }
         ctx.quarantine().clear(file, index);
         compactIfDue();
+    }
+
+    /**
+     * Whether a delete must write a tombstone: the current record is a chunk (readable or corrupted), or there is no
+     * record and the {@code .mca} has the chunk according to {@link #mcaPresent} (computed when the region was opened, in
+     * every mode; unknown counts as present). An existing tombstone already hides any {@code .mca} copy, and compaction
+     * keeps it while the {@code .mca} has the chunk.
+     */
+    private boolean needsTombstone(int localX, int localZ, int index) {
+        Optional<ChunkEntry> current = container.entry(localX, localZ);
+        if (current.isPresent()) {
+            return !current.get().tombstone();
+        }
+        boolean[] present = mcaPresent;
+        return present == null || present[index];
     }
 
     /** Writes a checkpoint and forces completed writes to disk. */
