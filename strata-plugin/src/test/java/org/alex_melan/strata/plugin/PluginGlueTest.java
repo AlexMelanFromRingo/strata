@@ -36,6 +36,7 @@ class PluginGlueTest {
     private final CapturedLog log = new CapturedLog();
     private final FakeShutdown shutdown = new FakeShutdown();
     private final FakeHalt halt = new FakeHalt();
+    private final StrataBootstrapTest.RecordingLog guardLog = new StrataBootstrapTest.RecordingLog();
 
     /** Records the worlds it is installed into; a world named "boom" makes it fail. */
     public static final class RecordingAdapter implements PaperAdapter {
@@ -103,8 +104,28 @@ class PluginGlueTest {
     }
 
     private WorldInitListener listener(StrataConfig cfg, StrataBackend backend, GuardKeeper keeper) {
-        return new WorldInitListener(cfg, new RecordingAdapter(), backend, new StrataStop(keeper, shutdown, halt),
-                log.logger(), keeper);
+        return listener(cfg, backend, keeper, false);
+    }
+
+    /** {@code worldsLoadedAtEnable}: the plugin was enabled into a running server (/reload, a plugin manager). */
+    private WorldInitListener listener(StrataConfig cfg, StrataBackend backend, GuardKeeper keeper,
+            boolean worldsLoadedAtEnable) {
+        StrataStop stop =
+                new StrataStop(StrataStop.serverStarted(worldsLoadedAtEnable, keeper), keeper, shutdown, halt);
+        return new WorldInitListener(cfg, new RecordingAdapter(), backend, stop, log.logger(), keeper);
+    }
+
+    /** Makes {@code folder} unreadable; false where permissions do not apply (not POSIX, or running as root). */
+    static boolean lockOut(Path folder) throws IOException {
+        if (!folder.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+            return false;
+        }
+        Files.setPosixFilePermissions(folder, java.nio.file.attribute.PosixFilePermissions.fromString("---------"));
+        return !Files.isReadable(folder);
+    }
+
+    static void unlock(Path folder) throws IOException {
+        Files.setPosixFilePermissions(folder, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
     }
 
     /** A world folder of its own (level.dat) that holds Strata data, so that its guard can be observed. */
@@ -173,6 +194,47 @@ class PluginGlueTest {
     }
 
     @Test
+    void aPluginEnabledIntoARunningServerNeverHalts() throws IOException {
+        // ruling R16: /reload or a plugin manager enables Strata while the worlds are loaded. Its keeper never sees
+        // ServerLoadEvent, but the server is running: a halt would lose everything since the last save.
+        StrataConfig cfg = config(Mode.LAZY);
+        StrataBackend backend = new StrataBackend(cfg, log.logger(), shutdown, () -> NOW);
+        worldWithStrataData("boom");
+        GuardKeeper keeper = keeper();
+
+        listener(cfg, backend, keeper, true).handle(world("boom"));
+
+        assertThat(keeper.serverStarted()).isFalse(); // this keeper's own signal would have said "starting"
+        assertThat(halt.reasons).isEmpty();
+        assertThat(shutdown.reasons).singleElement().satisfies(r -> assertThat(r).contains("boom"));
+        keeper.close();
+    }
+
+    @Test
+    void anExcludedWorldWhoseFolderCannotBeScannedIsTakenToHoldStrataData() throws IOException {
+        RecordingAdapter.INSTALLED.clear();
+        StrataConfig cfg = new StrataConfig(Mode.LAZY, 3, true, 256, 0.25, 262_144, List.of("world"),
+                Compatibility.FINGERPRINT, CorruptChunkPolicy.QUARANTINE);
+        StrataBackend backend = new StrataBackend(cfg, log.logger(), shutdown, () -> NOW);
+        Path locked = Files.createDirectories(tmp.resolve("arena/region"));
+        GuardKeeper keeper = keeper();
+        try {
+            org.junit.jupiter.api.Assumptions.assumeTrue(lockOut(locked), "permissions do not apply here");
+
+            listener(cfg, backend, keeper).handle(world("arena"));
+
+            // never "no data" by error: it gets Strata and the server stops, as for an excluded world with data
+            assertThat(RecordingAdapter.INSTALLED).containsExactly("arena");
+            assertThat(shutdown.reasons).singleElement().satisfies(r -> assertThat(r).contains("arena"));
+            assertThat(log.messages(java.util.logging.Level.WARNING)).anySatisfy(m -> assertThat(m)
+                    .contains(tmp.resolve("arena").toString()).contains("assumes it does"));
+        } finally {
+            unlock(locked);
+            keeper.close();
+        }
+    }
+
+    @Test
     void aFailureInAWorldWithoutStrataDataStopsNothing() {
         StrataConfig cfg = config(Mode.LAZY);
         StrataBackend backend = new StrataBackend(cfg, log.logger(), shutdown, () -> NOW);
@@ -218,11 +280,11 @@ class PluginGlueTest {
         Files.createDirectories(world.resolve("region"));
         Files.writeString(world.resolve("region/r.0.0.mca"), "");
 
-        assertThat(StrataPlugin.worldsHoldStrataData(container)).isFalse();
+        assertThat(StrataPlugin.worldsHoldStrataData(container, guardLog)).isFalse();
 
         Path nether = Files.createDirectories(world.resolve("dimensions/minecraft/the_nether/entities"));
         Files.writeString(nether.resolve("r.-1.2.strata"), "");
-        assertThat(StrataPlugin.worldsHoldStrataData(container)).isTrue();
+        assertThat(StrataPlugin.worldsHoldStrataData(container, guardLog)).isTrue();
     }
 
     @Test
@@ -233,8 +295,25 @@ class PluginGlueTest {
         Files.createDirectories(world.resolve("DIM-1/poi"));
         Files.writeString(world.resolve("DIM-1/poi/r.0.0.strata"), "");
 
-        assertThat(StrataPlugin.worldsHoldStrataData(container)).isTrue();
-        assertThat(StrataPlugin.worldsHoldStrataData(tmp.resolve("missing"))).isFalse();
+        assertThat(StrataPlugin.worldsHoldStrataData(container, guardLog)).isTrue();
+        assertThat(StrataPlugin.worldsHoldStrataData(tmp.resolve("missing"), guardLog)).isFalse();
+    }
+
+    @Test
+    void aWorldThatCannotBeScannedCountsAsHoldingStrataData() throws IOException {
+        Path container = Files.createDirectories(tmp.resolve("server"));
+        Path world = Files.createDirectories(container.resolve("world"));
+        Files.writeString(world.resolve("level.dat"), "x");
+        Path locked = Files.createDirectories(world.resolve("dimensions"));
+        try {
+            org.junit.jupiter.api.Assumptions.assumeTrue(lockOut(locked), "permissions do not apply here");
+
+            assertThat(StrataPlugin.worldsWithStrataData(container, guardLog))
+                    .containsExactly(world.toAbsolutePath().normalize());
+            assertThat(guardLog.warnings()).anySatisfy(m -> assertThat(m).contains(world.toString()));
+        } finally {
+            unlock(locked);
+        }
     }
 
     @Test

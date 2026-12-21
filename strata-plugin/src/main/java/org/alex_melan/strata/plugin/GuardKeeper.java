@@ -60,7 +60,11 @@ import org.jspecify.annotations.Nullable;
  * (seconds to tens of seconds; arming earlier would make Paper's own dimension migration fail); the milliseconds
  * between each save and the check after it; the milliseconds between the final save and the watcher's re-arm. A
  * {@code kill -9} or a power loss in one of them leaves the world unarmed until Strata runs again. Closing them would
- * need Paper itself to write the armed series (reflection on the server's version), deferred to stage 1b.
+ * need Paper itself to write the armed series (reflection on the server's version), deferred to stage 1b. And when the
+ * bootstrapper has lifted the guard but the plugin is then never created or fails to load outside {@code onEnable}'s
+ * own error handling (so neither this keeper nor {@link StrataStop} runs), the worlds run without Strata until the
+ * server stops; the {@link ExitGuard} arms them again when the JVM exits, after waiting up to 30 s for the server's
+ * last save.
  */
 final class GuardKeeper implements Listener {
 
@@ -223,6 +227,31 @@ final class GuardKeeper implements Listener {
             }
             return Optional.of(failure);
         }
+    }
+
+    /**
+     * Whether {@code folder} holds Strata data ({@link WorldGuard#hasStrataData}). Only a folder that does not exist
+     * holds none; any other failure of the scan (an unreadable folder...) is logged and taken to mean that it does, so
+     * that a world is never opened without Strata because its data could not be seen.
+     */
+    static boolean holdsStrataData(Path folder, GuardLog log) {
+        try {
+            return WorldGuard.hasStrataData(folder);
+        } catch (java.nio.file.NoSuchFileException e) {
+            if (Files.notExists(folder)) {
+                return false; // the folder itself is missing (a world that is being created)
+            }
+            log.warning(cannotScan(folder, e));
+            return true;
+        } catch (IOException | RuntimeException e) {
+            log.warning(cannotScan(folder, e));
+            return true;
+        }
+    }
+
+    private static String cannotScan(Path folder, Exception e) {
+        return "Strata cannot tell whether " + folder + " holds Strata data (" + e + "), so it assumes it does: the"
+                + " world is not opened without Strata";
     }
 
     /** Whether the server has saved the world: it has {@code level.dat} or {@code level.dat_old}. */

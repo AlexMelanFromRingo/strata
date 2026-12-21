@@ -1,12 +1,9 @@
 package org.alex_melan.strata.plugin;
 
-import java.io.IOException;
-import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.Objects;
 import java.util.logging.Level;
 import java.util.logging.Logger;
-import org.alex_melan.strata.format.guard.WorldGuard;
 import org.bukkit.World;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -56,7 +53,7 @@ final class WorldInitListener implements Listener {
 
     void handle(World world) {
         String name = world.getName();
-        boolean strataData = holdsStrataData(world.getWorldPath());
+        boolean strataData = GuardKeeper.holdsStrataData(world.getWorldPath(), GuardLog.of(log));
         if (!config.appliesTo(name)) {
             if (!strataData) {
                 log.info("World '" + name + "' is not listed in 'worlds'; Strata leaves it alone");
@@ -105,16 +102,5 @@ final class WorldInitListener implements Listener {
         keeper.protect(root); // a world Strata runs in holds Strata data from its first save on
         log.info("Strata (" + config.mode() + ") installed in world '" + name + "'");
         return true;
-    }
-
-    /** Whether the folder holds Strata data; a folder that cannot be read is assumed to (never "no data" by error). */
-    private static boolean holdsStrataData(Path folder) {
-        try {
-            return WorldGuard.hasStrataData(folder);
-        } catch (NoSuchFileException e) {
-            return false; // a world that is being created
-        } catch (IOException e) {
-            return true;
-        }
     }
 }

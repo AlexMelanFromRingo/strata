@@ -348,6 +348,52 @@ class WorldGuardTest {
     }
 
     @Test
+    void filesThatVanishDuringTheScanDoNotHideStrataData(@TempDir Path w) throws IOException {
+        // The review's probe: a writer renames its temporary files away while the folder is being walked. The listing
+        // of the folder is read at once, so the walker still meets the names of the files that are gone.
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
+        Path region = Files.createDirectories(w.resolve("dimensions/minecraft/overworld/region"));
+        for (int i = 0; i < 50; i++) {
+            Files.write(region.resolve("r." + i + ".0.tmpfile"), new byte[1]);
+        }
+        Files.write(region.resolve("r.99.0.strata"), new byte[1]);
+        boolean[] deleted = {false};
+
+        boolean found = WorldGuard.hasStrataData(w, file -> {
+            if (!deleted[0] && file.getFileName().toString().endsWith(".tmpfile")) {
+                deleted[0] = true;
+                try (Stream<Path> files = Files.list(region)) {
+                    for (Path p : files.filter(p -> !p.equals(file) && p.toString().endsWith(".tmpfile")).toList()) {
+                        Files.delete(p);
+                    }
+                } catch (IOException e) {
+                    throw new java.io.UncheckedIOException(e);
+                }
+            }
+        });
+
+        assertThat(found).isTrue();
+    }
+
+    @Test
+    void onlyAMissingStartFolderEndsTheScan(@TempDir Path w) throws IOException {
+        Path child = w.resolve("dimensions/minecraft/the_end/region/r.0.0.mca");
+
+        // a file or folder that vanished while the scan ran: there is nothing in it to find, go on
+        assertThat(WorldGuard.afterScanFailure(child, w, new NoSuchFileException(child.toString())))
+                .isEqualTo(java.nio.file.FileVisitResult.CONTINUE);
+        assertThat(WorldGuard.afterScanFailure(child, w, new java.nio.file.FileSystemLoopException(child.toString())))
+                .isEqualTo(java.nio.file.FileVisitResult.CONTINUE);
+        // the folder itself is missing: the caller decides (it means "no data" there)
+        assertThatThrownBy(() -> WorldGuard.afterScanFailure(w, w, new NoSuchFileException(w.toString())))
+                .isInstanceOf(NoSuchFileException.class);
+        // anything else hides what the folder may hold: never "no data"
+        assertThatThrownBy(() -> WorldGuard.afterScanFailure(child, w,
+                new java.nio.file.AccessDeniedException(child.toString())))
+                .isInstanceOf(java.nio.file.AccessDeniedException.class);
+    }
+
+    @Test
     void hasStrataDataOfAMissingFolderIsAnError(@TempDir Path w) {
         assertThatThrownBy(() -> WorldGuard.hasStrataData(w.resolve("missing"))).isInstanceOf(IOException.class);
     }

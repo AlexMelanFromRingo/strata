@@ -6,7 +6,6 @@ import io.papermc.paper.plugin.bootstrap.PluginBootstrap;
 import io.papermc.paper.plugin.bootstrap.PluginProviderContext;
 import java.io.IOException;
 import java.nio.file.Files;
-import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -47,7 +46,16 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>Every "stays" is logged with the reason and what to do. A guard lifted for this run is put back by the plugin
  * ({@link GuardKeeper}) once the server has started, and in any case when the JVM exits ({@link ExitGuard}), also when
- * the plugin never ran. The bootstrapper reads {@code config.yml} itself (the plugin is not loaded yet).
+ * the plugin never ran. The bootstrapper reads {@code config.yml} itself (the plugin is not loaded yet). Whether a
+ * folder holds Strata data is never answered "no" because of an error: only a missing folder holds none.
+ *
+ * <p><b>Known limits (accepted, ruling T12-a).</b> From here until the server has started, {@code level.dat} is
+ * unarmed on disk: a {@code kill -9} or power loss then leaves the world openable without Strata (see
+ * {@link GuardKeeper}). The command line is read as {@link ServerLaunch} describes, with its limits. If the plugin is
+ * then never created, or fails to load outside {@code onEnable}'s own error handling, nothing stops the server: the
+ * worlds run without Strata until it stops (vanilla writes regenerated chunks to {@code .mca}, never touching the
+ * {@code .strata} files), and the {@link ExitGuard} arms them again when the JVM exits, after waiting up to 30 s for
+ * the server's last save.
  */
 public final class StrataBootstrap implements PluginBootstrap {
 
@@ -126,7 +134,7 @@ public final class StrataBootstrap implements PluginBootstrap {
         if (!armed) {
             return new Handover(exitGuard, launch, null);
         }
-        if (!holdsStrataData(root)) {
+        if (!GuardKeeper.holdsStrataData(root, log)) {
             try {
                 WorldGuard.disarm(root);
                 log.info(world + " was protected against servers without Strata but holds no Strata data; the"
@@ -138,7 +146,7 @@ public final class StrataBootstrap implements PluginBootstrap {
             return new Handover(exitGuard, launch, null);
         }
 
-        Optional<String> refusal = refusal(launch, root, configFile, gate);
+        Optional<String> refusal = refusal(launch, root, configFile, gate, log);
         if (refusal.isPresent()) {
             log.severe(world + " holds Strata data and stays protected, so the server will refuse to open it ('This"
                     + " world was created by an incompatible version'): " + refusal.get());
@@ -160,7 +168,7 @@ public final class StrataBootstrap implements PluginBootstrap {
 
     /** Why Strata will not run in the world, if it will not; see the class description. */
     private static Optional<String> refusal(ServerLaunch launch, Path root, Path configFile,
-            Function<Compatibility, PaperVersionGate.Decision> gate) {
+            Function<Compatibility, PaperVersionGate.Decision> gate, GuardLog log) {
         if (launch.upgrades()) {
             return Optional.of("the server was started with " + String.join(", ", launch.upgradeOptions().stream()
                     .map(o -> "--" + o).toList()) + ", and Minecraft's world upgrade does not know Strata's files."
@@ -181,7 +189,7 @@ public final class StrataBootstrap implements PluginBootstrap {
             return Optional.of("'mode' is OFF in plugins/Strata/config.yml. Set it to LAZY or STRATA_ONLY, or convert"
                     + " the world back with 'strata-cli export'");
         }
-        List<String> excluded = excludedWorldsWithStrataData(root, launch.levelName(), config);
+        List<String> excluded = excludedWorldsWithStrataData(root, launch.levelName(), config, log);
         if (!excluded.isEmpty()) {
             return Optional.of(String.join(", ", excluded) + " hold Strata data but are not listed in 'worlds' in"
                     + " plugins/Strata/config.yml. List them, or convert them back with 'strata-cli export'");
@@ -200,16 +208,6 @@ public final class StrataBootstrap implements PluginBootstrap {
         return StrataConfig.from(yaml);
     }
 
-    private static boolean holdsStrataData(Path folder) {
-        try {
-            return WorldGuard.hasStrataData(folder);
-        } catch (NoSuchFileException e) {
-            return false;
-        } catch (IOException e) {
-            return true; // cannot tell: assume it does, which keeps the world from opening without Strata
-        }
-    }
-
     /**
      * The worlds of {@code root} that hold Strata data and that {@code config} does not list. A dimension folder
      * {@code dimensions/<namespace>/<path>} is the world Paper names after it ({@code PaperWorldLoader}): the main
@@ -218,7 +216,8 @@ public final class StrataBootstrap implements PluginBootstrap {
      * compared without case. The old layout ({@code region}, {@code DIM-1}, {@code DIM1} in the world folder) counts
      * too.
      */
-    static List<String> excludedWorldsWithStrataData(Path root, String levelName, StrataConfig config) {
+    static List<String> excludedWorldsWithStrataData(Path root, String levelName, StrataConfig config,
+            GuardLog log) {
         if (config.worlds().contains("*")) {
             return List.of();
         }
@@ -236,21 +235,21 @@ public final class StrataBootstrap implements PluginBootstrap {
             for (Path dimension : folders) {
                 List<String> names = dimensionNames(levelName, dimension.getParent().getFileName().toString(),
                         dimension.getFileName().toString());
-                if (holdsStrataData(dimension) && names.stream().noneMatch(n -> listed(config, n))) {
+                if (GuardKeeper.holdsStrataData(dimension, log) && names.stream().noneMatch(n -> listed(config, n))) {
                     excluded.add("'" + names.getFirst() + "'");
                 }
             }
         }
         boolean legacyOverworld = Stream.of("region", "entities", "poi")
                 .map(root::resolve)
-                .anyMatch(storage -> Files.isDirectory(storage) && holdsStrataData(storage));
+                .anyMatch(storage -> Files.isDirectory(storage) && GuardKeeper.holdsStrataData(storage, log));
         if (legacyOverworld && !listed(config, levelName)) {
             excluded.add("'" + levelName + "'");
         }
         for (String[] legacy : new String[][] {{"DIM-1", "_nether"}, {"DIM1", "_the_end"}}) {
             Path folder = root.resolve(legacy[0]);
             String name = levelName + legacy[1];
-            if (Files.isDirectory(folder) && holdsStrataData(folder) && !listed(config, name)) {
+            if (Files.isDirectory(folder) && GuardKeeper.holdsStrataData(folder, log) && !listed(config, name)) {
                 excluded.add("'" + name + "'");
             }
         }

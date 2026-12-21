@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.function.Consumer;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.nbt.CompoundTag;
 import org.alex_melan.strata.format.nbt.NbtIo;
@@ -183,11 +184,20 @@ public final class WorldGuard {
      * Whether the world holds Strata data: a regular file named {@code *.strata} anywhere below {@code worldRoot}
      * (every dimension and storage folder, in the 26.x layout and the old one), except in Strata's own folder
      * {@code <world>/strata}. Symbolic links are followed (hosts move dimension folders to other disks); temporary
-     * files ({@code *.strata.tmp}, {@code *.compact.tmp}) do not count. Stops at the first file found.
+     * files ({@code *.strata.tmp}, {@code *.compact.tmp}) do not count. Stops at the first file found. Files and
+     * folders that vanish while the scan runs are skipped.
      *
-     * @throws IOException if a folder cannot be read: the answer would be a guess, the caller decides
+     * @throws java.nio.file.NoSuchFileException if {@code worldRoot} itself does not exist: the only failure that
+     *     means "no Strata data"
+     * @throws IOException if a folder cannot be read: the answer would be a guess; callers must take it as "Strata data
+     *     may be there"
      */
     public static boolean hasStrataData(Path worldRoot) throws IOException {
+        return hasStrataData(worldRoot, file -> {});
+    }
+
+    /** {@link #hasStrataData(Path)}; {@code beforeVisit} sees every file first (tests: files vanish mid-scan). */
+    static boolean hasStrataData(Path worldRoot, Consumer<Path> beforeVisit) throws IOException {
         Path own = worldRoot.resolve(STRATA_FOLDER);
         boolean[] found = {false};
         Files.walkFileTree(worldRoot, EnumSet.of(FileVisitOption.FOLLOW_LINKS), Integer.MAX_VALUE,
@@ -199,6 +209,7 @@ public final class WorldGuard {
 
                     @Override
                     public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                        beforeVisit.accept(file);
                         if (attrs.isRegularFile() && file.getFileName().toString().endsWith(".strata")) {
                             found[0] = true;
                             return FileVisitResult.TERMINATE;
@@ -208,13 +219,23 @@ public final class WorldGuard {
 
                     @Override
                     public FileVisitResult visitFileFailed(Path file, IOException e) throws IOException {
-                        if (e instanceof FileSystemLoopException) {
-                            return FileVisitResult.CONTINUE; // a link back to a folder that is visited anyway
-                        }
-                        throw e;
+                        return afterScanFailure(file, worldRoot, e);
                     }
                 });
         return found[0];
+    }
+
+    /**
+     * What the scan does when {@code file} cannot be visited: a link back to a folder that is visited anyway, and a
+     * file or folder below {@code start} that vanished while the scan ran (a server renames its temporary files away),
+     * hold nothing to find, so the scan goes on. A missing {@code start} itself, and every other failure, are thrown:
+     * the first means "no such folder", the others hide what the folder may hold.
+     */
+    static FileVisitResult afterScanFailure(Path file, Path start, IOException e) throws IOException {
+        if (e instanceof FileSystemLoopException || e instanceof NoSuchFileException && !file.equals(start)) {
+            return FileVisitResult.CONTINUE;
+        }
+        throw e;
     }
 
     // ---- the files -----------------------------------------------------------------------------------------------

@@ -187,6 +187,25 @@ class StrataBootstrapTest {
     }
 
     @Test
+    void aFolderThatCannotBeScannedCountsAsStrataData() throws IOException {
+        // the only .strata file is gone, but one dimension cannot be read: that is not "no Strata data" (row 4)
+        Files.delete(world.resolve("dimensions/minecraft/overworld/region/r.0.0.strata"));
+        Path locked = Files.createDirectories(world.resolve("dimensions/minecraft/the_end"));
+        Files.writeString(config, "mode: OFF\n");
+        try {
+            org.junit.jupiter.api.Assumptions.assumeTrue(PluginGlueTest.lockOut(locked), "permissions do not apply");
+
+            StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD);
+
+            assertThat(log.warnings()).anySatisfy(m -> assertThat(m).contains(world.toString())
+                    .contains("assumes it does"));
+            assertStaysArmed(handover, "'mode' is OFF");
+        } finally {
+            PluginGlueTest.unlock(locked);
+        }
+    }
+
+    @Test
     void aMissingRecordOfTheOriginalKeepsTheGuard() throws IOException {
         Files.delete(world.resolve("strata/guard.properties"));
 

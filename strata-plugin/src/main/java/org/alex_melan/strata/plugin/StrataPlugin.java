@@ -11,7 +11,6 @@ import java.util.Optional;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Stream;
-import org.alex_melan.strata.format.guard.WorldGuard;
 import org.bukkit.Bukkit;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.jspecify.annotations.Nullable;
@@ -38,6 +37,8 @@ public final class StrataPlugin extends JavaPlugin {
 
     private final StrataBootstrap.@Nullable Handover handover;
     private @Nullable GuardKeeper keeper;
+    /** The server had loaded worlds when this plugin was enabled: /reload or a plugin manager (ruling R16). */
+    private boolean enabledIntoRunningServer;
 
     /** Without the bootstrapper's handover: Paper creates the plugin through {@link StrataBootstrap#createPlugin}. */
     public StrataPlugin() {
@@ -51,6 +52,8 @@ public final class StrataPlugin extends JavaPlugin {
     @Override
     public void onEnable() {
         Logger log = getLogger();
+        // A STARTUP plugin is enabled before the server loads any world: worlds mean a running server (R16).
+        enabledIntoRunningServer = !Bukkit.getWorlds().isEmpty();
         ServerShutdown shutdown = reason -> {
             log.severe(reason);
             Bukkit.shutdown();
@@ -64,6 +67,11 @@ public final class StrataPlugin extends JavaPlugin {
     }
 
     private void enable(Logger log, ServerShutdown shutdown) {
+        if (enabledIntoRunningServer) {
+            log.warning("Strata was enabled while the server is running (/reload or a plugin manager). The worlds that"
+                    + " are already loaded are not handled by Strata until the server restarts; if one of them holds"
+                    + " Strata data, restart the server now");
+        }
         saveDefaultConfig();
         StrataConfig config;
         try {
@@ -150,7 +158,9 @@ public final class StrataPlugin extends JavaPlugin {
 
     /** Stops the server for a world that cannot get Strata: a halt during the startup, else gracefully (R15). */
     private StrataStop stopper(Logger log, ServerShutdown shutdown) {
-        return new StrataStop(startKeeper(log), shutdown, reason -> halt(log, reason));
+        GuardKeeper guard = startKeeper(log);
+        return new StrataStop(StrataStop.serverStarted(enabledIntoRunningServer, guard), guard, shutdown,
+                reason -> halt(log, reason));
     }
 
     /** The real {@link ServerHalt}: log, flush what can be flushed, halt with exit code 1. */
@@ -186,6 +196,9 @@ public final class StrataPlugin extends JavaPlugin {
         guard = new GuardKeeper(guardLog, exitGuard, task -> getServer().getScheduler().runTask(this, task),
                 this::mainWorldRoot);
         keeper = guard;
+        if (enabledIntoRunningServer) {
+            guard.activate(); // ServerLoadEvent (STARTUP) has fired already: the worlds are loaded, arm from now on
+        }
         getServer().getPluginManager().registerEvents(guard, this);
         getServer().getScheduler().runTaskTimer(this, guard::checkAll, GuardKeeper.CHECK_PERIOD_TICKS,
                 GuardKeeper.CHECK_PERIOD_TICKS);
@@ -213,7 +226,8 @@ public final class StrataPlugin extends JavaPlugin {
 
     /** The worlds of the world container that hold Strata data, and the one the bootstrapper lifted the guard of. */
     private List<Path> worldsToProtect() {
-        List<Path> roots = new java.util.ArrayList<>(worldsWithStrataData(Bukkit.getWorldContainer().toPath()));
+        List<Path> roots = new java.util.ArrayList<>(
+                worldsWithStrataData(Bukkit.getWorldContainer().toPath(), GuardLog.of(getLogger())));
         if (handover != null && handover.disarmedRoot() != null && !roots.contains(handover.disarmedRoot())) {
             roots.add(handover.disarmedRoot());
         }
@@ -257,19 +271,17 @@ public final class StrataPlugin extends JavaPlugin {
         }
     }
 
-    /**
-     * Whether any world in the world container holds {@code .strata} files (see {@link #worldsWithStrataData}).
-     */
-    static boolean worldsHoldStrataData(Path container) {
-        return !worldsWithStrataData(container).isEmpty();
+    /** Whether any world in the world container holds {@code .strata} files (see {@link #worldsWithStrataData}). */
+    static boolean worldsHoldStrataData(Path container, GuardLog log) {
+        return !worldsWithStrataData(container, log).isEmpty();
     }
 
     /**
      * The worlds in the world container that hold {@code .strata} files: folders with {@code level.dat} directly in the
      * container, searched to any depth (dimensions, storage folders) except their own {@code strata/} folder
-     * ({@link WorldGuard#hasStrataData}). A world that cannot be searched counts as holding them.
+     * ({@link GuardKeeper#holdsStrataData}). A world that cannot be searched counts as holding them, and is logged.
      */
-    static List<Path> worldsWithStrataData(Path container) {
+    static List<Path> worldsWithStrataData(Path container, GuardLog log) {
         List<Path> worlds;
         try (Stream<Path> children = Files.list(container)) {
             worlds = children.filter(p -> Files.isRegularFile(p.resolve("level.dat"))).sorted().toList();
@@ -278,13 +290,7 @@ public final class StrataPlugin extends JavaPlugin {
         }
         List<Path> holding = new java.util.ArrayList<>();
         for (Path world : worlds) {
-            boolean data;
-            try {
-                data = WorldGuard.hasStrataData(world);
-            } catch (IOException e) {
-                data = true; // cannot tell: assume it does, which errs towards not opening the world without Strata
-            }
-            if (data) {
+            if (GuardKeeper.holdsStrataData(world, log)) {
                 holding.add(world.toAbsolutePath().normalize());
             }
         }
