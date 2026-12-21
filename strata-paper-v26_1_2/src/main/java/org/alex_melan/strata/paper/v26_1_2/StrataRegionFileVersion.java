@@ -172,9 +172,15 @@ final class StrataRegionFileVersion {
 
     /**
      * Buffers the raw NBT Paper writes; on {@link #close()} encodes it with Strata's encoder and writes the
-     * {@link ChunkEnvelope} into Paper's chunk buffer. Refuses to grow past {@link ChunkEncoder#MAX_RAW_BYTES}: the save
-     * fails with an {@link IOException} and the region keeps the previous version of the chunk (Paper itself would
-     * delete an oversized chunk from disk).
+     * {@link ChunkEnvelope} into Paper's chunk buffer. Every failure is an {@link IOException}, so that Paper fails the
+     * save and the region keeps the previous version of the chunk:
+     *
+     * <ul>
+     *   <li>more than {@link ChunkEncoder#MAX_RAW_BYTES} of NBT is refused as it is written;
+     *   <li>an envelope that overflows Paper's chunk buffer (raw NBT up to that limit that does not compress) makes the
+     *       buffer throw {@code RegionFileStorage.RegionFileSizeException}, an unchecked exception that
+     *       {@code moonrise$startWrite} would answer by deleting the chunk from disk; it is wrapped instead.
+     * </ul>
      */
     static final class EncodingOutputStream extends OutputStream {
         private final OutputStream target;
@@ -243,8 +249,15 @@ final class StrataRegionFileVersion {
             byte[] data = buffer;
             buffer = new byte[0];
             EncodedChunk chunk = encoder.encode(data, 0, count); // StrataFormatException: a failed save
-            target.write(ChunkEnvelope.wrap(chunk));
-            target.close(); // Paper's chunk buffer fills in its length header
+            byte[] envelope = ChunkEnvelope.wrap(chunk);
+            try {
+                target.write(envelope);
+                target.close(); // Paper's chunk buffer fills in its length header
+            } catch (RuntimeException e) { // RegionFileSizeException: Paper would delete the chunk, never let it
+                throw new IOException("the encoded " + encoder.type().dirName() + " chunk (" + envelope.length
+                        + " bytes) could not be put into Paper's chunk buffer, whose limit is 500 MiB (" + e
+                        + "); it was not written and the region keeps its previous version", e);
+            }
         }
     }
 }

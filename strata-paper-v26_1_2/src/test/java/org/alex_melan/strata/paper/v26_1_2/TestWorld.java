@@ -7,6 +7,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
@@ -42,6 +43,8 @@ final class TestWorld {
     final Path root;
     final List<String> shutdowns = new CopyOnWriteArrayList<>();
     final List<LogRecord> log = new CopyOnWriteArrayList<>();
+    /** When set, Strata's logger throws this after recording a message (to inject an Error into Strata's code). */
+    final AtomicReference<Error> failLogging = new AtomicReference<>();
     final StrataBackend backend;
     final WorldBackend world;
 
@@ -54,6 +57,10 @@ final class TestWorld {
             @Override
             public void publish(LogRecord record) {
                 log.add(record);
+                Error error = failLogging.get();
+                if (error != null) {
+                    throw error;
+                }
             }
 
             @Override

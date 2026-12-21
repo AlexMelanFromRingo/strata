@@ -47,9 +47,9 @@ import org.slf4j.Logger;
  *       {@code IOException("region closed: ...")}: Paper keeps a failed save and writes it again later (through a fresh
  *       region file);
  *   <li>reads ({@code getChunkDataInputStream}, {@code hasChunk}, {@code doesChunkExist}) are still served, through a
- *       temporary reference to the region's bridge from the world backend, given back before returning (ruling R12):
- *       Paper does not retry a failed read, it regenerates the chunk. A returned stream holds the bytes it was given
- *       and needs no open bridge (a decoding failure is still reported to Strata's quarantine);
+ *       temporary reference to the region's bridge from the world backend, given back before returning whatever happens
+ *       (ruling R12): Paper does not retry a failed read, it regenerates the chunk. A returned stream holds the bytes it
+ *       was given and needs no open bridge (a decoding failure is still reported to Strata's quarantine);
  *   <li>{@link #getPath()} touches nothing and works as before.
  * </ul>
  *
@@ -151,13 +151,15 @@ final class StrataRegionFile extends RegionFile {
             in = openRead(bridge, lx, lz);
         } else {
             RegionBridge temporary = acquireTemporarily();
+            Throwable failure = null;
             try {
                 in = openRead(temporary, lx, lz);
-            } catch (IOException e) {
-                releaseTemporarily(temporary, e);
-                throw e;
+            } catch (Throwable t) {
+                failure = t;
+                throw t;
+            } finally {
+                releaseTemporarily(temporary, failure);
             }
-            releaseTemporarily(temporary, null);
         }
         return in == null ? null : new DataInputStream(in);
     }
@@ -181,15 +183,15 @@ final class StrataRegionFile extends RegionFile {
                 return has(bridge, lx, lz);
             }
             RegionBridge temporary = acquireTemporarily();
-            boolean exists;
+            Throwable failure = null;
             try {
-                exists = has(temporary, lx, lz);
-            } catch (IOException e) {
-                releaseTemporarily(temporary, e);
-                throw e;
+                return has(temporary, lx, lz);
+            } catch (Throwable t) {
+                failure = t;
+                throw t;
+            } finally {
+                releaseTemporarily(temporary, failure);
             }
-            releaseTemporarily(temporary, null);
-            return exists;
         } catch (IOException e) {
             throw sneaky(e); // Paper's signature has no throws clause; still an I/O error to Paper
         }
@@ -221,11 +223,12 @@ final class StrataRegionFile extends RegionFile {
     }
 
     /**
-     * Gives back a temporary reference. If the read failed, a failure here is added to that one. If the read succeeded,
-     * its result stands (it holds its bytes already): a failure here is logged, never turned into a failed read, which
-     * Paper would answer by regenerating the chunk.
+     * Gives back a temporary reference, whatever the read did. If the read failed (with anything, an {@link Error}
+     * included), a failure here is added to that one. If the read succeeded, its result stands (it holds its bytes
+     * already): a failure here is logged, never turned into a failed read, which Paper would answer by regenerating the
+     * chunk.
      */
-    private void releaseTemporarily(RegionBridge temporary, @Nullable IOException readFailure) {
+    private void releaseTemporarily(RegionBridge temporary, @Nullable Throwable readFailure) {
         try {
             world.release(temporary);
         } catch (IOException | RuntimeException e) {

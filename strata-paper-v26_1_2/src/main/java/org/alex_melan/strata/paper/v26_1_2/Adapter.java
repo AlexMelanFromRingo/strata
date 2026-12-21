@@ -6,6 +6,9 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import net.minecraft.server.level.ServerLevel;
@@ -26,6 +29,9 @@ import org.bukkit.craftbukkit.CraftWorld;
  *
  * <p>The private members this needs are resolved once, when the adapter is created (so a Paper build without them
  * fails at startup, naming the member); see {@link StrataRegionFileVersion} for {@code RegionFileVersion}'s.
+ *
+ * <p>A world's storages are installed all together or not at all: every check runs for every storage before any of
+ * them is changed, while holding all their monitors (Paper opens region files only under a storage's monitor).
  */
 public final class Adapter implements PaperAdapter {
 
@@ -80,19 +86,11 @@ public final class Adapter implements PaperAdapter {
         }
         ServerLevel level = craftWorld.getHandle();
         WorldBackend worldBackend = backend.world(world);
-        Map<StorageType, RegionFileStorage> storages = Map.of(
-                StorageType.CHUNK, storage(world, level, RegionFileType.CHUNK_DATA),
-                StorageType.POI, storage(world, level, RegionFileType.POI_DATA),
-                StorageType.ENTITIES, storage(world, level, RegionFileType.ENTITY_DATA));
-        // Check all three first, so that a refusal leaves the world untouched
-        for (RegionFileStorage storage : storages.values()) {
-            synchronized (storage) {
-                checkUnused(storage);
-            }
-        }
-        for (StorageType type : StorageType.values()) {
-            install(Objects.requireNonNull(storages.get(type)), type, worldBackend);
-        }
+        Map<StorageType, RegionFileStorage> storages = new EnumMap<>(StorageType.class);
+        storages.put(StorageType.CHUNK, storage(world, level, RegionFileType.CHUNK_DATA));
+        storages.put(StorageType.ENTITIES, storage(world, level, RegionFileType.ENTITY_DATA));
+        storages.put(StorageType.POI, storage(world, level, RegionFileType.POI_DATA));
+        install(storages, worldBackend);
     }
 
     private static RegionFileStorage storage(World world, ServerLevel level, RegionFileType type) {
@@ -103,44 +101,72 @@ public final class Adapter implements PaperAdapter {
         return storage;
     }
 
-    /**
-     * Installs Strata into one region storage: checks that Paper has not used it yet, reads its folder and
-     * {@code sync-chunk-writes}, and replaces its region cache with a {@link StrataRegionCache}, under the storage's
-     * monitor. The world's region files must be stored in a folder named after {@code type}.
-     *
-     * @throws IllegalStateException if the storage was already used, Strata is already installed in it, its folder does
-     *     not belong to {@code type}, or the JVM refuses to replace the final field (then mode B is needed)
-     */
+    /** Installs Strata into one region storage; see {@link #install(Map, WorldBackend)}. */
     void install(RegionFileStorage storage, StorageType type, WorldBackend world) {
-        synchronized (storage) {
-            Path dir = checkUnused(storage);
-            Path name = dir.getFileName();
-            if (name == null || !name.toString().equals(type.dirName())) {
-                throw new IllegalStateException("Region storage " + dir + " is not a '" + type.dirName() + "' folder,"
-                        + " but Paper gave it for " + type + " data; Strata does not know how this Paper build stores"
-                        + " its worlds: update Strata");
+        install(Map.of(type, storage), world);
+    }
+
+    /**
+     * Installs Strata into region storages, all of them or none: under all their monitors, checks every one (Paper has
+     * not opened a region of it, Strata is not installed in it, its folder is named after its type), reads its folder
+     * and {@code sync-chunk-writes} and prepares its {@link StrataRegionCache}; only then replaces their region caches.
+     * If a replacement fails, the ones already made are undone.
+     *
+     * @throws IllegalStateException if a check fails (nothing is changed), or the JVM refuses to replace the final field
+     *     (then mode B is needed)
+     */
+    void install(Map<StorageType, RegionFileStorage> storages, WorldBackend world) {
+        Objects.requireNonNull(world, "world");
+        Map<StorageType, RegionFileStorage> ordered = new EnumMap<>(StorageType.class); // a fixed order: CHUNK, ...
+        ordered.putAll(storages);
+        List<StorageType> types = new ArrayList<>(ordered.keySet());
+        List<RegionFileStorage> targets = new ArrayList<>(types.size());
+        for (StorageType type : types) {
+            targets.add(Objects.requireNonNull(ordered.get(type), "storage"));
+        }
+        installLocked(types, targets, 0, world);
+    }
+
+    /** Takes the monitors of {@code targets[locked..]}, then installs (no lambdas: see StrataRegionFileVersion). */
+    private void installLocked(List<StorageType> types, List<RegionFileStorage> targets, int locked,
+            WorldBackend world) {
+        if (locked < targets.size()) {
+            synchronized (targets.get(locked)) {
+                installLocked(types, targets, locked + 1, world);
             }
-            boolean syncWrites = getBoolean(sync, storage);
-            RegionFileVersion version = StrataRegionFileVersion.create(world.encoder(type));
-            StrataRegionCache cache = new StrataRegionCache(storage, storage.info(), dir, syncWrites, version, world,
-                    type);
-            try {
-                regionCache.set(storage, cache);
-            } catch (IllegalAccessException | RuntimeException e) {
-                throw new IllegalStateException("This JVM refuses to replace the final field " + STORAGE
-                        + ".regionCache (" + e + "). Strata's mode A cannot run here; it needs mode B (the Strata"
-                        + " javaagent)", e);
+            return;
+        }
+        // Every monitor is held: no region of these storages can be opened until the end
+        List<Object> originals = new ArrayList<>(targets.size());
+        List<StrataRegionCache> caches = new ArrayList<>(targets.size());
+        for (int i = 0; i < targets.size(); i++) {
+            RegionFileStorage storage = targets.get(i);
+            originals.add(checkUnused(storage));
+            caches.add(prepare(storage, types.get(i), world));
+        }
+        int replaced = 0;
+        try {
+            for (; replaced < targets.size(); replaced++) {
+                replace(targets.get(replaced), caches.get(replaced));
             }
-            if (get(regionCache, storage) != cache) {
-                throw new IllegalStateException("Replacing " + STORAGE + ".regionCache had no effect; Strata's mode A"
-                        + " cannot run on this JVM, it needs mode B (the Strata javaagent)");
+        } catch (RuntimeException e) {
+            for (int i = 0; i < replaced; i++) {
+                try {
+                    regionCache.set(targets.get(i), originals.get(i));
+                } catch (IllegalAccessException | RuntimeException undo) {
+                    e.addSuppressed(undo);
+                }
             }
+            throw e;
         }
     }
 
-    /** The storage's folder, after checking that Paper has not opened a region of it and Strata is not installed. */
-    private Path checkUnused(RegionFileStorage storage) {
-        Path dir = (Path) Objects.requireNonNull(get(folder, storage), "RegionFileStorage.folder");
+    /**
+     * The storage's current region cache, after checking that Paper has not opened a region of it and Strata is not
+     * installed.
+     */
+    private Object checkUnused(RegionFileStorage storage) {
+        Path dir = folder(storage);
         Object cache = get(regionCache, storage);
         if (cache instanceof StrataRegionCache) {
             throw new IllegalStateException("Strata is already installed in region storage " + dir);
@@ -149,7 +175,43 @@ public final class Adapter implements PaperAdapter {
                 .isEmpty()) {
             throw new IllegalStateException("region storage already in use: " + dir);
         }
-        return dir;
+        return cache;
+    }
+
+    /**
+     * Checks that the storage's folder is named after {@code type}, reads its {@code sync-chunk-writes} and builds its
+     * cache; changes nothing.
+     */
+    private StrataRegionCache prepare(RegionFileStorage storage, StorageType type, WorldBackend world) {
+        Path dir = folder(storage);
+        Path name = dir.getFileName();
+        if (name == null || !name.toString().equals(type.dirName())) {
+            throw new IllegalStateException("Region storage " + dir + " is not a '" + type.dirName() + "' folder,"
+                    + " but Paper gave it for " + type + " data; Strata does not know how this Paper build stores"
+                    + " its worlds: update Strata");
+        }
+        boolean syncWrites = getBoolean(sync, storage);
+        RegionFileVersion version = StrataRegionFileVersion.create(world.encoder(type));
+        return new StrataRegionCache(storage, storage.info(), dir, syncWrites, version, world, type);
+    }
+
+    /** Writes the cache into the final field, and checks that it took effect. */
+    private void replace(RegionFileStorage storage, StrataRegionCache cache) {
+        try {
+            regionCache.set(storage, cache);
+        } catch (IllegalAccessException | RuntimeException e) {
+            throw new IllegalStateException("This JVM refuses to replace the final field " + STORAGE
+                    + ".regionCache (" + e + "). Strata's mode A cannot run here; it needs mode B (the Strata"
+                    + " javaagent)", e);
+        }
+        if (get(regionCache, storage) != cache) {
+            throw new IllegalStateException("Replacing " + STORAGE + ".regionCache had no effect; Strata's mode A"
+                    + " cannot run on this JVM, it needs mode B (the Strata javaagent)");
+        }
+    }
+
+    private Path folder(RegionFileStorage storage) {
+        return (Path) Objects.requireNonNull(get(folder, storage), "RegionFileStorage.folder");
     }
 
     private static Object get(Field field, Object target) {

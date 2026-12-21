@@ -10,6 +10,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData;
 import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.WriteData;
 import ca.spottedleaf.moonrise.patches.chunk_system.io.datacontroller.EntityDataController;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -17,7 +18,9 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -85,11 +88,13 @@ class PaperIoPathTest {
         if (storage == null) {
             return; // setUp failed; that is the error to see
         }
+        world.failLogging.set(null);
         storage.close();
         for (RegionFileStorage s : extra) {
             s.close();
         }
-        // Every region file Paper closed gave its bridge back exactly once (a second release would have thrown).
+        // Every region file Paper closed gave its bridge back exactly once (a second release would have thrown), and
+        // every temporary reference was given back.
         assertThat(world.world.openRegions()).isZero();
         assertThat(world.shutdowns).isEmpty();
     }
@@ -402,6 +407,61 @@ class PaperIoPathTest {
     }
 
     @Test
+    void installChecksEveryStorageBeforeChangingAny() throws IOException {
+        // R14: a world's three storages are installed together, or none is. The one that fails comes last in
+        // StorageType order (CHUNK, ENTITIES, POI), so a check made only just before its own swap would come too late.
+        Map<StorageType, RegionFileStorage> storages = new EnumMap<>(StorageType.class);
+        storages.put(StorageType.CHUNK, track(world.storage("dimensions/a/region", "chunk", false)));
+        storages.put(StorageType.ENTITIES, track(world.storage("dimensions/a/entities", "entities", false)));
+
+        // the poi storage is in use: Paper opened a region of it
+        Path poiDir = Files.createDirectories(root.resolve("dimensions/a/poi"));
+        RegionFileStorage usedPoi = track(world.storage("dimensions/a/poi", "poi", false));
+        usedPoi.regionCache.putAndMoveToFirst(ChunkPos.pack(0, 0),
+                new RegionFile(usedPoi.info(), poiDir.resolve("r.0.0.mca"), poiDir, false));
+        storages.put(StorageType.POI, usedPoi);
+        assertRefusedAndUntouched(storages, IllegalStateException.class, "region storage already in use: " + poiDir);
+
+        // Strata is already installed in it
+        storages.put(StorageType.POI, installed("dimensions/b/poi", "poi", StorageType.POI, false));
+        assertRefusedAndUntouched(storages, IllegalStateException.class, "already installed");
+
+        // it has no folder
+        storages.put(StorageType.POI, track(new RegionFileStorage(new RegionStorageInfo("test", Level.OVERWORLD,
+                "poi"), null, false) {}));
+        assertRefusedAndUntouched(storages, NullPointerException.class, "RegionFileStorage.folder");
+
+        // its folder is not a poi folder
+        storages.put(StorageType.POI, track(world.storage("dimensions/a/not-poi", "poi", false)));
+        assertRefusedAndUntouched(storages, IllegalStateException.class, "is not a 'poi' folder");
+
+        // once every storage passes, all three are installed
+        storages.put(StorageType.POI, track(world.storage("dimensions/c/poi", "poi", true)));
+        new Adapter().install(storages, world.world);
+        assertThat(storages.values()).allSatisfy(s -> assertThat(s.regionCache).isInstanceOf(StrataRegionCache.class));
+        StrataRegionCache poi = (StrataRegionCache) storages.get(StorageType.POI).regionCache;
+        assertThat(poi.type()).isEqualTo(StorageType.POI);
+        assertThat(poi.sync()).isTrue();
+    }
+
+    /** Installing {@code storages} is refused, and every one of them keeps the region cache it had. */
+    private void assertRefusedAndUntouched(Map<StorageType, RegionFileStorage> storages,
+            Class<? extends Throwable> refusal, String message) {
+        Map<StorageType, Object> before = new EnumMap<>(StorageType.class);
+        storages.forEach((type, s) -> before.put(type, s.regionCache));
+
+        assertThatThrownBy(() -> new Adapter().install(storages, world.world))
+                .isInstanceOf(refusal)
+                .hasMessageContaining(message);
+        storages.forEach((type, s) -> assertThat(s.regionCache).as(type + " region cache").isSameAs(before.get(type)));
+    }
+
+    private RegionFileStorage track(RegionFileStorage s) {
+        extra.add(s);
+        return s;
+    }
+
+    @Test
     void syncFlagIsReadFromStorage() {
         RegionFileStorage synced = installed("entities", "entities", StorageType.ENTITIES, true);
         RegionFileStorage unsynced = installed("poi", "poi", StorageType.POI, false);
@@ -567,6 +627,50 @@ class PaperIoPathTest {
         assertThat(moonriseRead(storage, 5, 6)).isEqualTo(sampleChunkTag(5, 6));
     }
 
+    @Test
+    void errorDuringReadAfterEvictionStillGivesBackTheTemporaryReference() throws IOException {
+        // R12 with try/finally (R14): even an Error thrown inside the bridge must not leak the temporary reference (the
+        // region would stay open, its file locked, until the server stops). The Error is injected through Strata's
+        // logger, which reports the damaged record while the bridge reads it.
+        moonriseWrite(storage, 5, 6, sampleChunkTag(5, 6));
+        storage.close();
+        corruptBody(5, 6, dir.resolve("r.0.0.strata"));
+        reopen();
+        RegionFile region = storage.moonrise$getRegionFileIfExists(5, 6);
+        evict(region, 0, 0);
+        assertThat(world.world.openRegions()).isZero();
+        InjectedError injected = new InjectedError();
+        world.failLogging.set(injected);
+
+        try {
+            assertThatThrownBy(() -> region.getChunkDataInputStream(new ChunkPos(5, 6))).isSameAs(injected);
+        } finally {
+            world.failLogging.set(null);
+        }
+
+        assertThat(world.world.openRegions()).isZero();
+        assertThatThrownBy(() -> region.getChunkDataInputStream(new ChunkPos(5, 6))).isInstanceOf(IOException.class);
+        assertThat(world.world.openRegions()).isZero();
+    }
+
+    /** Thrown from inside Strata's code by the test (see {@link TestWorld#failLogging}). */
+    private static final class InjectedError extends Error {
+        InjectedError() {
+            super("injected by the test");
+        }
+    }
+
+    /** Flips a byte in the body of a chunk's record, so that its checksum fails (the file must be closed). */
+    private static void corruptBody(int localX, int localZ, Path strata) throws IOException {
+        ChunkEntry entry;
+        try (RegionContainer c = RegionContainer.openReadOnly(strata, 0, 0)) {
+            entry = c.entry(localX, localZ).orElseThrow();
+        }
+        byte[] file = Files.readAllBytes(strata);
+        file[Math.toIntExact(entry.offset()) + 32 + entry.bodyLength() / 2] ^= 0x5A;
+        Files.write(strata, file);
+    }
+
     private static void assertRegionClosed(ThrowingCallable call) {
         assertThatThrownBy(call).isInstanceOf(IOException.class).hasMessageContaining("region closed");
     }
@@ -681,5 +785,52 @@ class PaperIoPathTest {
                 .isInstanceOf(IOException.class)
                 .hasMessageContaining("500 MiB");
         assertThat(moonriseRead(storage, 3, -7)).isEqualTo(sampleChunkTag(3, -7));
+    }
+
+    @Test
+    void chunkBufferOverflowFailsTheSaveInsteadOfDeletingTheChunk() throws IOException {
+        // R14: Paper's chunk buffer throws RegionFileSizeException (unchecked) past 500 MiB of encoded data, and
+        // moonrise$startWrite answers that by DELETING the chunk from disk. Raw NBT up to 500 MiB that does not compress
+        // could encode to more than that; Strata's output wrapper turns it into an IOException, so the save fails and the
+        // region keeps the previous version. Simulated with a smaller limit: a 500 MiB incompressible chunk does not fit
+        // the test heap.
+        LimitedChunkBuffer chunkBuffer = new LimitedChunkBuffer(64);
+        RegionFileVersion version = StrataRegionFileVersion.create(world.world.encoder(StorageType.CHUNK));
+        DataOutputStream out = new DataOutputStream(version.wrap(chunkBuffer)); // as RegionFile.moonrise$startWrite
+        NbtIo.write(sampleChunkTag(3, -7), out); // buffered: nothing reaches the chunk buffer before close
+
+        assertThatThrownBy(out::close)
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("500 MiB")
+                .hasCauseInstanceOf(RegionFileStorage.RegionFileSizeException.class);
+    }
+
+    /**
+     * {@code RegionFile.ChunkBuffer} (private): its 5-byte header, then the same size check, which throws Paper's own
+     * {@code RegionFileSizeException}, but at {@code limit} bytes instead of 500 MiB.
+     */
+    private static final class LimitedChunkBuffer extends ByteArrayOutputStream {
+        private final int limit;
+
+        LimitedChunkBuffer(int limit) {
+            this.limit = limit;
+            super.write(new byte[5], 0, 5);
+        }
+
+        @Override
+        public void write(int b) {
+            if (count > limit) {
+                throw new RegionFileStorage.RegionFileSizeException("Region file too large: " + count);
+            }
+            super.write(b);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) {
+            if (count + len > limit) {
+                throw new RegionFileStorage.RegionFileSizeException("Region file too large: " + (count + len));
+            }
+            super.write(b, off, len);
+        }
     }
 }
