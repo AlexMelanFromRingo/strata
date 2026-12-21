@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Logging for the tests (log4j picks log4j2-test.xml before the server jar's log4j2.xml). The server's configuration
+  uses Paper's terminal appender, which warns on stderr that a test JVM has no terminal. Here: warnings and errors only,
+  on plain stderr, so that anything unexpected Paper logs is still seen.
+-->
+<Configuration status="WARN">
+    <Appenders>
+        <Console name="Console" target="SYSTEM_ERR">
+            <PatternLayout pattern="%d{HH:mm:ss.SSS} %level [%logger] %msg%n"/>
+        </Console>
+    </Appenders>
+    <Loggers>
+        <Root level="warn">
+            <AppenderRef ref="Console"/>
+        </Root>
+    </Loggers>
+</Configuration>

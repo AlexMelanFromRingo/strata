@@ -1,0 +1,113 @@
+package org.alex_melan.strata.paper.v26_1_2;
+
+import io.papermc.paper.configuration.GlobalConfiguration;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
+import java.io.IOException;
+import java.io.Serial;
+import java.nio.file.Path;
+import java.util.Objects;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.chunk.storage.RegionFile;
+import net.minecraft.world.level.chunk.storage.RegionFileStorage;
+import net.minecraft.world.level.chunk.storage.RegionFileVersion;
+import net.minecraft.world.level.chunk.storage.RegionStorageInfo;
+import org.alex_melan.strata.format.StorageType;
+import org.alex_melan.strata.plugin.WorldBackend;
+import org.jspecify.annotations.Nullable;
+
+/**
+ * The region cache ({@code RegionFileStorage.regionCache}) of a storage Strata is installed in.
+ *
+ * <p>Paper 26.1.2 looks a region up with {@link #getAndMoveToFirst(long)} (key {@code ChunkPos.pack(regionX,
+ * regionZ)}) in all three of its paths ({@code getRegionFile}, {@code moonrise$getRegionFileIfExists},
+ * {@code moonrise$getRegionFileIfLoaded}), always holding the storage's monitor, and only on a miss would it evict
+ * ({@code removeLast().close()}) and create a vanilla {@code RegionFile} on an {@code .mca} path. Here a miss creates
+ * a {@link StrataRegionFile} instead, after the same eviction (same cache size: {@code region-file-cache-size}, 256
+ * without Paper's configuration), so Paper's own creation code is never reached. Everything else is the plain
+ * {@link Long2ObjectLinkedOpenHashMap}: Paper's {@code close()}/{@code flush()} iterate {@link #values()}.
+ *
+ * <p>Creating a region file opens its Strata bridge, which may fail with an {@link IOException}. The map interface
+ * cannot declare it, so it is thrown undeclared: Paper's callers declare {@code throws IOException}, and Paper treats
+ * an {@code IOException} as an I/O error (a failed save is kept and retried), unlike an unchecked exception.
+ */
+final class StrataRegionCache extends Long2ObjectLinkedOpenHashMap<RegionFile> {
+
+    @Serial
+    private static final long serialVersionUID = 1L;
+
+    /** Paper's default when its configuration is not loaded ({@code RegionFileStorage.MAX_CACHE_SIZE}). */
+    static final int DEFAULT_CACHE_SIZE = 256;
+
+    private final transient RegionFileStorage storage;
+    private final transient RegionStorageInfo info;
+    private final transient Path folder;
+    private final boolean sync;
+    private final transient RegionFileVersion version;
+    private final transient WorldBackend world;
+    private final StorageType type;
+
+    /**
+     * @param storage the storage whose field this cache replaces; its monitor guards creation
+     * @param sync the storage's {@code sync} ({@code sync-chunk-writes}), passed to every bridge
+     * @param version Strata's {@code RegionFileVersion} for this world and storage type
+     */
+    StrataRegionCache(RegionFileStorage storage, RegionStorageInfo info, Path folder, boolean sync,
+            RegionFileVersion version, WorldBackend world, StorageType type) {
+        this.storage = Objects.requireNonNull(storage, "storage");
+        this.info = Objects.requireNonNull(info, "info");
+        this.folder = Objects.requireNonNull(folder, "folder");
+        this.sync = sync;
+        this.version = Objects.requireNonNull(version, "version");
+        this.world = Objects.requireNonNull(world, "world");
+        this.type = Objects.requireNonNull(type, "type");
+    }
+
+    /**
+     * The region file for {@code key}, moved to the front; on a miss, the least recently used one is evicted (closed)
+     * if the cache is full, and a {@link StrataRegionFile} is created. Never null.
+     */
+    @Override
+    public RegionFile getAndMoveToFirst(long key) {
+        synchronized (storage) { // Paper already holds it (re-entered); guarantees creation under it regardless
+            RegionFile existing = super.getAndMoveToFirst(key);
+            if (existing != null) {
+                return existing;
+            }
+            try {
+                // RegionFileStorage.getRegionFile: if (size >= cacheSize) removeLast().close()
+                if (size() >= cacheSize() && !isEmpty()) {
+                    removeLast().close();
+                }
+                RegionFile created = StrataRegionFile.open(info, folder, sync, version, world, type,
+                        ChunkPos.getX(key), ChunkPos.getZ(key));
+                super.putAndMoveToFirst(key, created);
+                return created;
+            } catch (IOException e) {
+                throw sneaky(e);
+            }
+        }
+    }
+
+    private static int cacheSize() {
+        @Nullable GlobalConfiguration config = GlobalConfiguration.get();
+        return config == null ? DEFAULT_CACHE_SIZE : config.misc.regionFileCacheSize;
+    }
+
+    /** The storage's {@code sync-chunk-writes}, as read when Strata was installed. */
+    boolean sync() {
+        return sync;
+    }
+
+    StorageType type() {
+        return type;
+    }
+
+    Path folder() {
+        return folder;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> RuntimeException sneaky(Throwable t) throws T {
+        throw (T) t;
+    }
+}
