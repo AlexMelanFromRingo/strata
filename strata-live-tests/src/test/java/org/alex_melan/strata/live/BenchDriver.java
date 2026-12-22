@@ -269,6 +269,7 @@ public final class BenchDriver {
         String started = LocalDateTime.now().withNano(0).toString();
         long t0;
         long t1;
+        double wall;
         long[] window;
         Live.Pregen pregen;
         long worldBytes;
@@ -285,8 +286,10 @@ public final class BenchDriver {
             server.awaitStarted(START);
             PaperServer.sleep(5_000); // let the startup settle
             t0 = System.currentTimeMillis();
+            long nanos = System.nanoTime(); // wall_s: on WSL2 the epoch clock runs about 3 % slow against this one
             String rate = System.getProperty("strata.bench.pregenRate", "").trim();
             pregen = pregen(server, "world", radius + (rate.isEmpty() ? "" : " rate " + rate));
+            wall = (System.nanoTime() - nanos) / 1e9;
             t1 = System.currentTimeMillis();
             Files.writeString(dir.resolve("window.txt"), t0 + "\t" + t1 + "\n");
             window = pregenWindow(server.lines(), "world");
@@ -319,7 +322,7 @@ public final class BenchDriver {
         double mean = Arrays.stream(ticks).average().orElse(Double.NaN);
         long over = Arrays.stream(ticks).filter(t -> t > 50).count();
         return String.format(Locale.ROOT, "%s\t%s\t%.1f\t%.3f\t%d\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%d\t%d\t%d\t%.3f",
-                variant, started, pregen.seconds(), (t1 - t0) / 1e3, ticks.length, mean, quantile(sorted, 0.5),
+                variant, started, pregen.seconds(), wall, ticks.length, mean, quantile(sorted, 0.5),
                 quantile(sorted, 0.95), quantile(sorted, 0.99), sorted.length == 0 ? Double.NaN
                         : sorted[sorted.length - 1], over, worldBytes, longTicks.length,
                 Arrays.stream(longTicks).sum());

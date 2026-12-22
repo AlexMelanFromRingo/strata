@@ -154,6 +154,19 @@ public final class PaperServer implements AutoCloseable {
     }
 
     /**
+     * Whether the harness may delete {@code dir}: what lies in the folders of {@code run} ({@code live/<...>},
+     * {@code t14/<...>}), but not those folders themselves and nothing in {@code run/cache} (the Paper jars, shared by
+     * every checkout), or in the sibling {@code corpus}.
+     */
+    static boolean mayDelete(Path dir, Path run) {
+        Path d = dir.toAbsolutePath().normalize();
+        Path r = run.toAbsolutePath().normalize();
+        Path corpus = r.resolveSibling("corpus");
+        return d.startsWith(r) && d.getNameCount() >= r.getNameCount() + 2 && !d.startsWith(r.resolve("cache"))
+                || d.startsWith(corpus) && !d.equals(corpus);
+    }
+
+    /**
      * {@code <run>/cache/paper/<version>} if it holds this build's jar (the layout the controller set up), else
      * {@code <run>/cache/paper/<version>-b<build>}: each build needs its own folder for Paperclip's patched jar.
      */
@@ -322,6 +335,16 @@ public final class PaperServer implements AutoCloseable {
         command.add("-jar");
         command.add(paperclip.toString());
         command.addAll(serverArgs);
+        return command;
+    }
+
+    /** {@link #command()}, but started through a main class in {@code classes} instead of {@code -jar}. */
+    List<String> commandThroughMainClass(Path classes, String mainClass) {
+        List<String> command = command();
+        int jar = command.indexOf("-jar");
+        command.set(jar, "-cp");
+        command.set(jar + 1, classes + java.io.File.pathSeparator + paperclip);
+        command.add(jar + 2, mainClass);
         return command;
     }
 
@@ -555,6 +578,25 @@ public final class PaperServer implements AutoCloseable {
             }
         }
         return patched;
+    }
+
+    /**
+     * The vanilla server jar that Paperclip downloaded into its cache, checked against the sha256 that this build's
+     * Paperclip jar (itself checked) names for it ({@code META-INF/download-context}: {@code <sha256> <url> <file>}).
+     */
+    public Path vanillaJar() throws IOException {
+        patchedJar(); // Paperclip downloads the vanilla jar when it patches
+        String[] context;
+        try (java.util.jar.JarFile jar = new java.util.jar.JarFile(paperclip.toFile());
+                InputStream in = jar.getInputStream(jar.getEntry("META-INF/download-context"))) {
+            context = new String(in.readAllBytes(), StandardCharsets.UTF_8).trim().split("\\s+");
+        }
+        Path vanilla = cacheDir.resolve("cache").resolve(context[2]);
+        String actual = sha256(vanilla);
+        if (!actual.equalsIgnoreCase(context[0])) {
+            throw new IOException(vanilla + " has sha256 " + actual + ", but Paperclip expects " + context[0]);
+        }
+        return vanilla;
     }
 
     private static int freePort() throws IOException {

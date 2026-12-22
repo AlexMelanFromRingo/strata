@@ -68,7 +68,16 @@ final class Live {
         return dir;
     }
 
+    /**
+     * Deletes a folder of the harness ({@link PaperServer#mayDelete}).
+     *
+     * @throws IOException if it is not one; nothing is deleted then
+     */
     static void deleteTree(Path dir) throws IOException {
+        if (!PaperServer.mayDelete(dir, RUN)) {
+            throw new IOException("refusing to delete " + dir + ": the harness deletes only its own folders, below "
+                    + RUN + " (never the folders directly in it, or its cache) or " + RUN.resolveSibling("corpus"));
+        }
         if (!Files.exists(dir)) {
             return;
         }
@@ -85,6 +94,14 @@ final class Live {
                 return FileVisitResult.CONTINUE;
             }
         });
+    }
+
+    /** Copies a world to a snapshot, which appears only when it is complete. */
+    static void snapshot(Path world, Path snapshot) throws IOException {
+        Path partial = snapshot.resolveSibling(snapshot.getFileName() + ".partial");
+        copyTree(world, fresh(partial));
+        deleteTree(snapshot);
+        Files.move(partial, snapshot, StandardCopyOption.ATOMIC_MOVE);
     }
 
     /** Copies a folder tree (a world snapshot), preserving attributes. */
@@ -183,6 +200,24 @@ final class Live {
             }
         }
         return chunks;
+    }
+
+    /** The compression ids of the chunks of an {@code .mca} file (2 deflate, 4 lz4). */
+    static Set<Integer> compressionIds(Path mca) throws IOException {
+        Set<Integer> ids = new TreeSet<>();
+        try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(mca)) {
+            java.nio.ByteBuffer header = java.nio.ByteBuffer.allocate(4096);
+            ch.read(header, 0);
+            for (int i = 0; i < 1024; i++) {
+                int sector = header.getInt(i * 4) >>> 8;
+                if (sector != 0) {
+                    java.nio.ByteBuffer id = java.nio.ByteBuffer.allocate(1);
+                    ch.read(id, sector * 4096L + 4);
+                    ids.add(id.get(0) & 0xFF);
+                }
+            }
+        }
+        return ids;
     }
 
     /**
@@ -360,10 +395,13 @@ final class Live {
 
     // --- logs ------------------------------------------------------------------------------------------------------
 
+    /** The JVM's warning about JNI without {@code --enable-native-access} (checklist 15: zstd-jni in the plugin). */
+    static final Pattern NATIVE_ACCESS = Pattern.compile("(?i)restricted method|enable-native-access");
+
     /**
      * Lines that must never appear in any run: class loading failures at shutdown (checklist 8, 11), a bridge used
      * after release (checklist 9), chunk read failures and regeneration (spec 5), a world the guard could not arm,
-     * an uncaught exception in a thread.
+     * an uncaught exception in a thread, a native-access warning.
      */
     static final List<Pattern> NEVER = List.of(
             Pattern.compile("NoClassDefFoundError|ClassNotFoundException"),
@@ -371,7 +409,8 @@ final class Live {
             Pattern.compile("is not open \\(released more often than acquired"),
             Pattern.compile("(?i)failed to (read|load|parse) chunk|couldn'?t load chunk|chunk data will be lost"),
             Pattern.compile("is not protected against servers without Strata"),
-            Pattern.compile("Exception in thread"));
+            Pattern.compile("Exception in thread"),
+            NATIVE_ACCESS);
 
     /** The lines of {@code text} that match any of {@link #NEVER} or {@code extra}. */
     static List<String> forbidden(List<String> lines, List<Pattern> extra) {

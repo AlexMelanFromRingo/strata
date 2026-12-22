@@ -475,9 +475,9 @@ Strata сжимает сами данные лучше deflate-6.
 - 20 пар, порядок внутри пары чередуется (чётные пары: сначала без Strata, нечётные — сначала со Strata).
   Каждый прогон проверяется: сервер вышел с кодом 0, в логе нет запрещённых строк харнесса (ошибки чтения
   чанков, «chunk data will be lost», `Exception in thread` и т. п.), `.strata` есть только в прогонах со Strata.
-- Статистика — `~/Java/26.1_code/scripts/bench_stats.py` (`evaluate`): парный Wilcoxon, bootstrap-CI медианы
-  отношения, практический порог 3 %, минимум 20 пар. Скрипт `docs/research/stage1_mspt_stats.py` вызывает его в
-  обе стороны: «Strata быстрее?» — `evaluate(без, со)`, «Strata медленнее?» — `evaluate(со, без)`. Отношение =
+- Статистика — методика `bench_stats` проекта isocore (`evaluate`, перенесена в
+  `docs/research/stage1_mspt_stats.py`): парный Wilcoxon, bootstrap-CI медианы отношения, практический порог 3 %,
+  минимум 20 пар. Скрипт вызывает её в обе стороны: «Strata быстрее?» — `evaluate(без, со)`, «Strata медленнее?» — `evaluate(со, без)`. Отношение =
   без Strata / со Strata (> 1 — Strata быстрее).
 - Самопроверка (vanilla против vanilla): юнит-тесты `bench_stats` (`tests/test_bench_stats.py`, ALL PASS), а
   также отдельная серия A/A на том же харнессе — 20 пар, оба прогона без Strata. Она не должна находить разницу.
@@ -751,7 +751,7 @@ java --enable-native-access=ALL-UNNAMED -Xmx10g -cp strata-cli.jar docs/research
 java --enable-native-access=ALL-UNNAMED -Xmx12g -cp strata-cli.jar docs/research/Stage1Bench.java sizes 8 <dicts> <мир>
 # MSPT: 20 пар, радиус 48, Paper 26.3; статистика
 ./gradlew :strata-live-tests:bench --args="mspt 26.3 20 48 $PWD/run/t14/mspt"
-python3 docs/research/stage1_mspt_stats.py ~/Java/26.1_code/scripts run/t14/mspt/runs.tsv
+python3 docs/research/stage1_mspt_stats.py run/t14/mspt/runs.tsv
 # R19: та же серия с одинаковой работой на тик; профиль JFR пары прогонов
 ./gradlew :strata-live-tests:bench -Dstrata.bench.pregenRate=3 --args="mspt 26.3 20 32 $PWD/run/t14/r19/rate3-r32"
 ./gradlew :strata-live-tests:bench "-Dstrata.bench.serverJvmArgs=-XX:StartFlightRecording=filename=flight.jfr,settings=<jfc>,dumponexit=true" \

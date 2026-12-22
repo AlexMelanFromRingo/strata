@@ -157,6 +157,7 @@ class LiveScenariosTest {
     @MethodSource("versions")
     void pregenWritesOnlyStrata(Paper paper) throws Exception {
         String scenario = "pregenWritesOnlyStrata";
+        Live.deleteTree(paper.snapshot(AFTER_PREGEN)); // a failure here must not feed later scenarios an old world
         try (PaperServer server = paper.prepare(Live.fresh(paper.root().resolve("pregen")))) {
             server.start(true);
             Live.timing(paper.version(), scenario, "start (new world)", server.awaitStarted(START));
@@ -171,8 +172,6 @@ class LiveScenariosTest {
                         .as(w).hasSize(1);
             }
             assertThat(indexOf(boot, "installed in world 'world'$")).isLessThan(indexOf(boot, "Preparing spawn area"));
-            // checklist 15: no JNI native-access warning from zstd-jni
-            assertThat(Live.grep(boot, "(?i)restricted method|enable-native-access")).isEmpty();
             // L4: armed once the server has started (ServerLoadEvent + end-of-startup save); Paper's 0600 kept
             awaitArmed(server.world(), Duration.ofSeconds(10));
             assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(
@@ -208,7 +207,7 @@ class LiveScenariosTest {
             assertClosedCleanly(world); // checklist 10: every container was closed at the stop
             assertNoForbiddenLines(server, List.of());
             measure(paper, scenario, world);
-            Live.copyTree(world, Live.fresh(paper.snapshot(AFTER_PREGEN)));
+            Live.snapshot(world, paper.snapshot(AFTER_PREGEN));
         }
     }
 
@@ -221,6 +220,7 @@ class LiveScenariosTest {
     @MethodSource("versions")
     void pregenWithoutStrataForComparison(Paper paper) throws Exception {
         String scenario = "pregenWithoutStrata";
+        Live.deleteTree(paper.snapshot(MCA_WORLD));
         try (PaperServer server = paper.prepare(Live.fresh(paper.root().resolve("pregen-vanilla-storage")))) {
             server.strataConfig("worlds: [\"no-such-world\"]\n").start(true);
             server.awaitStarted(START);
@@ -238,7 +238,7 @@ class LiveScenariosTest {
             long mca = Live.bytes(Live.anvilFiles(world));
             Live.note(paper.version(), scenario, "vanilla storage after pregen r" + RADIUS + ": " + mca
                     + " bytes in .mca/.mcc (" + Live.anvilFiles(world).size() + " files)");
-            Live.copyTree(world, Live.fresh(paper.snapshot(MCA_WORLD)));
+            Live.snapshot(world, paper.snapshot(MCA_WORLD));
         }
     }
 
@@ -445,6 +445,7 @@ class LiveScenariosTest {
     @MethodSource("versions")
     void lazyMigrationOfExistingWorld(Paper paper) throws Exception {
         String scenario = "lazyMigration";
+        Live.deleteTree(paper.snapshot(LAZY_WORLD));
         try (PaperServer server = fromSnapshot(paper, "lazy", MCA_WORLD)) {
             Path world = server.world();
             Path regionDir = Live.overworld(world, StorageType.CHUNK);
@@ -514,7 +515,7 @@ class LiveScenariosTest {
             assertThat(verified.group(4)).isEqualTo("0");
             assertThat(server.stop()).isZero();
             assertClosedCleanly(world);
-            Live.copyTree(world, Live.fresh(paper.snapshot(LAZY_WORLD)));
+            Live.snapshot(world, paper.snapshot(LAZY_WORLD));
         }
     }
 
@@ -633,12 +634,13 @@ class LiveScenariosTest {
                 server.start(true);
                 server.awaitStarted(START);
                 awaitArmed(world, Duration.ofSeconds(10));
+                Object before = version(world.resolve("level.dat"));
                 server.command("save-all");
                 server.awaitLog(Pattern.compile("Saving the game"), Duration.ofMinutes(1));
                 PaperServer.sleep(attempt * 20L);
                 server.kill9();
-                outcomes.add("kill -9 " + (attempt * 20) + " ms after 'Saving the game': armed="
-                        + WorldGuard.isArmed(world));
+                outcomes.add("kill -9 " + (attempt * 20) + " ms after 'Saving the game': level.dat rewritten="
+                        + !version(world.resolve("level.dat")).equals(before) + ", armed=" + WorldGuard.isArmed(world));
             }
             Live.note(paper.version(), scenario, String.join("; ", outcomes));
 
@@ -647,10 +649,12 @@ class LiveScenariosTest {
             server.start(true);
             server.awaitStarted(START);
             awaitArmed(world, Duration.ofSeconds(10));
+            Object before = version(world.resolve("level.dat"));
             server.command("save-all flush");
             server.awaitLog(Pattern.compile("Saved the game"), Duration.ofMinutes(5));
             PaperServer.sleep(1000);
             server.kill9();
+            assertThat(version(world.resolve("level.dat"))).as("the save wrote level.dat").isNotEqualTo(before);
             assertThat(WorldGuard.isArmed(world)).as("armed after kill -9 1 s after 'Saved the game' (L2)").isTrue();
             assertThat(armedFile(world.resolve("level.dat_old"))).isTrue();
 
@@ -699,7 +703,9 @@ class LiveScenariosTest {
             server.command("save-off");
             server.awaitLog(Pattern.compile("(?i)automatic saving is now disabled|saving is already turned off"),
                     Duration.ofMinutes(1));
-            // L5: poll level.dat while Paper saves: how long is it unarmed?
+            // L5: poll level.dat while Paper saves: how long is it unarmed? The poll may miss a window of milliseconds,
+            // so unarmedSeen is only recorded; that the save did rewrite the file is asserted.
+            Object before = version(world.resolve("level.dat"));
             long unarmedSince = -1;
             long longest = 0;
             int unarmedSeen = 0;
@@ -721,6 +727,7 @@ class LiveScenariosTest {
                     unarmedSince = -1;
                 }
             }
+            assertThat(version(world.resolve("level.dat"))).as("the save wrote level.dat").isNotEqualTo(before);
             assertThat(unarmedSince).as("still unarmed 5 s after save-all").isNegative();
             Live.note(paper.version(), scenario, "save-off + save-all flush: unarmed " + unarmedSeen
                     + " time(s), longest " + String.format(Locale.ROOT, "%.1f ms", longest / 1e6));
@@ -1265,10 +1272,8 @@ class LiveScenariosTest {
     @MethodSource("versions")
     void vanillaWorldConvertedByTheCliStartsWithStrata(Paper paper) throws Exception {
         String scenario = "vanillaConverted";
-        Path vanillaJar = PaperServer.cacheDir(paper.version(), paper.build()).resolve("cache/mojang_"
-                + paper.version() + ".jar");
-        assumeTrue(Files.isRegularFile(vanillaJar), "no vanilla server jar at " + vanillaJar);
         try (PaperServer server = paper.prepare(Live.fresh(paper.root().resolve("vanilla")))) {
+            Path vanillaJar = server.vanillaJar();
             Path vanillaRepo = Live.RUN.resolve("cache/vanilla").resolve(paper.version());
             Files.createDirectories(vanillaRepo);
             server.launch(List.of(Live.JAVA.toString(), "-Xmx2G", "-DbundlerRepoDir=" + vanillaRepo, "-jar",
@@ -1298,7 +1303,8 @@ class LiveScenariosTest {
             Live.note(paper.version(), scenario, "status\n" + status.text());
             assertThat(status.errors()).isZero();
             assertThat(server.stop()).isZero();
-            assertNoForbiddenLines(server, List.of());
+            assertThat(Live.grep(server.lines(), Live.NATIVE_ACCESS.pattern())).isEmpty();
+            assertNoForbiddenLines(server, List.of(), List.of(Live.NATIVE_ACCESS)); // the vanilla server's own
             assertThat(WorldGuard.isArmed(world)).isTrue();
             assertThat(Live.anvilFiles(world)).isEmpty();
             Live.CliResult cli = Live.cli(server.dir(), "verify", world.toString());
@@ -1509,6 +1515,98 @@ class LiveScenariosTest {
     }
 
     // =================================================================================================================
+    // Open items of stage 1: lz4 regions, the command's permission, a launcher without sun.java.command
+    // =================================================================================================================
+
+    /**
+     * A world that Paper stored with {@code region-file-compression=lz4}: LAZY mode reads every chunk of it (R3: Paper
+     * brings lz4-java, the plugin does not bundle it).
+     */
+    @Order(27)
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("versions")
+    void lz4RegionFilesAreRead(Paper paper) throws Exception {
+        String scenario = "lz4";
+        try (PaperServer server = paper.prepare(Live.fresh(paper.root().resolve("lz4")))) {
+            Path world = server.world();
+            server.property("region-file-compression", "lz4").strataConfig("worlds: [\"no-such-world\"]\n").start(true);
+            server.awaitStarted(START);
+            assertThat(Live.pregen(server, "world", 8, false, PREGEN).failed()).isZero();
+            Live.saveAllFlush(server);
+            assertThat(server.stop()).isZero();
+            Path region = Live.overworld(world, StorageType.CHUNK).resolve("r.0.0.mca");
+            assertThat(Live.compressionIds(region)).as("compression ids in " + region).containsExactly(4); // lz4
+            Map<String, byte[]> old = Live.readAllMca(world);
+
+            server.strataConfig("").start(true);
+            server.awaitStarted(START);
+            assertThat(Live.pregen(server, "world", 8, true, PREGEN).failed()).isZero();
+            Live.Status status = Live.status(server, "world");
+            Live.note(paper.version(), scenario, old.size() + " chunks in lz4 .mca files; status\n" + status.text());
+            assertThat(status.generated()).as("nothing was generated anew").isZero();
+            assertThat(status.read()).isGreaterThanOrEqualTo(square(8));
+            assertThat(status.errors()).isZero();
+            assertThat(server.stop()).isZero();
+            assertThat(Live.files(world, ".strata")).isNotEmpty();
+            assertNoForbiddenLines(server, List.of(STRATA_ERROR));
+        }
+    }
+
+    /**
+     * {@code /strata} is for operators ({@code strata.admin}, default op): the helper plugin runs
+     * {@code strata export} as a sender without operator rights (an armor stand; a player needs a client), then again
+     * after giving it the permission. Only the second one exports.
+     */
+    @Order(28)
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("versions")
+    void onlyOperatorsMayUseTheCommand(Paper paper) throws Exception {
+        try (PaperServer server = fromSnapshot(paper, "permission", AFTER_PREGEN)) {
+            HelperPlugin.build(PaperServer.cacheDir(paper.version(), paper.build()), server.dir().resolve("helper"),
+                    server.dir().resolve("plugins/strata-live-helper.jar"));
+            Path exported = server.world().resolve("strata/export");
+            server.jvmArgs("-Dstrata.live.exportAs=armor_stand").start(true);
+            server.awaitStarted(START);
+            server.awaitLog(Pattern.compile("dispatched without strata.admin"), Duration.ofMinutes(1));
+            server.awaitLog(Pattern.compile("dispatched with strata.admin"), Duration.ofMinutes(1));
+            List<String> lines = server.lines();
+            assertThat(Live.grep(lines, "after the command without strata.admin: exported=false")).hasSize(1);
+            long deadline = System.nanoTime() + Duration.ofMinutes(1).toNanos();
+            while (Live.files(exported, "r.0.0.mca").isEmpty()) {
+                assertThat(System.nanoTime()).as("the permitted export arrives").isLessThan(deadline);
+                PaperServer.sleep(100);
+            }
+            assertThat(server.stop()).isZero();
+            assertNoForbiddenLines(server, List.of(STRATA_ERROR));
+        }
+    }
+
+    /**
+     * A launcher that does not set {@code sun.java.command} (a JVM embedded in another program), played by a main class
+     * that clears it before it calls Paperclip: Strata cannot tell which world the server opens, so an armed world
+     * stays armed and Paper refuses it.
+     */
+    @Order(29)
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("versions")
+    void aLauncherWithoutTheCommandLineKeepsTheGuard(Paper paper) throws Exception {
+        try (PaperServer server = fromSnapshot(paper, "no-command-line", AFTER_PREGEN)) {
+            Map<String, String> hashes = Live.strataHashes(server.world());
+            server.launch(server.commandThroughMainClass(HelperPlugin.launcher(server.dir().resolve("launcher")),
+                    HelperPlugin.LAUNCHER)).start(true);
+            int code = server.awaitExit(EXIT);
+            List<String> lines = server.lines();
+            Live.note(paper.version(), "noCommandLine", "exit " + code + "; "
+                    + Live.first(lines, "Strata cannot tell").orElse("(no bootstrap line)"));
+            assertThat(Live.grep(lines, "\\[Strata\\] Strata cannot tell which world this server opens")).hasSize(1);
+            assertThat(Live.grep(lines, INCOMPATIBLE.pattern())).isNotEmpty();
+            assertThat(Live.grep(lines, PaperServer.DONE.pattern())).isEmpty();
+            assertThat(WorldGuard.isArmed(server.world())).isTrue();
+            assertThat(Live.strataHashes(server.world())).isEqualTo(hashes);
+        }
+    }
+
+    // =================================================================================================================
     // helpers
     // =================================================================================================================
 
@@ -1554,6 +1652,12 @@ class LiveScenariosTest {
             }
         }
         return -1;
+    }
+
+    /** Which version of a file lies at {@code file}: another one after every replacement (time and inode). */
+    static Object version(Path file) throws IOException {
+        var attributes = Files.readAttributes(file, java.nio.file.attribute.BasicFileAttributes.class);
+        return attributes.lastModifiedTime() + " " + attributes.fileKey();
     }
 
     static void awaitArmed(Path world, Duration timeout) throws IOException {
