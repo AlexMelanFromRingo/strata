@@ -850,13 +850,14 @@ class RegionContainerCrashTest {
     }
 
     /**
-     * Runs {@code writes} on {@code file} and leaves the file as a crash right after them would: every record written,
-     * but none of what {@code close()} adds (its checkpoint). Without a checkpoint covering them, the records are
-     * judged by the scan rules on the next open.
+     * Runs {@code writes} on {@code file} without sync and leaves the file as a crash right after them would: every
+     * record written, but none of what {@code close()} adds (its checkpoint). Without a checkpoint covering them, the
+     * records are judged by the scan rules on the next open; damage among them may be the crash's, since nothing says
+     * that they were forced ({@link ForcedAppendsTest} has the other case).
      */
     static void writeAndCrash(Path file, IoConsumer<RegionContainer> writes) throws IOException {
         Path image = file.resolveSibling(file.getFileName() + ".crash");
-        try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, NO_SYNC)) {
             writes.accept(region);
             Files.copy(file, image);
         }

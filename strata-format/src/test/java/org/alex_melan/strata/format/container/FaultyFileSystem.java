@@ -10,7 +10,9 @@ import java.nio.channels.WritableByteChannel;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.function.IntPredicate;
 
 /**
  * A {@link RegionContainer.ChannelFactory} for tests: its channels count the bytes they read, log every write and
@@ -24,10 +26,15 @@ import java.util.List;
  *       {@link java.nio.channels.ClosedByInterruptException} (what {@code Thread.interrupt()} does to a thread in
  *       the middle of file I/O). The wrapper channel itself stays open;
  *   <li>{@link #failNextWriteAt(long, int)}: the next write at exactly that file position writes that many bytes for
- *       real and then throws.
+ *       real and then throws;
+ *   <li>{@link #failForceAfter(int)}: a {@code force} throws (what an I/O error during fsync looks like).
  * </ul>
  *
  * Each fault fires once and disarms itself.
+ *
+ * <p>It also keeps a journal of what was done to a file since it was first opened here, from which
+ * {@link #powerLossImage} builds what a power loss may leave on the disk: everything before the last {@code force}, and
+ * any part of what came after it.
  */
 final class FaultyFileSystem implements RegionContainer.ChannelFactory {
 
@@ -39,7 +46,16 @@ final class FaultyFileSystem implements RegionContainer.ChannelFactory {
     private long failAt = -1;
     private int failAtBytes;
     private long bytesRead;
+    /** Forces that still succeed before one fails; negative when disarmed. */
+    private int forcesBeforeFailure = -1;
     private final List<String> events = new ArrayList<>();
+    private final List<Op> journal = new ArrayList<>();
+
+    /** Something done to the file: bytes written at a position, a new length ({@code data} null) or a {@code force}. */
+    private record Op(long position, byte[] data, long truncateTo) {
+
+        static final Op FORCE = new Op(-1, null, -1);
+    }
 
     /** Arms the fault: the next writes, on any channel of this factory, get {@code bytes} through and then fail. */
     synchronized void failNextWriteAfter(long bytes) {
@@ -60,6 +76,52 @@ final class FaultyFileSystem implements RegionContainer.ChannelFactory {
     synchronized void failNextWriteAt(long position, int bytes) {
         failAt = position;
         failAtBytes = bytes;
+    }
+
+    /** Arms the fault: after {@code successes} more forces, one throws without forcing anything. */
+    synchronized void failForceAfter(int successes) {
+        forcesBeforeFailure = successes;
+    }
+
+    /** How many operations the journal holds; see {@link #powerLossImage}. */
+    synchronized int journalSize() {
+        return journal.size();
+    }
+
+    /** How many of the first {@code upTo} operations are certainly on the disk: those before the last force. */
+    synchronized int durable(int upTo) {
+        for (int i = upTo - 1; i >= 0; i--) {
+            if (journal.get(i) == Op.FORCE) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * The file (the only one opened through this factory) as a power loss right after the first {@code upTo} operations
+     * of the journal may leave it: the operations before the last force are all there; of those after it, the ones
+     * {@code lost} accepts (called with their positions in the journal) are not, and of the last of them that is a
+     * write only the first {@code tornAt} bytes are (negative: all).
+     */
+    synchronized byte[] powerLossImage(int upTo, IntPredicate lost, int tornAt) {
+        int durable = durable(upTo);
+        byte[] file = new byte[0];
+        for (int i = 0; i < upTo; i++) {
+            Op op = journal.get(i);
+            if (op == Op.FORCE || i >= durable && lost.test(i)) {
+                continue;
+            }
+            byte[] data = op.data();
+            if (data == null) {
+                file = Arrays.copyOf(file, (int) op.truncateTo());
+                continue;
+            }
+            int length = i == upTo - 1 && tornAt >= 0 ? Math.min(tornAt, data.length) : data.length;
+            file = Arrays.copyOf(file, Math.max(file.length, (int) op.position() + length));
+            System.arraycopy(data, 0, file, (int) op.position(), length);
+        }
+        return file;
     }
 
     /** Bytes read through every channel of this factory so far. */
@@ -130,8 +192,34 @@ final class FaultyFileSystem implements RegionContainer.ChannelFactory {
         return n;
     }
 
+    private synchronized void beforeForce() throws IOException {
+        if (forcesBeforeFailure == 0) {
+            forcesBeforeFailure = -1;
+            events.add("failed force");
+            throw new IOException("injected force failure");
+        }
+        if (forcesBeforeFailure > 0) {
+            forcesBeforeFailure--;
+        }
+    }
+
     private synchronized void forced() {
         events.add("force");
+        journal.add(Op.FORCE);
+    }
+
+    /** Writes {@code src} at {@code position} for real and notes what got through in the journal. */
+    private synchronized int journaled(FileChannel ch, ByteBuffer src, long position) throws IOException {
+        ByteBuffer copy = src.duplicate();
+        int n = ch.write(src, position);
+        byte[] data = new byte[n];
+        copy.get(data);
+        journal.add(new Op(position, data, -1));
+        return n;
+    }
+
+    private synchronized void truncated(long size) {
+        journal.add(new Op(-1, null, size));
     }
 
     private final class FaultyChannel extends FileChannel {
@@ -149,7 +237,7 @@ final class FaultyFileSystem implements RegionContainer.ChannelFactory {
 
         @Override
         public int write(ByteBuffer src, long position) throws IOException {
-            return FaultyFileSystem.this.write(src, position, part -> delegate.write(part, position));
+            return FaultyFileSystem.this.write(src, position, part -> journaled(delegate, part, position));
         }
 
         @Override
@@ -196,14 +284,19 @@ final class FaultyFileSystem implements RegionContainer.ChannelFactory {
 
         @Override
         public FileChannel truncate(long size) throws IOException {
+            boolean shorter = size < delegate.size();
             delegate.truncate(size);
+            if (shorter) {
+                truncated(size);
+            }
             return this;
         }
 
         @Override
         public void force(boolean metaData) throws IOException {
-            forced();
+            beforeForce();
             delegate.force(metaData);
+            forced();
         }
 
         @Override

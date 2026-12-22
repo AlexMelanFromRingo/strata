@@ -71,16 +71,17 @@ final class Compactor {
      * Writes {@code sources}, in the given order, to a new file {@code tmp} (deleting a leftover one first), with a
      * checkpoint after them; forces and closes it. On any failure the copy is deleted.
      *
+     * @param appendsForced the header flag of the copy: whether the session that goes on writing to it forces every
+     *     append
      * @throws DamagedRecord if a source record fails its checks
      */
     static Copy write(ChannelFactory channels, Path tmp, FileChannel src, long srcNonce, int regionX, int regionZ,
-            List<Source> sources) throws IOException {
+            boolean appendsForced, List<Source> sources) throws IOException {
         Files.deleteIfExists(tmp);
         FileChannel out = null;
         long nonce = newNonce(srcNonce);
         try {
             out = channels.open(tmp, CREATE_NEW, READ, WRITE);
-            writeFully(out, RecordCodec.encodeFileHeader(regionX, regionZ, 0, nonce), 0);
             ChunkEntry[] entries = new ChunkEntry[CHUNKS];
             int[] bodyCrcs = new int[CHUNKS];
             byte[] buffer = new byte[RecordIo.BUFFER_BYTES];
@@ -96,7 +97,8 @@ final class Compactor {
             byte[] header = CheckpointCodec.recordHeader(body, nonce);
             writeFully(out, header, pos);
             writeFully(out, body, pos + RECORD_HEADER_BYTES);
-            writeFully(out, RecordCodec.encodeFileHeader(regionX, regionZ, pos, nonce), 0);
+            // Written once, last: until the rename nobody but this method ever looks at the copy.
+            writeFully(out, RecordCodec.encodeFileHeader(regionX, regionZ, pos, nonce, appendsForced), 0);
             CheckpointCodec.Table table = CheckpointCodec.decode(Objects.requireNonNull(
                     RecordCodec.decodeRecordHeader(header, nonce), "own header is valid"), body, pos);
             out.force(true);

@@ -53,6 +53,13 @@ import org.jspecify.annotations.Nullable;
  * new file (with its nonce) and its directory entry are forced to disk at once, with or without {@code sync}
  * (ruling R37): every later record depends on the nonce.
  *
+ * <p>The file header carries a flag: "every record appended since the checkpoint this header points to was forced to
+ * disk before the next one". It tells crash damage from bit rot (see "Recovery on open"). It is set when a session with
+ * {@code sync} creates the file, checkpoints it or compacts it, that is, at the moments when everything in the file is
+ * on disk and everything later will be; opening a file with {@code sync} does not set it, since records after the
+ * checkpoint may stem from a session without. A session without {@code sync} rewrites and forces the header without the
+ * flag before its first unforced append.
+ *
  * <h2>Checkpoints</h2>
  *
  * <p>A CHECKPOINT record holds a copy of the whole chunk table, and the 64-byte file header points to the latest one,
@@ -68,7 +75,8 @@ import org.jspecify.annotations.Nullable;
  *       through it to records, that a crash could still lose, or those slots would read as corrupt instead of rolling
  *       back. This costs one force per {@code checkpointEvery} appends;
  *   <li>rewrite the file header in place with the new {@code checkpointOffset};
- *   <li>force again if {@code sync} ({@link #flush} and {@link #close} force in any case).
+ *   <li>force again if {@code sync} ({@link #flush} and {@link #close} force in any case), or if the header until now
+ *       had the flag above and the new one does not.
  * </ol>
  *
  * <p>A crash at any point leaves the header pointing to the previous checkpoint (the new one is stepped over by the
@@ -91,10 +99,10 @@ import org.jspecify.annotations.Nullable;
  *       {@link #open}, and the next write or {@link #flush} writes a fresh header with them. Otherwise {@link #open}
  *       throws "corrupt header" and leaves the file untouched.
  *   <li><b>Checksum matches</b>: the magic must be right, the format version one this build reads (a newer one is
- *       rejected as "unsupported format version"), the flags 0 and the region coordinates this container's. Then, if
- *       {@code checkpointOffset} points to a valid CHECKPOINT record (complete, both checksums matching, a table that
- *       decodes and refers only to records before it), the chunk table is taken from it and only the records after it
- *       are scanned. Otherwise every record is scanned from offset 64, as if there were no checkpoint.
+ *       rejected as "unsupported format version"), no unknown flag set and the region coordinates this container's.
+ *       Then, if {@code checkpointOffset} points to a valid CHECKPOINT record (complete, both checksums matching, a
+ *       table that decodes and refers only to records before it), the chunk table is taken from it and only the records
+ *       after it are scanned. Otherwise every record is scanned from offset 64, as if there were no checkpoint.
  * </ul>
  *
  * <p>Records are scanned by the rules of controller rulings R6 and R23. A record header is <em>valid</em> if all 32
@@ -103,19 +111,20 @@ import org.jspecify.annotations.Nullable;
  * entirely in the file and the body matches {@code bodyCrc}.
  *
  * <p>Where damage lies decides what it is. Everything before the checkpoint the file header points to was forced to
- * disk before the header pointed to it, so damage there is <em>bit rot</em>. Everything after it (the whole file when
- * the header points to no checkpoint, or its checksum fails so that the checkpoint is unknown) was appended since, and
- * without {@code sync} a power loss may leave it with holes anywhere, in any order (page-cache writeback is not
- * ordered): damage there is <em>crash damage</em> (ruling R23, in any sync mode). Only a header whose checkpoint is
- * unusable makes the scan cover records before the checkpoint. At position {@code p}, with
- * {@code next = p + 32 + bodyLength}:
+ * disk before the header pointed to it, so damage there is <em>bit rot</em>. What was appended after it (the whole file
+ * when the header points to no checkpoint, or its checksum fails so that neither the checkpoint nor the flag is known)
+ * depends on the header flag "appends forced". With it, each of those records was on disk before the next one was
+ * begun: a crash can have interrupted only the last append, and damage in front of an intact record is bit rot too.
+ * Without it, a power loss may leave holes anywhere, in any order (page-cache writeback is not ordered): damage there
+ * is <em>crash damage</em> (ruling R23). At position {@code p}, with {@code next = p + 32 + bodyLength}:
  *
  * <ol>
  *   <li>{@code p} is the end of the file: the scan is complete.
  *   <li><b>(a)</b> The header is not valid. Its length and slot cannot be trusted, so nothing after {@code p} can be
  *       located directly. If no intact record starts at any byte after {@code p}, {@code p} starts the <em>tail</em>.
  *       Otherwise, for bit rot, the bytes at {@code p} are corruption in front of real data, and cutting them off would
- *       lose chunks: {@link #open} throws {@link StrataFormatException} and leaves the file untouched. For crash
+ *       lose chunks: {@link #open} throws {@link StrataFormatException} and leaves the file untouched ({@code
+ *       strata-cli salvage} rescues the intact records of such a file). For crash
  *       damage the scan <em>resynchronises</em> at the next intact record and goes on there: the bytes in between are
  *       skipped. A hole may show stale disk blocks; a record image of another file (another region, or this region's
  *       file before a compaction, which writes a new file) is never intact here, since both record checksums are
@@ -127,13 +136,14 @@ import org.jspecify.annotations.Nullable;
  *       unknown is applied as a corrupted entry. CHECKPOINT records are stepped over.
  *   <li><b>(c)</b> The header is valid and the body complete, but the body checksum fails. The record is
  *       <em>pending</em> and the scan goes on at {@code next}, so that runs of such records can be judged together.
- *       If the scan instead ends (end of file, rule (a) or rule (b)) while records are pending, the tail starts at the
- *       first pending record. After a crash the trailing blocks of an unsynced burst can read back as zeros: the
- *       unacknowledged writes are lost and their slots roll back. If a later record is intact, every pending record
- *       before it is damage in the middle: crash damage is skipped; bit rot is a <em>corrupt record in the
- *       middle</em>, which becomes the latest record of its trusted slot, marked {@link ChunkEntry#corrupted()
- *       corrupted}: {@link #read} throws for that slot (never falling back to an older version, never reporting "no
- *       chunk") until a later write or delete replaces it.
+ *       If a later record is intact, every pending record before it is damage in the middle: crash damage is skipped;
+ *       bit rot is a <em>corrupt record in the middle</em>, which becomes the latest record of its trusted slot, marked
+ *       {@link ChunkEntry#corrupted() corrupted}: {@link #read} throws for that slot (never falling back to an older
+ *       version, never reporting "no chunk") until a later write or delete replaces it. If the scan instead ends (end
+ *       of file, rule (a) or rule (b)) while records are pending, the tail starts at the first pending record that may
+ *       be crash damage: after a crash the trailing blocks of an unsynced burst can read back as zeros, the
+ *       unacknowledged writes are lost and their slots roll back. Where every record was forced, only the last append
+ *       can be torn: the pending records before it are corrupt.
  * </ol>
  *
  * <p>The tail is ignored, so each slot it touched keeps its previous version (or has no chunk, if the tail held its
@@ -146,15 +156,13 @@ import org.jspecify.annotations.Nullable;
  *
  * <ul>
  *   <li>Damage to the last record of the file looks exactly like a torn append, so that slot rolls back.
- *   <li>Bit rot of a record written after the last checkpoint looks exactly like crash damage, so that slot rolls back
- *       (logged) instead of reading as corrupt. Rollback still beats regeneration, which is what Paper does with a
- *       chunk whose read fails.
- *   <li>Double fault: bit rot in the body of an acknowledged record followed only by damaged or torn records (for
- *       example a torn later append) also rolls that slot back, to its previous version or to no chunk. Throwing
- *       instead would not protect the data: Paper regenerates a chunk whose read fails, and this pattern is also what
- *       an ordinary crash during an unsynced burst leaves behind.
- *   <li>Bit rot of a header before the checkpoint, in a file whose checkpoint is unusable, makes the region refuse to
- *       open until it is repaired (restored from a backup), rather than skipping or misattributing records.
+ *   <li>Without {@code sync}, bit rot of a record written after the last checkpoint looks exactly like crash damage, so
+ *       that slot rolls back (logged) instead of reading as corrupt. Rollback still beats regeneration, which is what
+ *       Paper does with a chunk whose read fails. The same goes for bit rot in the body of such a record followed only
+ *       by damaged or torn ones.
+ *   <li>Bit rot of a record header that the scan meets among records known to be forced makes the region refuse to open
+ *       until it is repaired ({@code strata-cli salvage}, or a backup), rather than skipping or misattributing records:
+ *       whose chunk it was cannot be told.
  *   <li>A file whose header checksum fails is attributed to the coordinates it was opened with.
  * </ul>
  *
@@ -172,8 +180,8 @@ import org.jspecify.annotations.Nullable;
  * CLI, and may look at a region that a server has open. It opens the channel with {@code READ} alone, so the file
  * cannot be written even by mistake, and it works on read-only media and without write permission. It does not delete
  * a {@code .compact.tmp} file (a running compaction needs it), and {@link #close} writes no checkpoint or header. The
- * recovery rules above apply unchanged to what is readable, but only in memory: a torn tail is ignored, not cut off, and
- * a header that fails its checksum is not rewritten. Everything that would write throws
+ * recovery rules above apply unchanged to what is readable, but only in memory: a torn tail is ignored, not cut off,
+ * and a header that fails its checksum is not rewritten. Everything that would write throws
  * {@link IllegalStateException}.
  *
  * <h2>Compaction</h2>
@@ -255,6 +263,13 @@ public final class RegionContainer implements AutoCloseable {
     private boolean modified;
     /** The header on disk failed its checksum or may be torn: the next append or flush rewrites it. */
     private boolean headerStale;
+    /**
+     * Every record appended since the checkpoint the header points to (or since the file was created) was forced to
+     * disk before the next one: what the header flag says. False if that is not known.
+     */
+    private boolean appendsForced;
+    /** The header on disk may carry that flag: an unforced append must wait until a header without it is forced. */
+    private boolean flagOnDisk;
     private boolean closed;
     /** What recovery on open skipped as crash damage; see {@link #skippedDamage}. */
     private final List<SkippedDamage> skipped = new ArrayList<>();
@@ -521,14 +536,18 @@ public final class RegionContainer implements AutoCloseable {
                     + header.regionZ() + "), expected (" + regionX + ", " + regionZ + ")");
         }
         nonce = header.nonce();
+        appendsForced = header.appendsForced();
+        flagOnDisk = appendsForced;
         long pointer = header.checkpointOffset();
         if (pointer != 0 && loadCheckpoint(ch, pointer, size)) {
             long start = checkpointOffset + checkpointBytes;
-            scan(ch, start, size, start); // everything after the checkpoint may hold crash damage (R23)
+            // What was appended after the checkpoint may hold crash damage (R23), unless each append was forced.
+            scan(ch, start, size, appendsForced ? Long.MAX_VALUE : start);
         } else {
             // No checkpoint: the whole file was written since. An unusable one: what lies before it was forced to
             // disk before the header pointed to it, so damage there is bit rot; what starts after it may be a crash's.
-            long crashFrom = pointer <= 0 ? FILE_HEADER_BYTES : pointer >= size ? Long.MAX_VALUE : pointer + 1;
+            long crashFrom = appendsForced || pointer >= size ? Long.MAX_VALUE
+                    : pointer <= 0 ? FILE_HEADER_BYTES : pointer + 1;
             scan(ch, FILE_HEADER_BYTES, size, crashFrom);
         }
     }
@@ -538,9 +557,12 @@ public final class RegionContainer implements AutoCloseable {
         byte[] existing = new byte[size];
         readFully(ch, existing, 0);
         // The nonce (bytes 28..36) is random and the checksum (60..64) depends on it: only the rest can be compared.
-        byte[] expected = RecordCodec.encodeFileHeader(regionX, regionZ, 0, 1);
         int fixed = Math.min(size, 28);
-        boolean prefix = Arrays.equals(existing, 0, fixed, expected, 0, fixed);
+        boolean prefix = false;
+        for (boolean forced : new boolean[] {false, true}) {
+            byte[] expected = RecordCodec.encodeFileHeader(regionX, regionZ, 0, 1, forced);
+            prefix |= Arrays.equals(existing, 0, fixed, expected, 0, fixed);
+        }
         for (int i = 36; i < Math.min(size, 60) && prefix; i++) {
             prefix = existing[i] == 0;
         }
@@ -764,9 +786,10 @@ public final class RegionContainer implements AutoCloseable {
         }
         byte[] body = CheckpointCodec.encode(entries, bodyCrcs, garbageAfter);
         byte[] header = CheckpointCodec.recordHeader(body, nonce);
-        long offset = append(header, body, true); // forced even without sync
+        long offset = append(header, body, true); // forced even without sync, and everything before it with it
         long bytes = header.length + body.length;
         garbage += bytes; // nothing points to it until the header does
+        appendsForced = options.sync(); // nothing was appended after it yet; this session forces what will be, or not
         writeFileHeader(offset);
         garbage = garbageAfter;
         checkpointOffset = offset;
@@ -779,9 +802,12 @@ public final class RegionContainer implements AutoCloseable {
     private void writeFileHeader(long checkpoint) throws IOException {
         FileChannel ch = Objects.requireNonNull(channel, "the file exists");
         headerStale = true; // until the rewrite has completed, the header on disk may be torn
-        writeFully(ch, RecordCodec.encodeFileHeader(regionX, regionZ, checkpoint, nonce), 0);
-        if (options.sync()) {
+        boolean clearsFlag = flagOnDisk && !appendsForced;
+        flagOnDisk |= appendsForced;
+        writeFully(ch, RecordCodec.encodeFileHeader(regionX, regionZ, checkpoint, nonce, appendsForced), 0);
+        if (options.sync() || clearsFlag) {
             ch.force(false);
+            flagOnDisk = appendsForced;
         } else {
             unsynced = true;
         }
@@ -793,6 +819,7 @@ public final class RegionContainer implements AutoCloseable {
      * only if everything succeeded.
      */
     private long append(byte[] header, byte[] body, boolean force) throws IOException {
+        appendsForced &= force || options.sync(); // the header must stop saying so before an unforced append
         FileChannel ch = writableChannel();
         long offset = end;
         try {
@@ -832,14 +859,17 @@ public final class RegionContainer implements AutoCloseable {
                 // forced at once whatever sync says (R37): without it, a power loss before the first checkpoint could
                 // lose the header (and so the nonce) while later records reached the disk, and no record could be
                 // verified. One fsync (and one of the directory) per new region file.
-                writeFully(ch, RecordCodec.encodeFileHeader(regionX, regionZ, 0, nonceForAppend()), 0);
+                appendsForced = options.sync();
+                flagOnDisk |= appendsForced;
+                writeFully(ch, RecordCodec.encodeFileHeader(regionX, regionZ, 0, nonceForAppend(), appendsForced), 0);
                 ch.force(true);
+                flagOnDisk = appendsForced;
                 if (created) {
                     RecordIo.syncDirectory(file);
                 }
                 end = FILE_HEADER_BYTES;
                 headerStale = false;
-            } else if (headerStale) {
+            } else if (headerStale || flagOnDisk && !appendsForced) {
                 writeFileHeader(checkpointOffset); // that checkpoint, if any, is valid and on disk
             }
         } catch (Throwable t) {
@@ -877,7 +907,7 @@ public final class RegionContainer implements AutoCloseable {
         Path tmp = compactTmp(file);
         Compactor.Copy copy;
         try {
-            copy = Compactor.write(channels, tmp, src, nonce, regionX, regionZ, sources);
+            copy = Compactor.write(channels, tmp, src, nonce, regionX, regionZ, options.sync(), sources);
         } catch (Compactor.DamagedRecord d) {
             throw new StrataFormatException(markCorrupt(d.index(), d.damage()).getMessage()
                     + "; compaction stopped, the region file was not changed", d);
@@ -896,6 +926,8 @@ public final class RegionContainer implements AutoCloseable {
         sinceCheckpoint = 0;
         modified = false;
         headerStale = false;
+        appendsForced = options.sync();
+        flagOnDisk = appendsForced;
         tailPending = false;
         unsynced = false; // the copy was forced before the rename
         RecordIo.syncDirectory(file);
@@ -929,6 +961,8 @@ public final class RegionContainer implements AutoCloseable {
         sinceCheckpoint = 0;
         modified = false;
         headerStale = false;
+        appendsForced = false;
+        flagOnDisk = false;
         tailPending = false;
         unsynced = false;
     }
