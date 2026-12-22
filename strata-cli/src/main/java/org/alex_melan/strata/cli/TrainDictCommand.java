@@ -148,12 +148,19 @@ final class TrainDictCommand extends WorldCommand {
                     + " chunks sampled)");
             return;
         }
-        ctx.dictionaries().install(type, dictionary, setDefault);
+        // A dictionary that saw only a part of the world may fit the rest badly: every new chunk would pay for that.
+        boolean asDefault = setDefault && !ctx.reporter().hasErrors();
+        ctx.dictionaries().install(type, dictionary, asDefault);
 
         String id = String.format(Locale.ROOT, "%08x", dictionary.id());
         ctx.out().println("Trained dictionary " + id + " (" + Text.count(dictionary.bytes().length) + " bytes) for "
                 + type.dirName() + " data from " + Text.count(samples.size()) + " chunks (" + Text.size(bytes) + ").");
         ctx.out().println("Stored as strata/dicts/" + type.dirName() + "-" + id + ".zdict");
+        if (setDefault && !asDefault) {
+            ctx.reporter().error("the dictionary was not made the default, because some regions could not be read (see"
+                    + " above); repair or move them away and run the command again");
+            return;
+        }
         ctx.out().println(setDefault
                 ? "It is now the default for " + type.dirName() + " data: convert and the plugin use it for new chunks."
                 : "It is not the default yet: run again with --set-default to make it so.");

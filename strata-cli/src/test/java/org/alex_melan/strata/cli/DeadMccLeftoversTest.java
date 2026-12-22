@@ -5,6 +5,7 @@ import static org.alex_melan.strata.cli.ConvertExportTest.REGION;
 import static org.alex_melan.strata.cli.ConvertExportTest.file;
 import static org.alex_melan.strata.cli.ConvertExportTest.glob;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assumptions.assumeThat;
 
 import java.io.IOException;
@@ -370,7 +371,8 @@ class DeadMccLeftoversTest {
         Path leftover = mccOf(w, 0, 0, OVERSIZED);
         windowB(this, w);
 
-        int exit = runWith(cli -> ((ConvertCommand) cli.getSubcommands().get("convert").getCommand()).deleter = FAILS,
+        int exit = runWith(cli -> ((ConvertCommand) cli.getSubcommands().get("convert").getCommand()).deleter =
+                file -> file.toString().endsWith(".mcc") ? FAILS.delete(file) : Files.deleteIfExists(file),
                 "convert", w.toString());
 
         assertThat(exit).isEqualTo(1);
@@ -651,6 +653,9 @@ class DeadMccLeftoversTest {
         assumeThat(file.getFileSystem().supportedFileAttributeViews()).contains("posix");
         Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("r--r--r--"));
         assumeThat(Files.isWritable(file)).as("running as root, permissions do not apply").isFalse();
-        Disk.force(file); // opened for writing where that is allowed (Windows needs it), else for reading
+        Disk.force(file, true); // opened for writing where that is allowed, else for reading
+        // Windows flushes nothing through a read-only handle, and Java reports success: that must not pass for a sync.
+        assertThatThrownBy(() -> Disk.force(file, false)).isInstanceOf(IOException.class)
+                .hasMessageContaining("cannot be opened for writing");
     }
 }

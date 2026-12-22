@@ -686,7 +686,7 @@ class DictionaryStoreTest {
                 .hasMessageContaining(Integer.toHexString(dict.id()));
     }
 
-    // ---- threads -----------------------------------------------------------------------------------------------------
+    // ---- threads ---------------------------------------------------------------------------------------------------
 
     @Test
     void resolveCachesAndSharesOneInstancePerId(@TempDir Path world) throws Exception {
@@ -730,7 +730,7 @@ class DictionaryStoreTest {
         }
     }
 
-    // ---- helpers -----------------------------------------------------------------------------------------------------
+    // ---- helpers ---------------------------------------------------------------------------------------------------
 
     private static Path dictDir(Path world) {
         return world.resolve("strata").resolve("dicts");

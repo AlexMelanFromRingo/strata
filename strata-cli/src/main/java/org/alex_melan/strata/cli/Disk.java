@@ -4,14 +4,18 @@ import static java.nio.file.StandardOpenOption.READ;
 import static java.nio.file.StandardOpenOption.WRITE;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.FileSystemException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
 import java.util.stream.Stream;
 import org.jspecify.annotations.Nullable;
 
@@ -20,29 +24,33 @@ final class Disk {
 
     private Disk() {}
 
-    /** Makes a rename or a new file in {@code dir} durable. Best effort: not every platform can open a folder. */
-    static void syncDirectory(Path dir) {
-        try (FileChannel channel = FileChannel.open(dir, READ)) {
-            channel.force(true);
-        } catch (IOException | UnsupportedOperationException e) {
-            // not supported here; the file data itself was forced before the rename
-        }
-    }
+    private static final boolean WINDOWS =
+            System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows");
 
     /** Forces the data of a file that someone else wrote (and may not have forced) to disk. */
     static void force(Path file) throws IOException {
-        // Opened for writing where that is allowed: on Windows FlushFileBuffers needs a handle with write access and
-        // does nothing for a read-only one. A file that cannot be written is forced through a read-only channel.
-        try (FileChannel channel = open(file)) {
-            channel.force(true);
-        }
+        force(file, !WINDOWS);
     }
 
-    private static FileChannel open(Path file) throws IOException {
+    /**
+     * Forces a file through a channel with write access, or, if it cannot be written, through a read-only one.
+     *
+     * @param readOnlyForces whether the system flushes a file through a read-only handle. Windows does not, and Java
+     *     does not say so: there a file that cannot be written is an error, because what it replaces must not go
+     */
+    static void force(Path file, boolean readOnlyForces) throws IOException {
+        FileChannel opened;
         try {
-            return FileChannel.open(file, READ, WRITE);
+            opened = FileChannel.open(file, READ, WRITE);
         } catch (FileSystemException e) {
-            return FileChannel.open(file, READ);
+            if (!readOnlyForces) {
+                throw new IOException(file.getFileName() + " cannot be opened for writing (" + Text.message(e)
+                        + "), which Windows needs to force it to disk", e);
+            }
+            opened = FileChannel.open(file, READ);
+        }
+        try (FileChannel channel = opened) {
+            channel.force(true);
         }
     }
 
@@ -52,7 +60,7 @@ final class Disk {
         boolean delete(Path file) throws IOException;
     }
 
-    /** What forces a file to disk; a test seam of the commands. */
+    /** What forces a file or a folder to disk; a test seam of the commands. */
     @FunctionalInterface
     interface FileSync {
         void force(Path file) throws IOException;
@@ -78,18 +86,20 @@ final class Disk {
         }
     }
 
-    /** Deletes a folder with everything in it; a failure to delete is attached to {@code primary}. */
-    static void deleteTreeQuietly(Path folder, Throwable primary) {
-        if (!Files.isDirectory(folder)) {
-            deleteQuietly(folder, primary);
+    /** Deletes a file, or a folder with everything in it (links are not followed), if it exists. */
+    static void deleteTree(Path path) throws IOException {
+        if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+            Files.deleteIfExists(path);
             return;
         }
-        try (Stream<Path> walk = Files.walk(folder)) {
-            for (Path path : walk.sorted(Comparator.reverseOrder()).toList()) {
-                deleteQuietly(path, primary);
-            }
-        } catch (IOException e) {
-            primary.addSuppressed(e);
+        List<Path> tree;
+        try (Stream<Path> walk = Files.walk(path)) {
+            tree = walk.sorted(Comparator.reverseOrder()).toList();
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
+        }
+        for (Path part : tree) {
+            Files.deleteIfExists(part);
         }
     }
 

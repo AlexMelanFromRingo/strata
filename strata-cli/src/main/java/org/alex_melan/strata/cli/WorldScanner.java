@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.regex.Pattern;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.anvil.RegionCoords;
 import org.alex_melan.strata.format.anvil.RegionFileNames;
@@ -156,6 +157,28 @@ final class WorldScanner {
     private static boolean isNoRegionData(Path file) {
         String name = String.valueOf(file.getFileName());
         return !name.endsWith(".mca") && !name.endsWith(".mcc") && !name.endsWith(".strata");
+    }
+
+    private static final Pattern TEMPORARY =
+            Pattern.compile("r\\.-?\\d+\\.-?\\d+\\.(strata(\\.compact|\\.salvage)?|export)\\.tmp");
+
+    /**
+     * What an interrupted convert, export, salvage or compaction leaves in the folder. None of it is ever read: each
+     * is renamed (or its files are moved) into place once it is complete.
+     */
+    static List<Path> temporaryFiles(StorageDir storage) throws IOException {
+        List<Path> files = new ArrayList<>();
+        try (DirectoryStream<Path> children = Files.newDirectoryStream(storage.dir(), "r.*.tmp")) {
+            for (Path child : children) {
+                if (TEMPORARY.matcher(String.valueOf(child.getFileName())).matches()) {
+                    files.add(child);
+                }
+            }
+        } catch (DirectoryIteratorException e) {
+            throw e.getCause();
+        }
+        files.sort(null);
+        return files;
     }
 
     /** The regions that have an {@code .mca} and/or a {@code .strata} file in the folder, ordered by x, then z. */

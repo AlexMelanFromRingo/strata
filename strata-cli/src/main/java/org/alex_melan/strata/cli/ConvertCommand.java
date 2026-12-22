@@ -1,7 +1,6 @@
 package org.alex_melan.strata.cli;
 
 import java.io.IOException;
-import java.io.PrintWriter;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -15,6 +14,7 @@ import org.alex_melan.strata.cli.MergedRegion.Chunk;
 import org.alex_melan.strata.cli.MergedRegion.ChunkProblem;
 import org.alex_melan.strata.cli.WorldScanner.RegionFiles;
 import org.alex_melan.strata.cli.WorldScanner.StorageDir;
+import org.alex_melan.strata.format.FolderSync;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.codec.ChunkCodec;
 import org.alex_melan.strata.format.codec.CodecId;
@@ -52,15 +52,17 @@ import picocli.CommandLine.ParameterException;
  *   <li>The temporary file is closed (forced to disk), opened again with new readers and compared with the merged
  *       region it was made from: the same slots, byte-identical chunks, the same timestamps.
  *   <li>{@code ATOMIC_MOVE} it over the {@code .strata} (if the old one is still as it was) and sync the folder.
- *   <li>Only then delete the {@code .mca} and its {@code .mcc} files (not with {@code --keep-original}), and only if
- *       they are still as they were when the region was read.
+ *   <li>Only then delete the {@code .mca} and after it its {@code .mcc} files (not with {@code --keep-original}), and
+ *       only if they are still as they were when the region was read. Each deletion is forced to disk before the next
+ *       kind of file goes.
  * </ol>
  *
  * <p>Any failure before step 4 deletes the temporary file and touches nothing else; after step 4 the {@code .mca}
- * is the only thing that may remain, and the next run finishes the job. A {@code .strata} record that is corrupted or
+ * and {@code .mcc} files may remain, and the next run finishes the job. A {@code .strata} record that is corrupted or
  * does not decode, or an {@code .mca} chunk that cannot be read (covered by a record or not), is reported and the
  * region is left as it is. An {@code .mca} whose header lists no chunks is removed only if the file is empty
- * ({@link McaSafety}).
+ * ({@link McaSafety}); otherwise it is an error, with {@code --keep-original}, too, because none of its chunks can be
+ * converted.
  *
  * <p>The {@code .mcc} files of the region are sorted ({@link MergedRegion.MccKind}): the ones that the header lists as
  * external go with the {@code .mca}, dead data (the header lists the slot as internal, or a record or tombstone of
@@ -69,7 +71,8 @@ import picocli.CommandLine.ParameterException;
  * copy of a chunk whose header entry was damaged, so the region is reported and every file kept (not checked, but
  * warned about, with {@code --keep-original}, which deletes nothing). A region that only has a {@code .strata} but
  * still {@code .mcc} files (a convert that crashed between the two deletions) is cleaned the same way. A
- * {@code .strata} that already covers every chunk of the {@code .mca} is forced to disk before the {@code .mca} goes.
+ * {@code .strata} that already covers every chunk of the {@code .mca}, and its entry in the folder, are forced to disk
+ * before the {@code .mca} goes.
  *
  * <p>With {@code --quarantine-unreadable} (ruling R28), an {@code .mca} whose only problems are chunks that the
  * {@code .strata} covers (a record or a tombstone: no server reads them), or whose header is cut short while the region
@@ -121,7 +124,10 @@ final class ConvertCommand extends WorldCommand {
     /** For tests: how the {@code .strata} that replaces an {@code .mca} is forced to disk before that goes. */
     Disk.FileSync sync = Disk::force;
 
-    /** For tests: how an {@code .mcc} file that nothing needs any more is deleted. */
+    /** For tests: how new and deleted files of a folder are forced to disk. */
+    Disk.FileSync folderSync = FolderSync::force;
+
+    /** For tests: how an original that nothing needs any more is deleted. */
     Disk.Deleter deleter = Files::deleteIfExists;
 
     /** For tests: called with the {@code .mca} right after it was deleted and before its {@code .mcc} files go. */
@@ -134,6 +140,7 @@ final class ConvertCommand extends WorldCommand {
     private int alreadyConverted;
     private int emptyFiles;
     private int failed;
+    private int originalsLeft;
     private long chunks;
     private long mcaBytes;
     private long strataBytes;
@@ -148,6 +155,7 @@ final class ConvertCommand extends WorldCommand {
     @Override
     void run(WorldContext ctx) {
         quarantine = new McaQuarantine(ctx, "convert");
+        ctx.removeTemporaryFiles();
         List<RegionFiles> regions = new ArrayList<>();
         for (StorageDir storage : ctx.storageDirs()) {
             try {
@@ -164,7 +172,7 @@ final class ConvertCommand extends WorldCommand {
         for (RegionFiles region : regions) {
             convertRegion(ctx, region);
         }
-        printSummary(ctx.out());
+        printSummary(ctx);
         WorldProtection.settle(ctx);
     }
 
@@ -215,7 +223,9 @@ final class ConvertCommand extends WorldCommand {
                 throw new RegionFailure(problems);
             }
             alreadyConverted++;
-            McaSafety.removeLeftovers(ctx, mccFiles, Set.of(), deleter);
+            if (!McaSafety.removeLeftovers(ctx, mccFiles, Set.of(), false, deleter, folderSync)) {
+                originalsLeft++;
+            }
         }
     }
 
@@ -226,7 +236,7 @@ final class ConvertCommand extends WorldCommand {
         Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
         FileStates before = FileStates.of(mca, ctx.externalFiles(mca));
         String strataBefore = strata == null ? null : Disk.stamp(strata);
-        Files.deleteIfExists(tmp); // left by a run that crashed; nothing else ever writes this name
+        Files.deleteIfExists(tmp); // left by a run that crashed, or by the first attempt at this region
 
         if (McaQuarantine.truncatedWithoutMcc(mca, before)) {
             // Nothing in it can be read: with --quarantine-unreadable it is kept in the quarantine and removed.
@@ -240,6 +250,7 @@ final class ConvertCommand extends WorldCommand {
             if (!keepOriginal) {
                 if (strata != null) {
                     sync.force(strata);
+                    folderSync.force(region.storage().dir());
                 }
                 deleteOriginals(ctx, mca, before, new MergedRegion.MccFiles(List.of(), true), true);
             }
@@ -278,6 +289,7 @@ final class ConvertCommand extends WorldCommand {
                         // The records that replace the .mca may have been written by a plugin that did not force
                         // them: they are on disk before the original goes.
                         sync.force(strata);
+                        folderSync.force(region.storage().dir());
                     }
                 } else {
                     ZstdDictionary dictionary = dictionaryFor(ctx, region.storage().type());
@@ -307,7 +319,7 @@ final class ConvertCommand extends WorldCommand {
                             + " server running on this world?); nothing was replaced");
                 }
                 Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
-                Disk.syncDirectory(target.toAbsolutePath().getParent());
+                folderSync.force(region.storage().dir());
             } catch (Throwable t) {
                 Disk.deleteQuietly(tmp, t);
                 throw t;
@@ -361,10 +373,10 @@ final class ConvertCommand extends WorldCommand {
     }
 
     /**
-     * Writes the merged region into {@code tmp} and closes it (forced to disk): the live records of the old
-     * {@code .strata} as they are, the chunks only the {@code .mca} has encoded, and a tombstone for every deleted
-     * chunk that the {@code .mca} still has. Every chunk of the {@code .mca}, covered or not, is read, so that nothing
-     * unreadable is thrown away with it.
+     * Writes the merged region into {@code tmp} and closes it (forced to disk): the live records of the old {@code
+     * .strata} as they are, the chunks only the {@code .mca} has encoded, and a tombstone for every deleted chunk that
+     * the {@code .mca} still has or that has an {@code .mcc} file. Every chunk of the {@code .mca}, covered or not, is
+     * read, so that nothing unreadable is thrown away with it.
      *
      * @param notes receives a line for each covered {@code .mca} chunk that cannot be read (no server reads it)
      * @return the number of chunks of the merged region
@@ -451,22 +463,30 @@ final class ConvertCommand extends WorldCommand {
      */
     private void deleteOriginals(WorldContext ctx, Path mca, FileStates before, MergedRegion.MccFiles mccFiles,
             boolean quarantined) {
+        boolean deleted = false;
         try {
             before.requireUnchanged();
             if (!mccFiles.determined() && !quarantined) {
                 throw new IOException("which .mcc files belong to " + mca.getFileName() + " could not be told ("
                         + McaQuarantine.HINT + ")");
             }
-            Files.delete(mca);
+            deleter.delete(mca);
+            deleted = true;
             afterMcaDeleted.accept(mca);
-            McaSafety.removeLeftovers(ctx, mccFiles, Set.of(), deleter, quarantined);
+            folderSync.force(mca.toAbsolutePath().getParent());
+            if (!McaSafety.removeLeftovers(ctx, mccFiles, Set.of(), quarantined, deleter, folderSync)) {
+                originalsLeft++;
+            }
         } catch (IOException e) {
-            ctx.reporter().error(ctx.label(mca) + ": the .strata file is in place, but the original was not removed: "
-                    + Text.message(e));
+            originalsLeft++;
+            ctx.reporter().error(ctx.label(mca) + (deleted
+                    ? ": deleted, but that could not be made durable, so any .mcc files of it were kept (run convert"
+                            + " again): "
+                    : ": nothing needs this file any more, but it was not removed: ") + Text.message(e));
         }
     }
 
-    private void printSummary(PrintWriter out) {
+    private void printSummary(WorldContext ctx) {
         List<String> parts = new ArrayList<>();
         if (converted > 0) {
             parts.add("Converted " + Text.count(converted) + " regions (" + Text.count(chunks) + " chunks): "
@@ -475,7 +495,11 @@ final class ConvertCommand extends WorldCommand {
         }
         if (completed > 0) {
             parts.add(Text.count(completed) + " regions already had every chunk of their .mca in the .strata file"
-                    + (keepOriginal ? "" : "; their originals were removed"));
+                    + (keepOriginal || originalsLeft > 0 ? "" : "; their originals were removed"));
+        }
+        if (originalsLeft > 0) {
+            parts.add(Text.count(originalsLeft) + " regions are in .strata files, but their originals were not all"
+                    + " removed (see the errors); run convert again to finish them");
         }
         if (alreadyConverted > 0) {
             parts.add(Text.count(alreadyConverted) + " regions were already converted");
@@ -496,6 +520,6 @@ final class ConvertCommand extends WorldCommand {
         if (parts.isEmpty()) {
             parts.add("Nothing to convert");
         }
-        parts.forEach(out::println);
+        parts.forEach(ctx.out()::println);
     }
 }

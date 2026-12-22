@@ -1,6 +1,7 @@
 package org.alex_melan.strata.cli;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -130,7 +131,8 @@ final class MergedRegion implements AutoCloseable {
                     throw new RegionFailure(ctx.label(strata) + ": " + Text.chunkReason(e, strata, 0, 0));
                 }
                 // Crash damage after the last checkpoint was skipped: those chunks read as their previous versions.
-                container.recoveryWarning().ifPresent(ctx.reporter()::warningOnce);
+                container.recoveryWarning().ifPresent(warning -> ctx.reporter()
+                        .warningOnce(warning.replace(String.valueOf(strata), ctx.label(strata))));
             }
             return new MergedRegion(ctx, mca, strata, reader, container);
         } catch (Throwable t) {
@@ -146,6 +148,20 @@ final class MergedRegion implements AutoCloseable {
 
     boolean hasMca() {
         return reader != null;
+    }
+
+    /**
+     * What the {@code .strata} holds besides the records in its index, if a crash left something: damage that was
+     * skipped, or an incomplete record at the end. The chunks written there read as their previous versions.
+     */
+    @Nullable String strataDropped() throws IOException {
+        if (container == null || strata == null) {
+            return null;
+        }
+        String warning = container.recoveryWarning().orElse(null);
+        long tail = Files.size(strata) - container.fileBytes();
+        return warning != null || tail <= 0 ? warning
+                : strata + ": the last " + tail + " bytes are what is left of records that were being written";
     }
 
     /** Whether the {@code .mca} has a damaged header, so that its chunks had to be located in the file (R24). */
@@ -343,8 +359,8 @@ final class MergedRegion implements AutoCloseable {
          */
         STRAY,
         /**
-         * The header lists the slot, but its stub cannot be read (damaged, or an overlapping allocation that the data
-         * does not resolve): whether the file is in use, and with which compression, cannot be told. Kept, unless the
+         * The header lists the slot, but its stub cannot be read (or the header is damaged, and the chunk was not found
+         * in the file): whether the file is in use, and with which compression, cannot be told. Kept, unless the
          * region's files were copied to the quarantine ({@code --quarantine-unreadable}).
          */
         UNDETERMINED
@@ -456,7 +472,8 @@ final class MergedRegion implements AutoCloseable {
                     + (mca != null
                             ? "no chunk of " + name.getFileName() + " lists it as external in the header"
                             : "there is no " + name.getFileName())
-                    + ", and " + mcc.reason() + " (a damaged header?); it may be the only copy of a chunk, "
+                    + ", and " + mcc.reason() + (mca != null ? " (a damaged header?)" : "")
+                    + "; it may be the only copy of a chunk, "
                     + consequence);
         }
         return lines;

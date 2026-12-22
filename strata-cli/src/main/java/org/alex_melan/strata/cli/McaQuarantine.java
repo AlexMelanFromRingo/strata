@@ -9,6 +9,7 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
+import org.alex_melan.strata.format.FolderSync;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -19,6 +20,9 @@ import org.jspecify.annotations.Nullable;
  * the region's {@code .mcc} files are first copied, forced to disk, into a folder of this run below
  * {@code <world>/strata/quarantine/} (keeping their path relative to the world, with a {@code .txt} that says why), and
  * the command goes on as if the unreadable data were not there. Nothing is deleted before the copy is complete.
+ *
+ * <p>Without any option, {@code export} keeps a copy here of a {@code .strata} from which a crash took data
+ * ({@link #keepStrata}).
  */
 final class McaQuarantine {
 
@@ -61,31 +65,54 @@ final class McaQuarantine {
      * @throws IOException if a copy cannot be completed; the caller must then leave the region as it is
      */
     void keep(Path mca, List<Path> mccFiles, List<String> reasons) throws IOException {
-        Path dir = runDir();
         List<Path> sources = new ArrayList<>();
         sources.add(mca);
         sources.addAll(mccFiles);
+        StringBuilder text = new StringBuilder("strata-cli " + command + " --quarantine-unreadable kept this copy of "
+                + ctx.label(mca) + (mccFiles.isEmpty() ? "" : " and its .mcc files") + " before it was replaced or"
+                + " deleted. No server reads the data below (the .strata holds newer versions of those chunks, or"
+                + " nothing can be read at all), but it could not be read either:\n");
+        reasons.forEach(r -> text.append("  ").append(r).append('\n'));
+        String copies = copy(sources, text);
+        ctx.out().println("info: " + ctx.label(mca) + ": holds data that cannot be read and that no server reads;"
+                + " copied to " + copies + " (--quarantine-unreadable)");
+    }
+
+    /**
+     * Copies a {@code .strata} that holds more than its readable records (what a crash left of others) into this run's
+     * quarantine folder, forced to disk, before the command deletes it, and prints an {@code info:} line.
+     *
+     * @param dropped what the region container left out when it opened the file
+     * @throws IOException if the copy cannot be completed; the caller must then keep the file
+     */
+    void keepStrata(Path strata, String dropped) throws IOException {
+        String copy = copy(List.of(strata), "strata-cli " + command + " kept this copy of " + ctx.label(strata)
+                + " before it was deleted. A crash or power loss had left data in it that cannot be read; the chunks"
+                + " were exported as their last intact versions:\n  " + dropped + "\n");
+        ctx.out().println("info: " + ctx.label(strata) + ": a crash left data in it that cannot be read; copied to "
+                + copy + " before it is deleted");
+    }
+
+    /** Copies the files and writes the note next to the first; returns the names of the copies for a message. */
+    private String copy(List<Path> sources, CharSequence text) throws IOException {
+        Path dir = runDir();
         List<String> copies = new ArrayList<>();
         for (Path source : sources) {
             Path target = dir.resolve(ctx.label(source));
             Files.createDirectories(target.getParent());
             Files.copy(source, target); // never over an existing file
             Disk.force(target);
-            Disk.syncDirectory(target.getParent());
             copies.add(ctx.label(target));
             files++;
         }
-        Path note = dir.resolve(ctx.label(mca) + ".txt");
-        StringBuilder text = new StringBuilder("strata-cli " + command + " --quarantine-unreadable kept this copy of "
-                + ctx.label(mca) + (mccFiles.isEmpty() ? "" : " and its .mcc files") + " before it was replaced or"
-                + " deleted. No server reads the data below (the .strata holds newer versions of those chunks, or"
-                + " nothing can be read at all), but it could not be read either:\n");
-        reasons.forEach(r -> text.append("  ").append(r).append('\n'));
+        Path note = dir.resolve(ctx.label(sources.get(0)) + ".txt");
         Files.writeString(note, text, StandardCharsets.UTF_8);
         Disk.force(note);
-        Disk.syncDirectory(note.getParent());
-        ctx.out().println("info: " + ctx.label(mca) + ": holds data that cannot be read and that no server reads;"
-                + " copied to " + String.join(", ", copies) + " (--quarantine-unreadable)");
+        for (Path folder = note.getParent(); folder != null && folder.startsWith(ctx.root());
+                folder = folder.getParent()) {
+            FolderSync.force(folder); // each of them may be new
+        }
+        return String.join(", ", copies);
     }
 
     /** How many files this run copied. */

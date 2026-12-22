@@ -42,9 +42,9 @@ final class WorldContext {
     private WorldContext(Path root, WorldScanner.Scan scan, PrintWriter out, PrintWriter err) {
         this.root = root;
         this.scan = scan;
-        this.dictionaries = DictionaryStore.forWorld(root);
         this.out = out;
         this.reporter = new Reporter(err);
+        this.dictionaries = DictionaryStore.forWorldReporting(root, reporter::warningOnce);
     }
 
     static WorldContext open(Path world, PrintWriter out, PrintWriter err) throws IOException {
@@ -75,6 +75,32 @@ final class WorldContext {
         }
     }
 
+    /**
+     * Removes what interrupted runs left in the storage folders ({@link WorldScanner#temporaryFiles}). Only for a
+     * command that holds the lock of the world: a running plugin may be compacting.
+     */
+    void removeTemporaryFiles() {
+        int removed = 0;
+        for (StorageDir storage : storageDirs()) {
+            try {
+                for (Path file : WorldScanner.temporaryFiles(storage)) {
+                    try {
+                        Disk.deleteTree(file);
+                        removed++;
+                    } catch (IOException e) {
+                        reporter.warning(label(file) + ": left by an interrupted run, and it cannot be removed: "
+                                + Text.message(e));
+                    }
+                }
+            } catch (IOException e) {
+                // the command reports a folder that it cannot list
+            }
+        }
+        if (removed > 0) {
+            out.println("info: removed " + removed + " temporary files that interrupted runs had left");
+        }
+    }
+
     /** The {@code .mcc} files of the region whose {@code .mca} is (or would be) {@code mca} ({@link ExternalFiles}). */
     List<Path> externalFiles(Path mca) throws IOException {
         return externalFiles.of(mca);
@@ -85,7 +111,10 @@ final class WorldContext {
         return externalFiles.listings();
     }
 
-    /** The world's dictionaries; also the resolver that decoding needs. */
+    /**
+     * The world's dictionaries; also the resolver that decoding needs. If a chunk needs a dictionary of which the world
+     * has no intact copy, but Strata a bundled one, it is decoded with that and a warning says so once.
+     */
     DictionaryStore dictionaries() {
         return dictionaries;
     }
