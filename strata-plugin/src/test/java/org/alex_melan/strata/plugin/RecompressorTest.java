@@ -13,6 +13,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -21,6 +22,9 @@ import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.OptionalLong;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.stream.Stream;
@@ -422,6 +426,122 @@ class RecompressorTest {
         free.set(2 * Recompressor.SPARE_BYTES);
         recompressor.pass();
         assertThat(entryOnDisk(file("r.0.0.strata"), 0, 0, 0, 0).codec()).isEqualTo(CodecId.DENSE);
+    }
+
+    private void write(Path dimension, int regionX) throws IOException {
+        RegionBridge bridge = backend.acquire(CHUNK, dimension.resolve("region"), regionX, 0, false);
+        try {
+            byte[] raw = Terrain.chunk(regionX * 32, 0);
+            bridge.write(0, 0, backend.encoder(CHUNK).encode(raw, 0, raw.length));
+        } finally {
+            backend.release(bridge);
+        }
+    }
+
+    private static CodecId codec(Path dimension, int regionX) throws IOException {
+        Path file = dimension.resolve("region").resolve("r." + regionX + ".0.strata");
+        return Objects.requireNonNull(entryOnDisk(file, regionX, 0, 0, 0).codec());
+    }
+
+    /** The other world may be on another disk. */
+    @Test
+    void aFullDiskHoldsUpOnlyWhatIsOnIt() throws IOException {
+        Path other = world.resolve("dimensions/a/b");
+        write(world, 0);
+        write(other, 0);
+        now.addAndGet(WEEK.toSeconds());
+        recompressor = new Recompressor(settings(true, false), () -> mspt, now::get, log.logger(),
+                folder -> folder.startsWith(other) ? 1L << 40 : 1L << 20);
+        recompressor.add(backend, world, OptionalLong.of(1));
+        recompressor.add(backend, other, OptionalLong.of(1));
+
+        recompressor.pass();
+        recompressor.pass();
+
+        assertThat(codec(world, 0)).isEqualTo(CodecId.ZSTD);
+        assertThat(codec(other, 0)).isEqualTo(CodecId.DENSE);
+        assertThat(log.messages(Level.WARNING)).singleElement().asString().contains("only 1 MiB are free");
+    }
+
+    /** Whether it is the disk or only this region: the others get their turn, and the pauses get longer. */
+    @Test
+    void aRegionThatCannotBeWrittenHoldsUpNoOther() throws IOException {
+        Path other = world.resolve("dimensions/a/b");
+        write(world, 0);
+        write(world, 1);
+        write(world, 2);
+        write(other, 0);
+        now.addAndGet(WEEK.toSeconds());
+        RegionBridge open = acquire(false); // opening it would remove what is in the way of the compaction
+        Path inTheWay = world.resolve("region/r.0.0.strata.compact.tmp/folder");
+        Files.createDirectories(inTheWay);
+        Recompressor r = recompressor(settings(true, false));
+        r.add(backend, other, OptionalLong.of(1));
+
+        r.pass();
+        assertThat(codec(other, 0)).isEqualTo(CodecId.DENSE);
+        assertThat(codec(world, 1)).isEqualTo(CodecId.ZSTD);
+        assertThat(log.messages(Level.WARNING)).hasSize(1);
+
+        r.pass(); // rests in this folder
+        assertThat(codec(world, 1)).isEqualTo(CodecId.ZSTD);
+
+        r.pass(); // begins behind the region that failed, which then fails again
+        assertThat(codec(world, 1)).isEqualTo(CodecId.DENSE);
+        assertThat(codec(world, 2)).isEqualTo(CodecId.DENSE);
+        assertThat(log.messages(Level.WARNING)).hasSize(2)
+                .allSatisfy(warning -> assertThat(warning).contains("r.0.0.strata failed; this folder has to wait"));
+
+        Files.delete(inTheWay);
+        Files.delete(inTheWay.getParent());
+        long before = Files.size(file("r.0.0.strata"));
+        for (int pass = 0; pass < 3; pass++) {
+            r.pass();
+            assertThat(Files.size(file("r.0.0.strata"))).isEqualTo(before);
+        }
+        r.pass();
+        assertThat(Files.size(file("r.0.0.strata"))).isLessThan(before);
+        assertThat(log.messages(Level.WARNING)).hasSize(2);
+        backend.release(open);
+    }
+
+    /** Paper opens a region while it holds the lock of the whole folder. */
+    @Test
+    void openingARegionDoesNotWaitForTheWorkOnIt() throws Exception {
+        write(CHUNK, 0, 0, Terrain.chunk(0, 0));
+        RegionBridge ours = acquire(false);
+        try {
+            CountDownLatch locked = new CountDownLatch(1);
+            CountDownLatch opened = new CountDownLatch(1);
+            Thread worker = new Thread(() -> {
+                synchronized (ours) { // as a compaction does
+                    locked.countDown();
+                    try {
+                        opened.await();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+            worker.start();
+            locked.await();
+            CompletableFuture<RegionBridge> theirs = CompletableFuture.supplyAsync(() -> {
+                try {
+                    return acquire(true);
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
+            try {
+                assertThat(theirs.get(20, TimeUnit.SECONDS)).isSameAs(ours);
+            } finally {
+                opened.countDown();
+                worker.join();
+                backend.release(theirs.get());
+            }
+        } finally {
+            backend.release(ours);
+        }
     }
 
     /**

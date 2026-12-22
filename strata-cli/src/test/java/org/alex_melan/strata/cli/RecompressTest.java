@@ -175,6 +175,34 @@ class RecompressTest {
         assertThat(codecs(w.resolve(REGION).resolve("r.-1.0.strata"), -1, 0)).containsOnlyKeys(CodecId.DENSE);
     }
 
+    /** A chunk that has the dense codec already is not encoded again, but it would be copied. */
+    @Test
+    void aDamagedDenseChunkIsFoundBeforeAnythingIsWritten(@TempDir Path w) throws IOException {
+        TestWorlds.withTerrain(w);
+        CliRun.of("convert", w, "--dense");
+        Path strata = w.resolve(REGION).resolve("r.0.0.strata");
+        ChunkEntry damaged;
+        EncodedChunk dense;
+        try (RegionContainer container = RegionContainer.open(strata, 0, 0, NO_SYNC)) {
+            damaged = container.entry(5, 0).orElseThrow();
+            assertThat(damaged.codec()).isEqualTo(CodecId.DENSE);
+            dense = container.read(6, 0);
+            byte[] raw = ChunkCodec.decode(dense, DictionaryStore.forWorld(w));
+            container.write(6, 0, new EncodedChunk(CodecId.RAW, 0, raw.length, raw), 1); // the server has saved it
+        }
+        try (FileChannel channel = FileChannel.open(strata, READ, WRITE)) {
+            channel.write(ByteBuffer.wrap(new byte[] {1, 2, 3, 4, 5}), damaged.offset() + 32 + 20);
+        }
+        byte[] before = Files.readAllBytes(strata);
+
+        CliRun recompress = CliRun.of("recompress", w);
+
+        assertThat(recompress.exit()).isEqualTo(1);
+        assertThat(recompress.err()).contains("r.0.0.strata chunk (5,0)").contains("not recompressed because of that")
+                .doesNotContain("Every chunk is still there");
+        assertThat(Files.readAllBytes(strata)).isEqualTo(before);
+    }
+
     private static final ContainerOptions NO_SYNC = new ContainerOptions(false, 1024, 0.25, 262_144);
 
     /** What a run leaves that was killed, or had no room for the copy, between the last chunk and the compaction. */

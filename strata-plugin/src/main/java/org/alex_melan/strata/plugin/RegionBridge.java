@@ -512,8 +512,7 @@ public final class RegionBridge {
     // --- in the background (Recompressor) ------------------------------------------------------------------------------
 
     /** See {@link RegionContainer#forceWrites}. */
-    synchronized void forceWrites() {
-        ensureOpen();
+    void forceWrites() {
         container.forceWrites();
     }
 

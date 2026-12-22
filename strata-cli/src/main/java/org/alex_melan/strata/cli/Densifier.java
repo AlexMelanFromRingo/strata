@@ -88,7 +88,7 @@ final class Densifier implements AutoCloseable {
         long before = Files.size(file);
         int replaced = 0;
         int kept = 0;
-        int dense = 0;
+        int dense;
         boolean compact;
         try (RegionContainer container = RegionContainer.open(file, region.x(), region.z(), APPENDING)) {
             String damage = container.recoveryWarning().orElse(null);
@@ -102,10 +102,11 @@ final class Densifier implements AutoCloseable {
             OptionalLong seed = seeds.computeIfAbsent(region.storage().dir(), dir -> WorldSeed.of(ctx.root(), dir));
             List<Job> jobs = new ArrayList<>();
             List<String> problems = new ArrayList<>();
+            List<Integer> denseIndexes = new ArrayList<>();
             for (int index : container.presentIndexes().toArray()) {
                 ChunkEntry entry = container.entry(index & 31, index >> 5).orElseThrow();
                 if (entry.codec() == CodecId.DENSE) {
-                    dense++;
+                    denseIndexes.add(index);
                     continue;
                 }
                 try {
@@ -133,13 +134,23 @@ final class Densifier implements AutoCloseable {
                     throw new IOException("interrupted", e);
                 }
             }
+            // Also without a chunk to replace: an interrupted run may have left both forms of the chunks in the file.
+            dense = denseIndexes.size();
+            compact = !results.isEmpty() || dense > 0 && container.garbageBytes() > 0;
+            if (compact) { // which copies them, so a damaged one must show before anything is written
+                for (int index : denseIndexes) {
+                    try {
+                        container.read(index & 31, index >> 5);
+                    } catch (IOException e) {
+                        problems.add(problem(file, index, e));
+                    }
+                }
+            }
             if (!problems.isEmpty()) {
                 problems.add(ctx.label(file) + ": not recompressed because of that");
                 ctx.reporter().errors(problems);
                 return;
             }
-            // Also without a chunk to replace: an interrupted run may have left both forms of the chunks in the file.
-            compact = !results.isEmpty() || dense > 0 && container.garbageBytes() > 0;
             if (compact && damage != null) {
                 quarantine.keepStrata(file, damage);
             }
@@ -157,8 +168,8 @@ final class Densifier implements AutoCloseable {
             } catch (IOException e) {
                 gaveUp = true;
                 throw new RegionFailure(ctx.label(file) + ": " + Text.message(e) + ". Every chunk is still there, but"
-                        + " the file is bigger than before (" + Text.count(replaced) + " chunks are in it in both"
-                        + " forms). No other region is recompressed; run 'strata-cli recompress' again when there is"
+                        + (replaced == 0 ? " the file could not be compacted" : " the file is bigger than before ("
+                                + Text.count(replaced) + " chunks are in it in both forms)") + ". No other region is recompressed; run 'strata-cli recompress' again when there is"
                         + " more room on the disk");
             }
         }

@@ -96,7 +96,7 @@ final class ContainerRegistry {
                 } else if (bridge.type() != type) {
                     throw new IllegalArgumentException(key + " is open as " + bridge.type() + ", not " + type);
                 } else if (sync) {
-                    bridge.forceWrites();
+                    bridge.forceWrites(); // without waiting: Paper holds the lock of the whole folder here
                 }
                 acquired = true;
                 return bridge;

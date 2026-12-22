@@ -266,8 +266,9 @@ public final class RegionContainer implements AutoCloseable {
     private final int regionX;
     private final int regionZ;
     private final ContainerOptions options;
-    /** {@link ContainerOptions#sync()}, or true since {@link #forceWrites}. */
+    /** {@link ContainerOptions#sync()}, or true since the first operation after {@link #forceWrites}. */
     private boolean sync;
+    private volatile boolean forceAsked;
     /** Set by {@link #apply}: an intact record that only a newer version of Strata can read. */
     private @Nullable NewerFormatException newer;
     private final ChannelFactory channels;
@@ -531,10 +532,12 @@ public final class RegionContainer implements AutoCloseable {
                 + " compacted";
     }
 
-    /** From now on every append is forced to disk before it returns, as with {@link ContainerOptions#sync()}. */
-    public synchronized void forceWrites() {
-        ensureOpen();
-        sync = true;
+    /**
+     * Every append that is called from now on is forced to disk before it returns, as with
+     * {@link ContainerOptions#sync()}. Does not wait for an operation that is under way.
+     */
+    public void forceWrites() {
+        forceAsked = true;
     }
 
     /** Logical size of the file: up to the end of the last record in the index; 0 while there is no file. */
@@ -1219,6 +1222,7 @@ public final class RegionContainer implements AutoCloseable {
     // --- Channel lifecycle ---------------------------------------------------------------------------------------
 
     private void run(IoRun action) throws IOException {
+        sync |= forceAsked; // here, so that it does not change in the middle of an operation
         call(() -> {
             action.run();
             return null;

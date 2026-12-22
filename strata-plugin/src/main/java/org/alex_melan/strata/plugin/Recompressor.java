@@ -16,6 +16,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalLong;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.DoubleSupplier;
@@ -70,7 +71,18 @@ final class Recompressor {
     /** A region file as it was before it was last looked at, and when its next chunk becomes cold (epoch seconds). */
     private record Settled(Stamp stamp, long nextCold) {}
 
-    /** The disk refused a write, so there is no point in going on with the next region. */
+    /** Why the work on a storage folder does not go on; the other folders may be on another disk. */
+    private static final class Trouble {
+        String reason = "";
+        boolean saidDiskIsFull;
+        /** Attempts in a row that ended with a failed write. */
+        int failures;
+        int passesToSkip;
+        /** Where the last write failed. The next attempt begins behind it: maybe only this region is affected. */
+        @Nullable RegionCoords failedAt;
+    }
+
+    /** The disk refused a write, so there is no point in going on with the next region of the folder. */
     private static final class WriteFailed extends IOException {
         private static final long serialVersionUID = 1L;
 
@@ -81,7 +93,7 @@ final class Recompressor {
 
     private static final long START_DELAY_MILLIS = 60_000;
     private static final long PASS_PAUSE_MILLIS = 10 * 60_000;
-    /** The pause doubles with every pass in a row that ended with a failed write, this many times at most. */
+    /** The pause of a folder doubles with every attempt in a row that ended with a failed write, this often at most. */
     private static final int MAX_DOUBLINGS = 5;
     static final long SPARE_BYTES = 1L << 30;
     private static final long BUSY_PAUSE_MILLIS = 5_000;
@@ -103,10 +115,8 @@ final class Recompressor {
      * tried once in a run of the server. Only the thread uses it.
      */
     private final Map<Path, Map<Integer, Long>> triedInVain = new HashMap<>();
-    /** Why the pass has ended before its time; null if it has not. Only the thread uses it. */
-    private @Nullable String halted;
-    private int failedPasses;
-    private boolean saidDiskIsFull;
+    /** The storage folders (one of a dimension each) where the work cannot go on. Only the thread uses it. */
+    private final Map<Path, Trouble> troubles = new TreeMap<>();
 
     private final Object monitor = new Object();
     /** Guarded by {@link #monitor}. */
@@ -222,9 +232,8 @@ final class Recompressor {
             while (!stopping) {
                 pass();
                 if (!stopping) {
-                    String reason = halted;
-                    state = reason == null ? "waiting for chunks to become cold" : reason;
-                    rest(PASS_PAUSE_MILLIS << Math.min(failedPasses, MAX_DOUBLINGS), null);
+                    state = stateAfterPass();
+                    rest(PASS_PAUSE_MILLIS, null);
                 }
             }
         } catch (Throwable t) {
@@ -240,15 +249,23 @@ final class Recompressor {
         }
     }
 
-    /** Looks at every region file once, or until the disk is full or fails. */
+    private String stateAfterPass() {
+        if (troubles.isEmpty()) {
+            return "waiting for chunks to become cold";
+        }
+        Map.Entry<Path, Trouble> first = troubles.entrySet().iterator().next();
+        return "paused in " + first.getKey() + ": " + first.getValue().reason
+                + (troubles.size() == 1 ? "" : " (and in " + (troubles.size() - 1) + " more folders)");
+    }
+
+    /** Looks at every region file once; leaves out the rest of a folder whose disk is full or fails. */
     void pass() {
         settled.keySet().removeIf(this::isOfNoTarget);
         triedInVain.keySet().removeIf(this::isOfNoTarget);
-        halted = null;
-        int failedBefore = failedPasses;
+        troubles.keySet().removeIf(this::isOfNoTarget);
         for (Target target : targets) {
             synchronized (monitor) {
-                if (stopping || target.removed || halted != null) {
+                if (stopping || target.removed) {
                     continue;
                 }
                 current = target;
@@ -263,9 +280,6 @@ final class Recompressor {
                     monitor.notifyAll();
                 }
             }
-        }
-        if (failedPasses == failedBefore) {
-            failedPasses = 0;
         }
     }
 
@@ -283,8 +297,13 @@ final class Recompressor {
             return;
         }
         Path folder = target.dimension.resolve(type.dirName());
-        for (RegionCoords region : regions(folder, dense)) {
-            if (leaving(target) || halted != null) {
+        Trouble trouble = troubles.get(folder);
+        if (trouble != null && trouble.passesToSkip > 0) {
+            trouble.passesToSkip--;
+            return;
+        }
+        for (RegionCoords region : regions(folder, dense, trouble == null ? null : trouble.failedAt)) {
+            if (leaving(target)) {
                 return;
             }
             Path file = folder.resolve(RegionFileNames.name(region.x(), region.z(), "strata"));
@@ -303,10 +322,13 @@ final class Recompressor {
             try {
                 nextCold = region(target, type, file, region, dense, convert);
             } catch (WriteFailed e) {
-                failedPasses++;
-                halted = "paused: a write failed (" + e.getMessage() + ")";
-                log.log(Level.WARNING, "Background recompression: writing to " + file + " failed, trying again later."
-                        + " Every chunk is still there: " + e.getMessage(), e);
+                Trouble failed = troubles.computeIfAbsent(folder, f -> new Trouble());
+                failed.reason = "a write failed (" + e.getMessage() + ")";
+                failed.failures++;
+                failed.passesToSkip = (1 << Math.min(failed.failures, MAX_DOUBLINGS)) - 1;
+                failed.failedAt = region;
+                log.log(Level.WARNING, "Background recompression: writing to " + file + " failed; this folder has to"
+                        + " wait. Every chunk is still there: " + e.getMessage(), e);
                 return;
             } catch (IOException | RuntimeException e) {
                 log.log(Level.WARNING, "Background recompression: " + file + " is left as it is: "
@@ -317,6 +339,7 @@ final class Recompressor {
                 settle(mca, mcaBefore, Long.MAX_VALUE);
             }
         }
+        troubles.remove(folder);
     }
 
     /**
@@ -327,12 +350,12 @@ final class Recompressor {
         long needed = SPARE_BYTES + 2 * ((file == null ? 0 : file.size()) + (mca == null ? 0 : mca.size()));
         long free = freeSpace.applyAsLong(folder);
         if (free >= needed) {
-            saidDiskIsFull = false;
             return true;
         }
-        halted = "paused: only " + (free >> 20) + " MiB are free on the disk";
-        if (!saidDiskIsFull) {
-            saidDiskIsFull = true;
+        Trouble trouble = troubles.computeIfAbsent(folder, f -> new Trouble());
+        trouble.reason = "only " + (free >> 20) + " MiB are free on the disk";
+        if (!trouble.saidDiskIsFull) {
+            trouble.saidDiskIsFull = true;
             log.warning("Background recompression: only " + (free >> 20) + " MiB are free on the disk of " + folder
                     + "; it needs " + (needed >> 20) + " MiB to go on without taking space that the server may need");
         }
@@ -347,8 +370,11 @@ final class Recompressor {
         }
     }
 
-    /** The regions of a folder, sorted; a folder that cannot be listed is empty (the server itself will complain). */
-    private Iterable<RegionCoords> regions(Path folder, boolean dense) {
+    /**
+     * The regions of a folder, sorted, beginning behind {@code last}, which is the last one then. A folder that cannot
+     * be listed is empty (the server itself will complain).
+     */
+    private List<RegionCoords> regions(Path folder, boolean dense, @Nullable RegionCoords last) {
         TreeSet<RegionCoords> regions = new TreeSet<>(
                 Comparator.comparingInt(RegionCoords::x).thenComparingInt(RegionCoords::z));
         try (DirectoryStream<Path> files = Files.newDirectoryStream(folder)) {
@@ -366,7 +392,12 @@ final class Recompressor {
         } catch (IOException | DirectoryIteratorException e) {
             log.log(Level.FINE, "Background recompression: cannot list " + folder, e);
         }
-        return regions;
+        if (last == null) {
+            return List.copyOf(regions);
+        }
+        List<RegionCoords> ordered = new ArrayList<>(regions.tailSet(last, false));
+        ordered.addAll(regions.headSet(last, true));
+        return ordered;
     }
 
     /** @return when the next chunk of the region becomes cold, in seconds since the epoch */
