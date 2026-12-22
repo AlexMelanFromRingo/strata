@@ -426,8 +426,11 @@ details are in the [measurements](research/2026-12-stage2-results.md).
   behaves the same. Make a copy before you upgrade.
 - **Unusual launchers.** Strata reads the server's arguments from `sun.java.command`, which the standard `java` launcher
   sets. With a launcher that does not, a world with Strata data stays protected and does not open.
-- **Not tested on a live server**: network file systems (NFS, SMB) and Windows. Unit tests cover the peculiarities of
-  Windows, but live servers ran only on Linux.
+- **Not tested on a live server**: network file systems (NFS, SMB) and macOS. On Windows the live tests ran with Paper
+  26.3, on Linux with both versions.
+- **Files in use on Windows.** Windows does not replace a file while another program (a backup, a virus scanner) has it
+  open. Strata tries for a second. After that a region stays as it is until the next compaction, and an error about
+  `level.dat` or a file in `strata/` is in the log.
 - **Open files.** In `LAZY` Strata keeps up to three files open for each region in Paper's cache, which holds up to 256
   regions for each storage of each dimension: up to about 2,300 files per dimension. If the process hits its limit
   (`ulimit -n`), a region does not open, and Paper generates its chunks anew, as it does without Strata. Make sure the

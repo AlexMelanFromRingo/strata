@@ -117,7 +117,7 @@ These claims are tested by cutting files at every byte, killing real servers mid
 |---|---|
 | Server | Paper 26.1.2 and 26.3. Not Spigot, Folia, Fabric or vanilla. |
 | Java | 25, the same as Paper itself |
-| System | Linux, Windows and macOS on x86-64 and arm64. Tested on live servers on Linux only. |
+| System | Linux, Windows and macOS on x86-64 and arm64. Tested on live servers on Linux and Windows. |
 
 Hosting that updates Paper by itself is fine: a new build runs as long as its storage code has not changed.
 
