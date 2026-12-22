@@ -15,9 +15,10 @@ val agentJar = configurations.create("agentJar") {
     isCanBeResolved = true
 }
 
-// Mode B's tests on Paper's real classes are the same for every version
+// Tests on Paper's real classes that are the same for every version: mode B's, and the plugin's own
 sourceSets.test {
     java.srcDir(project(":strata-agent").file("src/paperTest/java"))
+    java.srcDir(project(":strata-plugin").file("src/paperTest/java"))
 }
 
 dependencies {
