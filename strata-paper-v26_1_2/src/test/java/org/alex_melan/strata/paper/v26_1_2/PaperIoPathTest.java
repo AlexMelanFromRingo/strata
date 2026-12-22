@@ -573,7 +573,7 @@ class PaperIoPathTest {
         RegionFile region = storage.getRegionFile(pos);
 
         assertThat(region).isInstanceOf(StrataRegionFile.class);
-        assertThat(region.getPath()).isEqualTo(dir.toAbsolutePath().normalize().resolve("r.0.-1.strata"));
+        assertThat(region.getPath()).isEqualTo(dir.toRealPath().resolve("r.0.-1.strata"));
         assertThat(region.hasChunk(pos)).isTrue();
         assertThat(region.doesChunkExist(pos)).isTrue();
         assertThat(region.hasChunk(new ChunkPos(4, -7))).isFalse();
@@ -647,7 +647,7 @@ class PaperIoPathTest {
         assertThat(region.hasChunk(new ChunkPos(4, -7))).isFalse();
         assertThat(NbtIo.read(region.getChunkDataInputStream(pos))).isEqualTo(sampleChunkTag(3, -7));
         assertThat(world.world.openRegions()).isEqualTo(open - 1); // the temporary references were given back
-        assertThat(region.getPath()).isEqualTo(dir.toAbsolutePath().normalize().resolve("r.0.-1.strata"));
+        assertThat(region.getPath()).isEqualTo(dir.toRealPath().resolve("r.0.-1.strata"));
 
         // Paper retries the failed write later: it lands in a fresh region file; the old data stayed intact meanwhile
         assertThat(moonriseRead(storage, 3, -7)).isEqualTo(sampleChunkTag(3, -7));

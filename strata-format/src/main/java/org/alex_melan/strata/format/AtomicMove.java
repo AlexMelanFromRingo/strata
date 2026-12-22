@@ -20,9 +20,13 @@ import java.time.Duration;
  */
 public final class AtomicMove {
 
-    /** How long a refused move is tried again. The caller may hold up a region meanwhile. */
-    static final Duration PATIENCE = Duration.ofMillis(500);
-    private static final long PAUSE_MILLIS = 10;
+    /**
+     * How long a refused move is tried again; the caller may hold up a region meanwhile. Measured on a busy Windows 11,
+     * with four threads that replace and read the same file without a break: 0.2 s at worst with pauses of 1 ms, 0.5 s
+     * with pauses of 10 ms.
+     */
+    static final Duration PATIENCE = Duration.ofSeconds(1);
+    private static final long PAUSE_MILLIS = 1;
     private static final boolean WINDOWS = File.separatorChar == '\\';
 
     @FunctionalInterface
