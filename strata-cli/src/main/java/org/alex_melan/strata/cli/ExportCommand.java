@@ -127,6 +127,9 @@ final class ExportCommand extends WorldCommand {
     /** For tests: called with the new {@code .mca} (in its staging folder) right before it is proven. */
     Consumer<Path> beforeProof = mca -> {};
 
+    /** For tests: called with each new {@code .mcc} file after it was moved into the world. */
+    Consumer<Path> afterExternalMoved = mcc -> {};
+
     /**
      * For tests: called with the path of the {@code .mca} after the new {@code .mcc} files were moved into the world
      * and before the {@code .mca} is: a throwing hook leaves the files of a crash at that point.
@@ -558,7 +561,9 @@ final class ExportCommand extends WorldCommand {
         Set<String> newExternals = new HashSet<>();
         for (Path external : externalFiles(staged)) {
             newExternals.add(String.valueOf(external.getFileName()));
-            Files.move(external, dir.resolve(external.getFileName()), StandardCopyOption.ATOMIC_MOVE);
+            Path target = dir.resolve(external.getFileName());
+            Files.move(external, target, StandardCopyOption.ATOMIC_MOVE);
+            afterExternalMoved.accept(target);
         }
         afterExternalsMoved.accept(mca);
         Files.move(staged, mca, StandardCopyOption.ATOMIC_MOVE);

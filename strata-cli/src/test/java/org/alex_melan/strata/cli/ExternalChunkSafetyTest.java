@@ -7,9 +7,7 @@ import static org.alex_melan.strata.cli.ConvertExportTest.file;
 import static org.alex_melan.strata.cli.ConvertExportTest.glob;
 import static org.assertj.core.api.Assertions.assertThat;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.OutputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.io.UncheckedIOException;
@@ -17,16 +15,12 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.function.Consumer;
-import java.util.stream.Stream;
-import java.util.zip.GZIPOutputStream;
-import net.jpountz.lz4.LZ4BlockOutputStream;
 import org.alex_melan.strata.cli.TestWorlds.Chunk;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader.Storage;
@@ -73,23 +67,6 @@ class ExternalChunkSafetyTest {
 
     private record Oversized(Map<String, Chunk> effective, byte[] mccBefore, int other) {}
 
-    /** The compressed stream of {@code raw} as the stub version says (1 gzip, 2 zlib, 3 none, 4 lz4). */
-    private static byte[] compress(int version, byte[] raw) throws IOException {
-        if (version == 3) {
-            return raw;
-        }
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        try (OutputStream out = switch (version) {
-            case 1 -> new GZIPOutputStream(bytes);
-            case 2 -> new java.util.zip.DeflaterOutputStream(bytes);
-            case 4 -> new LZ4BlockOutputStream(bytes);
-            default -> throw new IllegalArgumentException("version " + version);
-        }) {
-            out.write(raw);
-        }
-        return bytes.toByteArray();
-    }
-
     private static String key(String dir, int rx, int rz, int index) {
         return dir + "/r." + rx + "." + rz + ".mca#" + (index & 31) + "," + (index >> 5);
     }
@@ -112,7 +89,7 @@ class ExternalChunkSafetyTest {
             other = reader.presentIndexes().filter(i -> i != OVERSIZED).findFirst().orElseThrow();
         }
         if (version != 2) {
-            Files.write(mcc, compress(version, raw));
+            Files.write(mcc, TestWorlds.compress(version, raw));
             try (FileChannel channel = FileChannel.open(mca, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
                 ByteBuffer entry = ByteBuffer.allocate(4);
                 channel.read(entry, 4L * OVERSIZED);
@@ -149,19 +126,6 @@ class ExternalChunkSafetyTest {
     private static void assertUnchanged(String what, Map<Path, byte[]> before, Map<Path, byte[]> after) {
         assertThat(after.keySet()).as(what).isEqualTo(before.keySet());
         before.forEach((path, bytes) -> assertThat(after.get(path)).as(what + " " + path).isEqualTo(bytes));
-    }
-
-    private static void copyTree(Path from, Path to) throws IOException {
-        try (Stream<Path> walk = Files.walk(from)) {
-            for (Path p : walk.toList()) {
-                Path target = to.resolve(from.relativize(p).toString());
-                if (Files.isDirectory(p)) {
-                    Files.createDirectories(target);
-                } else {
-                    Files.copy(p, target, StandardCopyOption.COPY_ATTRIBUTES);
-                }
-            }
-        }
     }
 
     private static Storage storageOfOversized(Path w) throws IOException {
@@ -248,7 +212,8 @@ class ExternalChunkSafetyTest {
 
     @ParameterizedTest
     @ValueSource(ints = {1, 3, 4})
-    void aCrashAfterTheMccFilesWereMovedLeavesEveryChunkReadable(int version, @TempDir Path w) throws IOException {
+    void aCrashAfterTheMccFilesWereMovedLeavesEveryChunkReadable(
+            int version, @TempDir Path w, @TempDir Path copies) throws IOException {
         Oversized fixture = world(w, version, null);
         Path mcc = w.resolve(REGION).resolve("c.5.7.mcc");
 
@@ -263,8 +228,8 @@ class ExternalChunkSafetyTest {
                 new Storage(version, true));
         assertThat(mcc).as("the .mcc that is on disk reads with the stub that refers to it")
                 .hasBinaryContent(fixture.mccBefore());
-        Path crashed = w.resolveSibling(w.getFileName() + "-crashed");
-        copyTree(w, crashed);
+        Path crashed = copies.resolve("version-" + version);
+        TestWorlds.copyTree(w, crashed);
 
         // every command works on that state
         assertThat(run("verify", w.toString())).as(err).isZero();

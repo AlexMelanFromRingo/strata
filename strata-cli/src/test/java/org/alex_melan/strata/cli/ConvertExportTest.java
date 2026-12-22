@@ -10,11 +10,8 @@ import java.io.StringWriter;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
-import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.SimpleFileVisitor;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -1168,7 +1165,7 @@ class ConvertExportTest {
     void realWorldRoundTrip(@TempDir Path tmp) throws IOException {
         Path source = Path.of(System.getProperty("strata.it.world"));
         Path w = tmp.resolve("world");
-        copyTree(source, w);
+        TestWorlds.copyTree(source, w);
         Map<String, TestWorlds.Digest> recorded = TestWorlds.allDigests(w);
         assertThat(recorded).as("the world has chunks").isNotEmpty();
         long mcaBytes = totalBytes(w, ".mca") + totalBytes(w, ".mcc");
@@ -1193,7 +1190,7 @@ class ConvertExportTest {
     void realWorldRoundTripWithTrainedDictionaries(@TempDir Path tmp) throws IOException {
         Path source = Path.of(System.getProperty("strata.it.world"));
         Path w = tmp.resolve("world");
-        copyTree(source, w);
+        TestWorlds.copyTree(source, w);
         Map<String, TestWorlds.Digest> recorded = TestWorlds.allDigests(w);
         long mcaBytes = totalBytes(w, ".mca") + totalBytes(w, ".mcc");
         // the world has only a few entities and poi chunks: train on what there is
@@ -1229,22 +1226,6 @@ class ConvertExportTest {
             total += Files.size(p);
         }
         return total;
-    }
-
-    private static void copyTree(Path from, Path to) throws IOException {
-        Files.walkFileTree(from, new SimpleFileVisitor<>() {
-            @Override
-            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
-                Files.createDirectories(to.resolve(from.relativize(dir).toString()));
-                return FileVisitResult.CONTINUE;
-            }
-
-            @Override
-            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-                Files.copy(file, to.resolve(from.relativize(file).toString()));
-                return FileVisitResult.CONTINUE;
-            }
-        });
     }
 
     /** Writes {@code strata} with every chunk of {@code mca}, as a finished conversion would have. */

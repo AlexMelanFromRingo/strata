@@ -16,7 +16,6 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Map;
@@ -41,6 +40,10 @@ import picocli.CommandLine;
  * and is deleted after the merged proof. Round 3: nothing the commands do may turn a dead file into a needed one.
  */
 class DeadMccLeftoversTest {
+
+    /** Copies of the test worlds, as a crash left them. */
+    @TempDir
+    static Path copies;
 
     private static final int NEWER = 1_800_000_000;
     private static final int OVERSIZED = TestWorlds.OVERSIZED_Z * 32 + TestWorlds.OVERSIZED_X;
@@ -125,22 +128,9 @@ class DeadMccLeftoversTest {
         return new Lazy(effective, big);
     }
 
-    private static void copyTree(Path from, Path to) throws IOException {
-        try (Stream<Path> walk = Files.walk(from)) {
-            for (Path p : walk.toList()) {
-                Path target = to.resolve(from.relativize(p).toString());
-                if (Files.isDirectory(p)) {
-                    Files.createDirectories(target);
-                } else {
-                    Files.copy(p, target, StandardCopyOption.COPY_ATTRIBUTES);
-                }
-            }
-        }
-    }
-
     private static Path copyOf(Path w) throws IOException {
-        Path copy = w.resolveSibling(w.getFileName() + "-copy");
-        copyTree(w, copy);
+        Path copy = copies.resolve(w.getFileName() + "-copy");
+        TestWorlds.copyTree(w, copy);
         return copy;
     }
 

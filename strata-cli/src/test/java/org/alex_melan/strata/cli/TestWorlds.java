@@ -3,8 +3,10 @@ package org.alex_melan.strata.cli;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
@@ -12,6 +14,9 @@ import java.util.HexFormat;
 import java.util.Random;
 import java.util.TreeMap;
 import java.util.stream.Stream;
+import java.util.zip.DeflaterOutputStream;
+import java.util.zip.GZIPOutputStream;
+import net.jpountz.lz4.LZ4BlockOutputStream;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
 import org.alex_melan.strata.format.anvil.AnvilRegionWriter;
 import org.alex_melan.strata.format.anvil.RegionFileNames;
@@ -237,6 +242,36 @@ final class TestWorlds {
                     .filter(p -> !p.startsWith(quarantine))
                     .sorted()
                     .toList();
+        }
+    }
+
+    /** The compressed stream of {@code raw} as the stub version says (1 gzip, 2 zlib, 3 none, 4 lz4). */
+    static byte[] compress(int version, byte[] raw) throws IOException {
+        if (version == 3) {
+            return raw;
+        }
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (OutputStream out = switch (version) {
+            case 1 -> new GZIPOutputStream(bytes);
+            case 2 -> new DeflaterOutputStream(bytes);
+            case 4 -> new LZ4BlockOutputStream(bytes);
+            default -> throw new IllegalArgumentException("version " + version);
+        }) {
+            out.write(raw);
+        }
+        return bytes.toByteArray();
+    }
+
+    static void copyTree(Path from, Path to) throws IOException {
+        try (Stream<Path> walk = Files.walk(from)) {
+            for (Path p : walk.toList()) {
+                Path target = to.resolve(from.relativize(p).toString());
+                if (Files.isDirectory(p)) {
+                    Files.createDirectories(target);
+                } else {
+                    Files.copy(p, target, StandardCopyOption.COPY_ATTRIBUTES);
+                }
+            }
         }
     }
 }
