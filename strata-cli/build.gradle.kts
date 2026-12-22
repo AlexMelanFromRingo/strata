@@ -16,6 +16,9 @@ tasks.jar {
 }
 
 tasks.shadowJar {
+    // The licences of Strata and of what the jar contains.
+    from(rootProject.file("LICENSE")) { into("META-INF") }
+    from(rootProject.fileTree("licenses")) { into("META-INF/licenses") }
     // strata-cli-<version>.jar (no "-all" classifier)
     archiveClassifier = ""
     manifest {

@@ -55,6 +55,9 @@ tasks.shadowJar {
     archiveClassifier = ""
     // Replaces the default (runtimeClasspath only): keep it and add the adapter jars
     configurations = listOf(project.configurations.runtimeClasspath.get(), adapters)
+    // The licences of Strata and of what the jar contains.
+    from(rootProject.file("LICENSE")) { into("META-INF") }
+    from(rootProject.files("licenses/zstd.txt", "licenses/zstd-jni.txt")) { into("META-INF/licenses") }
     manifest {
         attributes("Premain-Class" to "org.alex_melan.strata.agent.StrataAgent")
     }
