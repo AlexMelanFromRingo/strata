@@ -16,6 +16,10 @@ public final class WorldMetrics {
     private final LongAdder bytesEncoded = new LongAdder();
     private final LongAdder errors = new LongAdder();
     private final LongAdder quarantined = new LongAdder();
+    private final LongAdder recompressed = new LongAdder();
+    private final LongAdder recompressedFrom = new LongAdder();
+    private final LongAdder recompressedTo = new LongAdder();
+    private final LongAdder imported = new LongAdder();
     private final Histogram encode = new Histogram();
     private final Histogram decode = new Histogram();
 
@@ -46,6 +50,18 @@ public final class WorldMetrics {
         quarantined.increment();
     }
 
+    /** A chunk was stored anew with the dense codec: its encoded size before and after. */
+    public void recordRecompressed(long before, long after) {
+        recompressed.increment();
+        recompressedFrom.add(before);
+        recompressedTo.add(after);
+    }
+
+    /** A chunk was copied from an {@code .mca} file in the background. */
+    public void recordImported() {
+        imported.increment();
+    }
+
     public void recordEncode(long nanos) {
         encode.record(nanos);
     }
@@ -56,7 +72,8 @@ public final class WorldMetrics {
 
     public Snapshot snapshot() {
         return new Snapshot(read.sum(), written.sum(), generated.sum(), bytesRaw.sum(), bytesEncoded.sum(),
-                errors.sum(), quarantined.sum(), encode.count(), encode.percentile(0.50), encode.percentile(0.99),
+                errors.sum(), quarantined.sum(), recompressed.sum(), recompressedFrom.sum(), recompressedTo.sum(),
+                imported.sum(), encode.count(), encode.percentile(0.50), encode.percentile(0.99),
                 decode.count(), decode.percentile(0.50), decode.percentile(0.99));
     }
 
@@ -72,6 +89,10 @@ public final class WorldMetrics {
             long bytesEncoded,
             long errors,
             long quarantined,
+            long recompressed,
+            long recompressedFrom,
+            long recompressedTo,
+            long imported,
             long encodes,
             long encodeP50Nanos,
             long encodeP99Nanos,

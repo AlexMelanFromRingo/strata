@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 import org.alex_melan.strata.format.container.ContainerOptions;
 import org.bukkit.configuration.InvalidConfigurationException;
@@ -107,10 +108,19 @@ class StrataConfigTest {
         "worlds: 5",
         "paper-compatibility: whatever",
         "on-corrupt-chunk: ignore",
+        "recompression: true",
+        "recompression:\n  enabled: 1",
+        "recompression:\n  cold-after: 7",
+        "recompression:\n  cold-after: -1d",
+        "recompression:\n  cold-after: a week",
+        "recompression:\n  cpu-percent: 0",
+        "recompression:\n  cpu-percent: 101",
+        "recompression:\n  max-mspt: 0",
+        "recompression:\n  convert-mca: maybe",
     })
     void invalidValuesNameTheirKey(String yaml) {
         String key = yaml.contains("\n")
-                ? "compaction." + yaml.substring(yaml.indexOf('\n') + 1).trim().split(":")[0]
+                ? yaml.substring(0, yaml.indexOf(':')) + "." + yaml.substring(yaml.indexOf('\n') + 1).trim().split(":")[0]
                 : yaml.split(":")[0];
         assertThatThrownBy(() -> parse(yaml))
                 .isInstanceOf(StrataConfig.InvalidConfigException.class)
@@ -137,6 +147,24 @@ class StrataConfigTest {
         assertThat(parse("paper-compatibility: strict").paperCompatibility()).isEqualTo(Compatibility.STRICT);
         assertThat(parse("paper-compatibility: allow_untested").paperCompatibility())
                 .isEqualTo(Compatibility.ALLOW_UNTESTED);
+    }
+
+    @Test
+    void recompressionIsOnUnlessSwitchedOff() throws Exception {
+        assertThat(parse("mode: LAZY").recompression())
+                .isEqualTo(new Recompression(true, Duration.ofDays(7), 25, 40, false));
+        assertThat(parse("""
+                recompression:
+                  enabled: false
+                  cold-after: 12h
+                  cpu-percent: 80
+                  max-mspt: 45.5
+                  convert-mca: true
+                """).recompression()).isEqualTo(new Recompression(false, Duration.ofHours(12), 80, 45.5, true));
+        assertThat(parse("recompression:\n  cold-after: 90 S").recompression().coldAfter())
+                .isEqualTo(Duration.ofSeconds(90));
+        assertThat(parse("recompression:\n  cold-after: 0s").recompression().coldAfter()).isZero();
+        assertThat(parse("recompression:\n  enabled: false").recompression().active()).isFalse();
     }
 
     @Test

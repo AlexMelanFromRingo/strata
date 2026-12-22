@@ -2,6 +2,7 @@ package org.alex_melan.strata.plugin;
 
 import java.nio.file.Path;
 import java.util.Objects;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import org.bukkit.World;
@@ -38,15 +39,18 @@ final class WorldInitListener implements Listener {
     private final StrataStop stop;
     private final Logger log;
     private final GuardKeeper keeper;
+    private final Consumer<World> installed;
 
+    /** @param installed told of every world that Strata was installed in */
     WorldInitListener(StrataConfig config, PaperAdapter adapter, StrataBackend backend, StrataStop stop,
-            Logger log, GuardKeeper keeper) {
+            Logger log, GuardKeeper keeper, Consumer<World> installed) {
         this.config = Objects.requireNonNull(config, "config");
         this.adapter = Objects.requireNonNull(adapter, "adapter");
         this.backend = Objects.requireNonNull(backend, "backend");
         this.stop = Objects.requireNonNull(stop, "stop");
         this.log = Objects.requireNonNull(log, "log");
         this.keeper = Objects.requireNonNull(keeper, "keeper");
+        this.installed = Objects.requireNonNull(installed, "installed");
     }
 
     @EventHandler(priority = EventPriority.LOWEST)
@@ -113,6 +117,7 @@ final class WorldInitListener implements Listener {
         }
         keeper.serve(root);
         keeper.protect(root); // a world Strata runs in holds Strata data from its first save on
+        installed.accept(world);
         log.info("Strata (" + config.mode() + ") installed in world '" + name + "'");
         return true;
     }

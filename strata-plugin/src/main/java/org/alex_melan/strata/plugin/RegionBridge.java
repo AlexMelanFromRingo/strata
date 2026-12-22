@@ -28,6 +28,7 @@ import org.alex_melan.strata.format.anvil.AnvilRegionReader;
 import org.alex_melan.strata.format.anvil.RegionFileNames;
 import org.alex_melan.strata.format.codec.ChunkCodec;
 import org.alex_melan.strata.format.codec.ChunkEnvelope;
+import org.alex_melan.strata.format.codec.CodecId;
 import org.alex_melan.strata.format.codec.DictionaryResolver;
 import org.alex_melan.strata.format.codec.EncodedChunk;
 import org.alex_melan.strata.format.container.ChunkEntry;
@@ -111,6 +112,13 @@ public final class RegionBridge {
     /** A chunk's NBT and the time it was written, for tools that read a whole region. */
     public record StoredChunk(byte[] nbt, int timestamp) {}
 
+    /**
+     * A chunk record as it is stored, for {@link #replace}.
+     *
+     * @param version how often the slot had been written or deleted through this bridge
+     */
+    record StoredRecord(EncodedChunk chunk, int timestamp, int version) {}
+
     private final Context ctx;
     private final StorageType type;
     private final ChunkEncoder encoder;
@@ -141,6 +149,8 @@ public final class RegionBridge {
      * one is checked before it is replaced ({@link #protect}): its damage would otherwise go unnoticed.
      */
     private final BitSet intact = new BitSet(CHUNKS);
+    /** How often each slot was written or deleted since the region was opened; see {@link StoredRecord}. */
+    private final int[] versions = new int[CHUNKS];
     private boolean closed;
 
     private RegionBridge(Context ctx, StorageType type, ChunkEncoder encoder, int regionX, int regionZ, Path dir,
@@ -419,6 +429,7 @@ public final class RegionBridge {
             ctx.metrics().recordError();
             throw e;
         }
+        versions[index]++;
         intact.set(index);
         ctx.quarantine().clear(file, index);
         ctx.metrics().recordWrite(chunk.rawLength(), chunk.body().length);
@@ -445,6 +456,7 @@ public final class RegionBridge {
             ctx.metrics().recordError();
             throw e;
         }
+        versions[index]++;
         ctx.quarantine().clear(file, index);
         compactIfDue();
     }
@@ -461,6 +473,74 @@ public final class RegionBridge {
         }
         AnvilRegionReader reader = mcaReader;
         return reader != null ? reader.has(localX, localZ) : mcaPresent == null || mcaPresent[index];
+    }
+
+    // --- in the background (Recompressor) ------------------------------------------------------------------------------
+
+    /**
+     * The chunk record of a slot for {@link #replace}; null if there is none. A failure is remembered for quarantine
+     * like the server's, but never triggers {@code on-corrupt-chunk: shutdown}.
+     */
+    synchronized @Nullable StoredRecord readStored(int localX, int localZ) throws IOException {
+        int index = index(localX, localZ);
+        ensureOpen();
+        ChunkEntry entry = container.entry(localX, localZ).orElse(null);
+        return entry == null || entry.tombstone() ? null
+                : new StoredRecord(readRecord(localX, localZ, index, entry, false), entry.timestamp(), versions[index]);
+    }
+
+    /**
+     * Stores the same chunk in another encoding, with its old time, unless the server has written or deleted the slot
+     * since {@code old} was read: its version always wins.
+     *
+     * @param chunk decodes to the content of {@code old}
+     * @return whether it was stored
+     */
+    synchronized boolean replace(int localX, int localZ, StoredRecord old, EncodedChunk chunk) throws IOException {
+        int index = index(localX, localZ);
+        ensureOpen();
+        if (versions[index] != old.version()) {
+            return false;
+        }
+        container.write(localX, localZ, chunk, old.timestamp());
+        intact.set(index);
+        ctx.metrics().recordRecompressed(old.chunk().body().length, chunk.body().length);
+        return true;
+    }
+
+    /** Slots with a chunk that only the {@code .mca} has. */
+    synchronized int[] unconvertedIndexes() {
+        ensureOpen();
+        AnvilRegionReader reader = mcaReader;
+        return !lazy || reader == null ? new int[0]
+                : reader.presentIndexes().filter(i -> container.entry(i % SIDE, i / SIDE).isEmpty()).toArray();
+    }
+
+    /** The chunk of a slot that only the {@code .mca} has; null if Strata has a record or tombstone, or nobody has it. */
+    synchronized @Nullable StoredChunk readUnconverted(int localX, int localZ) throws IOException {
+        index(localX, localZ);
+        ensureOpen();
+        return container.entry(localX, localZ).isPresent() ? null : read(localX, localZ);
+    }
+
+    /** Stores a chunk of the {@code .mca} with its time there, unless the server has written or deleted it by now. */
+    synchronized boolean addConverted(int localX, int localZ, EncodedChunk chunk, int timestamp) throws IOException {
+        int index = index(localX, localZ);
+        ensureOpen();
+        if (container.entry(localX, localZ).isPresent()) {
+            return false;
+        }
+        container.write(localX, localZ, chunk, timestamp);
+        versions[index]++;
+        intact.set(index);
+        ctx.metrics().recordImported();
+        return true;
+    }
+
+    /** Compacts the container if {@link #replace} has left enough garbage. */
+    synchronized void compactAfterReplacing() {
+        ensureOpen();
+        compactIfDue();
     }
 
     /** Writes a checkpoint and forces completed writes to disk. */
@@ -493,9 +573,9 @@ public final class RegionBridge {
         if (reason == null && entry.corrupted()) {
             reason = "the record is corrupted (its checksum failed when the region was opened or read)";
         }
-        if (reason == null && entry.dictId() != 0 && !dictionaryLoads(entry.dictId())) {
-            reason = "zstd dictionary 0x%08x, which the record needs, is missing or cannot be loaded"
-                    .formatted(entry.dictId());
+        if (reason == null && !dictionaryLoads(entry)) {
+            reason = "%s 0x%08x, which the record needs, is missing or cannot be loaded".formatted(
+                    entry.codec() == CodecId.DENSE ? "dense model" : "zstd dictionary", entry.dictId());
         }
         if (reason == null && !intact.get(index)) {
             try {
@@ -510,12 +590,9 @@ public final class RegionBridge {
         }
     }
 
-    private boolean dictionaryLoads(int dictId) {
-        try {
-            return ctx.dictionaries().resolve(dictId).isPresent();
-        } catch (UncheckedIOException | IllegalArgumentException e) {
-            return false;
-        }
+    /** Whether the dictionary or model of a record that is neither a tombstone nor corrupted can be loaded. */
+    private boolean dictionaryLoads(ChunkEntry entry) {
+        return ChunkCodec.canResolve(Objects.requireNonNull(entry.codec()), entry.dictId(), ctx.dictionaries());
     }
 
     /**
@@ -666,7 +743,7 @@ public final class RegionBridge {
             ctx.quarantine().readFailed(file, index, entry, where(index), e, false);
             return false;
         }
-        if (entry.dictId() != 0 && !dictionaryLoads(entry.dictId())) {
+        if (!dictionaryLoads(entry)) {
             return false;
         }
         if (!ctx.config().verifyWrites()) {

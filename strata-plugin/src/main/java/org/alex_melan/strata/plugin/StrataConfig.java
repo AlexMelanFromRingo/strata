@@ -1,9 +1,12 @@
 package org.alex_melan.strata.plugin;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.alex_melan.strata.format.codec.ChunkCodec;
 import org.alex_melan.strata.format.container.ContainerOptions;
 import org.bukkit.configuration.ConfigurationSection;
@@ -23,6 +26,7 @@ import org.jspecify.annotations.Nullable;
  * @param worlds {@code worlds}: names of the worlds Strata is installed into, without case; {@code "*"} means all
  * @param paperCompatibility {@code paper-compatibility}: strict, fingerprint or allow-untested
  * @param onCorruptChunk {@code on-corrupt-chunk}: quarantine or shutdown
+ * @param recompression the {@code recompression} section
  */
 public record StrataConfig(
         Mode mode,
@@ -33,7 +37,8 @@ public record StrataConfig(
         long compactionMinGarbageBytes,
         List<String> worlds,
         Compatibility paperCompatibility,
-        CorruptChunkPolicy onCorruptChunk) {
+        CorruptChunkPolicy onCorruptChunk,
+        Recompression recompression) {
 
     /** The values used for missing keys; the shipped {@code config.yml} spells out the same values. */
     public static final StrataConfig DEFAULTS = new StrataConfig(Mode.LAZY, ChunkCodec.DEFAULT_LEVEL, true, 256,
@@ -52,7 +57,16 @@ public record StrataConfig(
         Objects.requireNonNull(mode, "mode");
         Objects.requireNonNull(paperCompatibility, "paperCompatibility");
         Objects.requireNonNull(onCorruptChunk, "onCorruptChunk");
+        Objects.requireNonNull(recompression, "recompression");
         worlds = List.copyOf(worlds);
+    }
+
+    /** With the default {@code recompression} section. */
+    public StrataConfig(Mode mode, int zstdLevel, boolean verifyWrites, int checkpointEvery,
+            double compactionGarbageRatio, long compactionMinGarbageBytes, List<String> worlds,
+            Compatibility paperCompatibility, CorruptChunkPolicy onCorruptChunk) {
+        this(mode, zstdLevel, verifyWrites, checkpointEvery, compactionGarbageRatio, compactionMinGarbageBytes, worlds,
+                paperCompatibility, onCorruptChunk, Recompression.DEFAULTS);
     }
 
     /**
@@ -82,7 +96,21 @@ public record StrataConfig(
         CorruptChunkPolicy onCorrupt = named(c.get("on-corrupt-chunk"), "on-corrupt-chunk",
                 CorruptChunkPolicy.class, d.onCorruptChunk());
         return new StrataConfig(mode, level, verify, checkpointEvery, ratio, minGarbage, worlds, compatibility,
-                onCorrupt);
+                onCorrupt, recompression(c, d.recompression()));
+    }
+
+    private static Recompression recompression(ConfigurationSection c, Recompression d) throws InvalidConfigException {
+        Object section = c.get("recompression");
+        if (section != null && !(section instanceof ConfigurationSection)) {
+            throw invalid("recompression", section, "a section with enabled, cold-after, cpu-percent, max-mspt and"
+                    + " convert-mca");
+        }
+        return new Recompression(
+                bool(c, "recompression.enabled", d.enabled()),
+                duration(c, "recompression.cold-after", d.coldAfter()),
+                (int) integer(c, "recompression.cpu-percent", d.cpuPercent(), 1, 100),
+                decimal(c, "recompression.max-mspt", d.maxMspt(), 1, 1000),
+                bool(c, "recompression.convert-mca", d.convertMca()));
     }
 
     /**
@@ -103,14 +131,16 @@ public record StrataConfig(
         return worldName.toLowerCase(Locale.ROOT).replace(' ', '_');
     }
 
-    /** The keys {@link #from} reads, with those of the {@code compaction} section; {@code debug} is the command's. */
+    /** The keys {@link #from} reads, with those of its sections; {@code debug} is the command's. */
     private static final java.util.Set<String> KNOWN_KEYS = java.util.Set.of("mode", "zstd-level", "verify-writes",
             "checkpoint-every", "compaction", "compaction.garbage-ratio", "compaction.min-garbage-bytes", "worlds",
-            "paper-compatibility", "on-corrupt-chunk", "debug");
+            "paper-compatibility", "on-corrupt-chunk", "recompression", "recompression.enabled",
+            "recompression.cold-after", "recompression.cpu-percent", "recompression.max-mspt",
+            "recompression.convert-mca", "debug");
 
     /**
      * The keys of {@code c} that Strata does not know (a typo would otherwise silently leave a setting at its default),
-     * in file order, those of the {@code compaction} section as {@code compaction.<key>}.
+     * in file order, those of a section as {@code <section>.<key>}.
      */
     public static List<String> unknownKeys(ConfigurationSection c) {
         List<String> unknown = new ArrayList<>();
@@ -202,6 +232,28 @@ public record StrataConfig(
             throw invalid(key, value, "a number from " + min + " to " + max);
         }
         return n;
+    }
+
+    private static final Pattern DURATION = Pattern.compile("(\\d{1,6}) ?([smhd])");
+
+    /** A whole number with a unit: {@code 90s}, {@code 30m}, {@code 12h}, {@code 7d}. */
+    private static Duration duration(ConfigurationSection c, String key, Duration fallback)
+            throws InvalidConfigException {
+        Object value = c.get(key);
+        if (value == null) {
+            return fallback;
+        }
+        Matcher m = DURATION.matcher(value.toString().trim().toLowerCase(Locale.ROOT));
+        if (!m.matches()) {
+            throw invalid(key, value, "a time such as 12h or 7d (s, m, h or d)");
+        }
+        long n = Long.parseLong(m.group(1));
+        return switch (m.group(2)) {
+            case "s" -> Duration.ofSeconds(n);
+            case "m" -> Duration.ofMinutes(n);
+            case "h" -> Duration.ofHours(n);
+            default -> Duration.ofDays(n);
+        };
     }
 
     private static List<String> worlds(@Nullable Object value, List<String> fallback) throws InvalidConfigException {

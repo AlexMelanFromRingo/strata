@@ -8,10 +8,14 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Stream;
+import org.alex_melan.strata.format.StrataFormatException;
+import org.alex_melan.strata.format.codec.dense.DenseModels;
 import org.bukkit.Bukkit;
+import org.bukkit.World;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.jspecify.annotations.Nullable;
 
@@ -37,6 +41,7 @@ public final class StrataPlugin extends JavaPlugin {
 
     private final StrataBootstrap.@Nullable Handover handover;
     private @Nullable GuardKeeper keeper;
+    private @Nullable Recompressor recompressor;
     /** The server had loaded worlds when this plugin was enabled: /reload or a plugin manager (ruling R16). */
     private boolean enabledIntoRunningServer;
 
@@ -121,26 +126,46 @@ public final class StrataPlugin extends JavaPlugin {
             refuse(e.getMessage(), shutdown);
             return;
         }
-        prepareForShutdown(adapterClass, log);
+        try {
+            prepareForShutdown(adapterClass, log);
+        } catch (StrataFormatException e) {
+            refuse(e.getMessage(), shutdown);
+            return;
+        }
 
         GuardKeeper guard = startKeeper(log);
         if (handover != null && handover.openedRoot() != null) {
             guard.protect(handover.openedRoot());
         }
         StrataBackend backend = new StrataBackend(config, log, shutdown);
-        getServer().getPluginManager().registerEvents(
-                new WorldInitListener(config, adapter, backend, stopper(log, shutdown), log, guard), this);
+        Recompressor background = new Recompressor(config.recompression(), getServer()::getAverageTickTime,
+                () -> System.currentTimeMillis() / 1000, log);
+        recompressor = background;
+        getServer().getPluginManager().registerEvents(new RecompressionListener(background), this);
+        getServer().getPluginManager().registerEvents(new WorldInitListener(config, adapter, backend,
+                stopper(log, shutdown), log, guard, world -> recompress(background, backend, world)), this);
         getServer().getPluginManager().registerEvents(new ChunkGenerationListener(backend), this);
         StrataCommand command = new StrataCommand(this, backend, log, StrataCommand.debugEnabled(getConfig()),
-                () -> AgentMode.describe(hooks()));
+                () -> List.of(AgentMode.describe(hooks()), "Background recompression: " + background.describe()));
         getLifecycleManager().registerEventHandler(LifecycleEvents.COMMANDS, event -> event.registrar()
                 .register("strata", "Strata world storage: status, export, verify", List.of(), command));
         log.info("Strata " + getPluginMeta().getVersion() + " enabled: mode " + config.mode() + ", zstd level "
                 + config.zstdLevel() + ", worlds " + config.worlds() + ". " + AgentMode.describe(hooks()));
     }
 
+    /** Strata serves this world from now on: its cold chunks may be recompressed. */
+    private static void recompress(Recompressor recompressor, StrataBackend backend, World world) {
+        Path dimension = world.getWorldPath();
+        backend.existingWorld(StrataBackend.worldRootOf(dimension)).ifPresent(
+                served -> recompressor.add(served, dimension, OptionalLong.of(world.getSeed())));
+    }
+
     @Override
     public void onDisable() {
+        Recompressor background = recompressor;
+        if (background != null) {
+            background.stop();
+        }
         // No region file to close: Paper saves and closes them after this (see the class description). Paper writes
         // level.dat once more after this, too: the keeper and the exit hook arm it again.
         GuardKeeper guard = keeper;
@@ -294,8 +319,9 @@ public final class StrataPlugin extends JavaPlugin {
     }
 
     /** Loads what region I/O needs after the plugin's class loader is closed (see {@link ClassPreloader}). */
-    private void prepareForShutdown(String adapterClass, Logger log) {
+    private void prepareForShutdown(String adapterClass, Logger log) throws StrataFormatException {
         com.github.luben.zstd.util.Native.load(); // the native library is a resource of this jar
+        DenseModels.loadAll(); // so are the dense models
         String adapterPackage = adapterClass.substring(0, adapterClass.lastIndexOf('.') + 1).replace('.', '/');
         try {
             int n = ClassPreloader.preload(getFile().toPath(), getClassLoader(), List.of(

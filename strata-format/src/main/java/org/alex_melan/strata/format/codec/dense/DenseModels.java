@@ -2,24 +2,28 @@ package org.alex_melan.strata.format.codec.dense;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
 import org.alex_melan.strata.format.MissingDictionaryException;
 import org.alex_melan.strata.format.StrataFormatException;
+import org.jspecify.annotations.Nullable;
 
 /**
  * The dense models that come with Strata. Every model that a released version has written chunks with stays in the
  * program for ever, so unlike dictionaries they need no copy in the world.
  *
  * <p>The folder {@code /org/alex_melan/strata/dense/} of the class path holds a file {@code <id>.stdm} for each and
- * {@code index.properties}, whose key {@code default} names the one for new chunks.
+ * {@code index.properties}: its key {@code models} lists them all, {@code default} names the one for new chunks.
  */
 public final class DenseModels {
 
     private static final String FOLDER = "/org/alex_melan/strata/dense/";
 
     private static final Map<Integer, DenseModel> LOADED = new ConcurrentHashMap<>();
+    private static volatile @Nullable DenseModel newest;
 
     private DenseModels() {}
 
@@ -29,13 +33,38 @@ public final class DenseModels {
      * @throws StrataFormatException if the program's files are damaged or incomplete
      */
     public static DenseModel newest() throws StrataFormatException {
+        DenseModel model = newest;
+        if (model == null) {
+            newest = model = byId(ids("default").getFirst());
+        }
+        return model;
+    }
+
+    /**
+     * Loads every model. A program whose class path may go away while it still reads chunks (a plugin, when its server
+     * stops) needs them in memory.
+     *
+     * @throws StrataFormatException if the program's files are damaged or incomplete
+     */
+    public static void loadAll() throws StrataFormatException {
+        newest();
+        for (int id : ids("models")) {
+            byId(id);
+        }
+    }
+
+    private static List<Integer> ids(String key) throws StrataFormatException {
         Properties index = new Properties();
         try (InputStream in = DenseModels.class.getResourceAsStream(FOLDER + "index.properties")) {
             if (in == null) {
                 throw new StrataFormatException("This copy of Strata has no dense models");
             }
             index.load(in);
-            return byId(Integer.parseUnsignedInt(index.getProperty("default", ""), 16));
+            List<Integer> ids = new ArrayList<>();
+            for (String id : index.getProperty(key, "").trim().split("[ ,]+")) {
+                ids.add(Integer.parseUnsignedInt(id, 16));
+            }
+            return ids;
         } catch (NumberFormatException e) {
             throw new StrataFormatException("The list of dense models in this copy of Strata is damaged", e);
         } catch (StrataFormatException e) {

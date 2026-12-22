@@ -25,6 +25,20 @@ compaction:
   garbage-ratio: 0.25
   min-garbage-bytes: 262144
 
+# Chunks that nobody has changed for a while are stored anew in a much denser form, in the background: a third of the
+# size, but a millisecond or two more to load. Every chunk is decoded again and compared before it replaces the old one.
+#   enabled     - whether to do that.
+#   cold-after  - how long a chunk must have stayed unchanged: a number and s, m, h or d (90s, 30m, 12h, 7d).
+#   cpu-percent - how much of one processor core the work may take, 1 to 100.
+#   max-mspt    - the work pauses while the server's average tick takes longer than this many milliseconds.
+#   convert-mca - also move chunks that are still in .mca files to Strata, without waiting until the server writes them.
+recompression:
+  enabled: true
+  cold-after: 7d
+  cpu-percent: 25
+  max-mspt: 40
+  convert-mca: false
+
 # Worlds that use Strata, by name; "*" means all of them.
 worlds: ["*"]
 

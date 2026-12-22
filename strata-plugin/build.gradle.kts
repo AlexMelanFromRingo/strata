@@ -28,6 +28,7 @@ dependencies {
     // lz4 data (R3), both of which Paper provides at runtime only.
     testImplementation("io.papermc.paper:paper-api:26.1.2.build.74-stable")
     testImplementation("at.yawk.lz4:lz4-java:1.10.1")
+    testImplementation(testFixtures(project(":strata-format")))
 
     // Explicit configuration: paperweight also publishes a "reobf" variant, which we do not want
     // (Paper 26.x ships Mojang-mapped, so the plain jar is the final artifact).

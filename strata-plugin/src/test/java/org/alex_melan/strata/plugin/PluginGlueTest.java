@@ -104,6 +104,9 @@ class PluginGlueTest {
                 .hasMessageContaining("cannot reflect on this JVM");
     }
 
+    /** The worlds that {@link WorldInitListener} reported as installed. */
+    private final List<World> installed = new java.util.ArrayList<>();
+
     private GuardKeeper keeper() {
         StrataBootstrapTest.RecordingLog guardLog = new StrataBootstrapTest.RecordingLog();
         ExitGuard exit = new ExitGuard(guardLog, () -> false, java.time.Duration.ofSeconds(1), hook -> {});
@@ -119,7 +122,8 @@ class PluginGlueTest {
             boolean worldsLoadedAtEnable) {
         StrataStop stop =
                 new StrataStop(StrataStop.serverStarted(worldsLoadedAtEnable, keeper), keeper, shutdown, halt);
-        return new WorldInitListener(cfg, new RecordingAdapter(), backend, stop, log.logger(), keeper);
+        return new WorldInitListener(cfg, new RecordingAdapter(), backend, stop, log.logger(), keeper,
+                installed::add);
     }
 
     /** Makes {@code folder} unreadable; false where permissions do not apply (not POSIX, or running as root). */

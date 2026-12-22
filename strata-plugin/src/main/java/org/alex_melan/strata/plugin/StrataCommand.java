@@ -43,15 +43,15 @@ final class StrataCommand implements BasicCommand {
     private final Logger log;
     /** {@code debug: true} in {@code config.yml}: {@code /strata debug ...} exists. */
     private final boolean debug;
-    /** The line about the integration into Paper ({@link AgentMode#describe}). */
-    private final Supplier<String> integration;
+    /** The lines of {@code status} that are not about one world. */
+    private final Supplier<List<String>> general;
 
-    StrataCommand(Plugin plugin, StrataBackend backend, Logger log, boolean debug, Supplier<String> integration) {
+    StrataCommand(Plugin plugin, StrataBackend backend, Logger log, boolean debug, Supplier<List<String>> general) {
         this.plugin = Objects.requireNonNull(plugin, "plugin");
         this.backend = Objects.requireNonNull(backend, "backend");
         this.log = Objects.requireNonNull(log, "log");
         this.debug = debug;
-        this.integration = Objects.requireNonNull(integration, "integration");
+        this.general = Objects.requireNonNull(general, "general");
     }
 
     /** Whether {@code config.yml} switches the developer commands on: only a literal {@code debug: true} does. */
@@ -70,7 +70,7 @@ final class StrataCommand implements BasicCommand {
         String sub = args.length == 0 ? "" : args[0].toLowerCase(Locale.ROOT);
         switch (sub) {
             case "status" -> {
-                sender.sendPlainMessage(integration.get());
+                general.get().forEach(sender::sendPlainMessage);
                 statusLines(backend.worlds()).forEach(sender::sendPlainMessage);
             }
             case "export" -> export(sender, args);
@@ -306,7 +306,7 @@ final class StrataCommand implements BasicCommand {
         });
     }
 
-    /** {@code /strata status} after its first line: one block per world (spec 6.10). */
+    /** {@code /strata status} after its general lines: one block per world (spec 6.10). */
     static List<String> statusLines(List<WorldBackend> worlds) {
         List<String> lines = new ArrayList<>();
         if (worlds.isEmpty()) {
@@ -325,6 +325,14 @@ final class StrataCommand implements BasicCommand {
             lines.add("  encode p50/p99: " + millis(m.encodeP50Nanos()) + " / " + millis(m.encodeP99Nanos())
                     + " (" + m.encodes() + "), decode p50/p99: " + millis(m.decodeP50Nanos()) + " / "
                     + millis(m.decodeP99Nanos()) + " (" + m.decodes() + ")");
+            if (m.recompressed() > 0) {
+                lines.add("  recompressed: " + m.recompressed() + " chunks, " + bytes(m.recompressedFrom()) + " -> "
+                        + bytes(m.recompressedTo()) + String.format(Locale.ROOT, " (%.2fx)",
+                                (double) m.recompressedFrom() / m.recompressedTo()));
+            }
+            if (m.imported() > 0) {
+                lines.add("  moved from .mca files: " + m.imported() + " chunks");
+            }
             lines.add("  errors: " + m.errors() + ", quarantined: " + m.quarantined()
                     + (m.quarantined() > 0 ? " (see " + world.root().resolve("strata/quarantine") + ")" : ""));
         }

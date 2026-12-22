@@ -143,7 +143,7 @@ class RecompressTest {
     }
 
     @Test
-    void aDamagedChunkIsReportedAndLeft(@TempDir Path w) throws IOException {
+    void aRegionWithADamagedChunkIsReportedAndLeft(@TempDir Path w) throws IOException {
         TestWorlds.withTerrain(w);
         assertThat(CliRun.of("convert", w).exit()).isZero();
         Path strata = w.resolve(REGION).resolve("r.0.0.strata");
@@ -155,10 +155,13 @@ class RecompressTest {
             channel.write(ByteBuffer.wrap(new byte[] {1, 2, 3, 4, 5}), damaged.offset() + 32 + 20);
         }
 
+        byte[] before = Files.readAllBytes(strata);
+
         CliRun recompress = CliRun.of("recompress", w);
 
         assertThat(recompress.exit()).isEqualTo(1);
-        assertThat(recompress.err()).contains("r.0.0.strata").contains("left as it is");
+        assertThat(recompress.err()).contains("r.0.0.strata chunk (5,0)").contains("not recompressed because of that");
+        assertThat(Files.readAllBytes(strata)).isEqualTo(before);
         try (RegionContainer container = RegionContainer.openReadOnly(strata, 0, 0)) {
             assertThat(container.presentIndexes().count()).isEqualTo(41);
             assertThatThrownBy(() -> container.read(damaged.index() & 31, damaged.index() >> 5))

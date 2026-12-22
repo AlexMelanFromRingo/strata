@@ -35,7 +35,7 @@ class StrataCommandTest {
         CapturedLog log = new CapturedLog();
         StrataBackend backend = new StrataBackend(TestSupport.config(Mode.LAZY), log.logger(), new FakeShutdown());
         return new StrataCommand(fake(Plugin.class), backend, log.logger(), debug,
-                () -> "Paper integration: mode A");
+                () -> List.of("Paper integration: mode A"));
     }
 
     private String reply(StrataCommand command, String... args) {

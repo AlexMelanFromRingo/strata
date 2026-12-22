@@ -1,3 +1,7 @@
+plugins {
+    `java-test-fixtures`
+}
+
 dependencies {
     // Exposed as API: the plugin and the CLI get it transitively and shade it (never relocated: JNI).
     api("com.github.luben:zstd-jni:1.6.0-2")

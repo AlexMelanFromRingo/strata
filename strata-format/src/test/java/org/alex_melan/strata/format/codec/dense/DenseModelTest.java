@@ -22,6 +22,8 @@ class DenseModelTest {
         assertThat(model.id()).isNotZero();
         assertThat(DenseModels.byId(model.id())).isSameAs(model);
         assertThat(DenseModel.load(model.toBytes()).id()).isEqualTo(model.id());
+        DenseModels.loadAll();
+        assertThat(DenseModels.newest()).isSameAs(model);
     }
 
     @Test

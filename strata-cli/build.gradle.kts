@@ -5,6 +5,7 @@ plugins {
 dependencies {
     implementation(project(":strata-format"))
     implementation("info.picocli:picocli:4.7.7")
+    testImplementation(testFixtures(project(":strata-format")))
     // Standalone CLI has no Paper to provide it (the plugin uses compileOnly)
     implementation("at.yawk.lz4:lz4-java:1.10.1")
 }
