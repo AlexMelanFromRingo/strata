@@ -16,17 +16,94 @@ import org.jspecify.annotations.Nullable;
 final class BlockCoder {
 
     private static final int SET_SECTION = 30;
-    private static final int SET_ROW = 32;
-    private static final int SET_EASY = 33; // and 34
+    private static final int SET_RUN = 33; // and 34
     private static final int SET_RECENT = 35; // to 40
     private static final int SET_STATE = 41;
     private static final int SET_LITERAL = 42; // and 43
     private static final int SET_PALETTE = 44; // to 47
 
-    /** The view has two cells of margin at the west, north and bottom and one at the east and south. */
-    private static final int ROW = 19;
+    /**
+     * The neighbours of a cell as bits of a mask, in the order in which they are candidates when the mask is rotated by
+     * {@link #ROTATE}: w, n, d, d-s, d-n, n-e, d-e, n-w, d-w (d is down). Bits 0 to 15 stand for x-1, 16 to 31 for x and
+     * 32 to 47 for x+1.
+     */
+    private static final int ROTATE = 16;
 
-    private static final int LAYER = ROW * ROW;
+    private static final long WEST = 1L << 16;
+    private static final long NORTH = 1L << 17;
+    private static final long BELOW = 1L << 18;
+    private static final long NEAR = WEST | NORTH | BELOW | 3L << 19 | 3L << 33 | 3L << 1;
+    /** In addition to the near ones: w-w, n-n, d-d and the other corners of the layer below. */
+    private static final int WEST_2 = 0;
+
+    private static final int NORTH_2 = 21;
+    private static final int BELOW_2 = 22;
+    private static final long LANES = 0x0000FFFFFFFFFFFFL;
+    /** For each bit of a rotated mask the distance to that neighbour. */
+    private static final int[] DISTANCE = new int[64];
+
+    /** For each x and z of a cell the sides of the chunk at which it lies. */
+    private static final byte[] EDGES = new byte[256];
+    /** For each pattern of equal neighbours the one that is likeliest right: 0 west, 1 north, 2 below. */
+    private static final byte[] GUESS = new byte[1 << 10];
+
+    static {
+        for (int i = 0; i < 256; i++) {
+            int x = i & 15;
+            int z = i >> 4;
+            EDGES[i] = (byte) ((x == 0 ? 1 : 0) | (z == 0 ? 2 : 0) | (x == 15 ? 4 : 0) | (z == 15 ? 8 : 0));
+        }
+        for (int i = 0; i < GUESS.length; i++) {
+            GUESS[i] = (byte) guess(i);
+        }
+        for (int lane = 0; lane < 3; lane++) {
+            int x = (lane - 1) * BlockView.CELL;
+            int bit = lane * 16 - ROTATE & 63;
+            DISTANCE[bit + 1] = x - BlockView.ROW;
+            DISTANCE[bit + 2] = x - BlockView.LAYER;
+            DISTANCE[bit + 3] = x - BlockView.LAYER + BlockView.ROW;
+            DISTANCE[bit + 4] = x - BlockView.LAYER - BlockView.ROW;
+        }
+        DISTANCE[0] = -BlockView.CELL;
+    }
+
+    /** The edge between two materials mostly runs along an axis, and the likeliest neighbour lies along it. */
+    private static int guess(int pattern) {
+        boolean noW = (pattern & 1) != 0;
+        boolean noN = (pattern & 2) != 0;
+        boolean noD = (pattern & 4) != 0;
+        boolean wIsN = (pattern & 8) != 0;
+        boolean dIsW = (pattern & 16) != 0;
+        boolean dIsN = (pattern & 32) != 0;
+        boolean nwIsN = (pattern & 64) != 0;
+        boolean nwIsW = (pattern & 128) != 0;
+        boolean dwIsD = (pattern & 256) != 0;
+        boolean dnIsD = (pattern & 512) != 0;
+        if (noW && noN) {
+            return 2;
+        }
+        if (noW) {
+            return dnIsD || noD ? 1 : 2;
+        }
+        if (noN) {
+            return dwIsD || noD ? 0 : 2;
+        }
+        if (wIsN) {
+            return 0;
+        }
+        if (dIsW || dIsN) {
+            return 2;
+        }
+        if (nwIsN) {
+            return 0;
+        }
+        if (nwIsW) {
+            return 1;
+        }
+        return noD ? 0 : 2;
+    }
+
+    private static final int MAX_CANDIDATES = 5;
     private static final int RECENT = 48;
     private static final int RECENT_TRIES = 24;
 
@@ -37,6 +114,7 @@ final class BlockCoder {
     private final int stone;
     private final int deepslate;
     private final int bedrock;
+    private final int lastState;
 
     private NbtCoder nbt;
     private Gradient gradient;
@@ -53,13 +131,10 @@ final class BlockCoder {
     char[] cell = new char[0];
 
     /**
-     * The states as the predictions see them, with a margin of zeros: bedrock that the noise explains is hidden, and
-     * in the transition from stone to deepslate both count as deepslate. Nothing is read here or in {@link #rows}
-     * that has not been written in the same chunk, except the margins, which are never written.
+     * The states as the predictions see them: bedrock that the noise explains is hidden, and
+     * in the transition from stone to deepslate both count as deepslate.
      */
-    private char[] view = new char[0];
-    /** For each row the state that fills it (as seen in the view), or 0. */
-    private char[] rows = new char[0];
+    private final BlockView view = new BlockView();
 
     private final char[] recent = new char[RECENT];
     private int recentCount;
@@ -73,6 +148,7 @@ final class BlockCoder {
         this.stone = states.indexOf("minecraft:stone");
         this.deepslate = states.indexOf("minecraft:deepslate[axis=y]");
         this.bedrock = states.indexOf("minecraft:bedrock");
+        this.lastState = states.size();
     }
 
     /** Prepares for a chunk with so many sections, whose lowest cell is at {@code minY}. */
@@ -96,22 +172,13 @@ final class BlockCoder {
         this.recent[0] = 0;
         if (sections * ChunkParts.CELLS > cell.length) {
             cell = new char[sections * ChunkParts.CELLS];
-            view = new char[(sections * 16 + 2) * LAYER];
-            rows = new char[(sections * 16 + 1) * 18];
+            view.reserve(sections * 16);
         }
     }
 
     /** How many elements of {@link #cell} belong to the chunk. */
     int cellCount() {
         return sections * ChunkParts.CELLS;
-    }
-
-    private static int viewIndex(int y, int z, int x) {
-        return (y + 2) * LAYER + (z + 2) * ROW + x + 2;
-    }
-
-    private static int rowIndex(int y, int z) {
-        return (y + 1) * 18 + z + 1;
     }
 
     void code() throws StrataFormatException {
@@ -162,9 +229,7 @@ final class BlockCoder {
         Arrays.fill(cell, start, start + ChunkParts.CELLS, (char) state);
         for (int y = section * 16; y < section * 16 + 16; y++) {
             for (int z = 0; z < 16; z++) {
-                int at = viewIndex(y, z, 0);
-                Arrays.fill(view, at, at + 16, (char) state);
-                rows[rowIndex(y, z)] = (char) state;
+                view.fill(BlockView.at(y, z, 0), 16, state);
             }
         }
     }
@@ -173,35 +238,26 @@ final class BlockCoder {
         int height = minY + y;
         boolean mixed = gradient.deepslateLayer(height);
         boolean dithered = gradient.bedrockLayer(height, minY);
+        boolean gaps = y == 0 || dithered || gradient.bedrockLayer(height - 1, minY);
         if (height > 0 && !mixed && gradient.deepslateLayer(height - 1)) {
             replace(y - 2, deepslate, stone);
             replace(y - 1, deepslate, stone);
         }
         for (int z = 0; z < 16; z++) {
-            boolean broken = false;
-            brokenUntil = 0;
-            if (!dithered) {
-                int d = rows[rowIndex(y - 1, z)];
-                if (d != 0
-                        && (z == 0 || d == rows[rowIndex(y, z - 1)] && d == rows[rowIndex(y - 1, z - 1)])
-                        && (z == 15 || d == rows[rowIndex(y - 1, z + 1)])) {
-                    if (row(y, z, d, height, mixed)) {
+            int uniform = dithered || y == 0 ? 0 : view.uniformNeighbours(y, z);
+            int row = BlockView.at(y, z, 0);
+            for (int x = 0; x < 16; ) {
+                int at = row + x * BlockView.CELL;
+                if ((uniform >> x & 1) != 0) {
+                    int state = view.get(at - BlockView.LAYER);
+                    if (state != 0 && (x == 0 || state == view.get(at - BlockView.CELL))) {
+                        x += run(y, z, x, at, Integer.numberOfTrailingZeros(~(uniform >> x)), state, height, mixed);
                         continue;
                     }
-                    broken = true;
                 }
+                hard(y << 8 | z << 4 | x, at, x, z, height, mixed, dithered, gaps);
+                x++;
             }
-            for (int x = 0; x < 16; ) {
-                x = cell(y, z, x, height, mixed, dithered, broken);
-            }
-            int at = viewIndex(y, z, 0);
-            int first = view[at];
-            for (int x = 1; x < 16 && first != 0; x++) {
-                if (view[at + x] != first) {
-                    first = 0;
-                }
-            }
-            rows[rowIndex(y, z)] = (char) first;
         }
     }
 
@@ -210,291 +266,196 @@ final class BlockCoder {
             return;
         }
         for (int z = 0; z < 16; z++) {
-            int at = viewIndex(y, z, 0);
-            for (int x = 0; x < 16; x++) {
-                if (view[at + x] == from) {
-                    view[at + x] = (char) to;
+            int at = BlockView.at(y, z, 0);
+            for (int x = 0; x < 16; x++, at += BlockView.CELL) {
+                if (view.get(at) == from) {
+                    view.set(at, to);
                 }
             }
-            if (rows[rowIndex(y, z)] == from) {
-                rows[rowIndex(y, z)] = (char) to;
-            }
         }
-    }
-
-    /** Codes whether the whole row is what its neighbours are. */
-    private boolean row(int y, int z, int state, int height, boolean mixed) {
-        int start = y << 8 | z << 4;
-        boolean same = !cm.decoding();
-        for (int x = 0; x < 16 && same; x++) {
-            same = cell[start + x] == (mixed && state == deepslate ? expected(x, height, z) : state);
-        }
-        int more = (y > 1 && rows[rowIndex(y - 2, z)] == state ? 1 : 0)
-                | (z > 1 && rows[rowIndex(y, z - 2)] == state ? 2 : 0)
-                | (z == 0 ? 4 : 0)
-                | (z == 15 ? 8 : 0);
-        cm.base[0] = Logistic.hash(state, height | 0x10000);
-        cm.base[1] = Logistic.hash(state, more | 0x20000);
-        cm.base[2] = Logistic.hash(state, height >> 3 << 4 | more | 0x40000);
-        if (!cm.flag(same, SET_ROW, 3)) {
-            return false;
-        }
-        for (int x = 0; x < 16; x++) {
-            cell[start + x] = (char) (mixed && state == deepslate ? expected(x, height, z) : state);
-        }
-        int at = viewIndex(y, z, 0);
-        Arrays.fill(view, at, at + 16, (char) state);
-        rows[rowIndex(y, z)] = (char) state;
-        return true;
     }
 
     private int expected(int x, int height, int z) {
         return gradient.deepslate(chunkX * 16 + x, height, chunkZ * 16 + z) ? deepslate : stone;
     }
 
-    /** Codes the cell at {@code x}, and with it those after it that are as predictable; returns the next one. */
-    private int cell(int y, int z, int x, int height, boolean mixed, boolean dithered, boolean broken)
+    /**
+     * Codes a run of cells whose neighbours are all of one state: whether the cells are, too, and if not, the cells up
+     * to the first that is not. Returns how many cells it has coded.
+     */
+    private int run(int y, int z, int x, int at, int length, int state, int height, boolean mixed)
             throws StrataFormatException {
         int index = y << 8 | z << 4 | x;
-        int at = viewIndex(y, z, x);
-        char[] view = this.view;
-        int w = view[at - 1];
-        int n = view[at - ROW];
-        int d = view[at - LAYER];
-        int nw = view[at - ROW - 1];
-        int ne = view[at - ROW + 1];
-        int dw = view[at - LAYER - 1];
-        int dn = view[at - LAYER - ROW];
-        int de = view[at - LAYER + 1];
-        int ds = view[at - LAYER + ROW];
-        int edge = (x == 0 ? 1 : 0) | (z == 0 ? 2 : 0) | (x == 15 ? 4 : 0) | (z == 15 ? 8 : 0);
-
-        if (!dithered && agree(d, w, n, nw, ne, dw, dn, de, ds)) {
-            if (x >= brokenUntil) {
-                int length = 1;
-                while (x + length < 16 && continues(at + length, d, z)) {
-                    length++;
-                }
-                if (run(index, at, length, x, z, height, d, mixed, broken)) {
-                    return x + length;
-                }
-                brokenUntil = x + length;
-            }
-            int state = mixed && d == deepslate ? expected(x, height, z) : d;
-            int more = (view[at - 2] == d ? 1 : 0)
-                    | (view[at - 2 * ROW] == d ? 2 : 0)
-                    | (view[at - 2 * LAYER] == d ? 4 : 0);
-            int left = brokenUntil - x;
-            cm.base[0] = Logistic.hash(d, height << 1 | 0x80000);
-            cm.base[1] = Logistic.hash(d, edge << 4 | more | 0x100000);
-            cm.base[2] = Logistic.hash(d, left | 0x200000);
-            if (cm.flag(cell[index] == state, SET_EASY, 3)) {
-                set(index, at, state, d, false);
-                if (left == 1) {
-                    brokenUntil = 0;
-                }
-                return x + 1;
-            }
-            brokenUntil = 0;
-            candidates[0] = d;
-            state = other(cell[index], 1, mixed, state, d, d, height);
-            set(index, at, state, mixed && state == stone ? deepslate : state, false);
-            return x + 1;
-        }
-        hard(index, at, x, z, height, mixed, dithered, edge, w, n, d, nw, ne, dw, dn, de, ds);
-        return x + 1;
-    }
-
-    /** The end of a run that is known not to be uniform; its cells are coded one by one. */
-    private int brokenUntil;
-
-    /** Whether a cell would be as predictable as the one before it, if that one is what its neighbours are. */
-    private boolean continues(int at, int state, int z) {
-        char[] view = this.view;
-        int x = at + 1;
-        return (z == 0 || view[at - LAYER - ROW] == state && (view[x - ROW] == state || view[x - ROW] == 0))
-                && (z == 15 || view[at - LAYER + ROW] == state)
-                && (view[x - LAYER] == state || view[x - LAYER] == 0);
-    }
-
-    /** Codes whether all cells of a run are what their neighbours are. */
-    private boolean run(
-            int index, int at, int length, int x, int z, int height, int state, boolean mixed, boolean broken) {
-        boolean same = !cm.decoding();
         boolean rock = mixed && state == deepslate;
-        for (int k = 0; k < length && same; k++) {
-            same = cell[index + k] == (rock ? expected(x + k, height, z) : state);
+        int same = 0;
+        if (!cm.decoding()) {
+            while (same < length && cell[index + same] == (rock ? expected(x + same, height, z) : state)) {
+                same++;
+            }
         }
-        char[] view = this.view;
-        int more = (view[at - 2] == state ? 1 : 0)
-                | (view[at - 2 * ROW] == state ? 2 : 0)
-                | (view[at - 2 * LAYER] == state ? 4 : 0)
-                | (broken ? 8 : 0)
-                | (x == 0 ? 16 : 0)
-                | (z == 0 || z == 15 ? 32 : 0);
+        int more = equal(view.get(at - 2 * BlockView.CELL), state)
+                | equal(view.get(at - 2 * BlockView.ROW), state) << 1
+                | equal(view.get(at - 2 * BlockView.LAYER), state) << 2
+                | (x == 0 ? 8 : 0)
+                | (z == 0 || z == 15 ? 16 : 0);
         cm.base[0] = Logistic.hash(state, height << 5 | length | 0x1000000);
         cm.base[1] = Logistic.hash(state, more << 5 | length | 0x2000000);
-        cm.base[2] = Logistic.hash(state, height >> 3 << 4 | more & 15 | 0x3000000);
-        if (!cm.flag(same, SET_EASY + 1, 3)) {
-            return false;
+        cm.base[2] = Logistic.hash(state, height >> 3 << 5 | more | 0x3000000);
+        boolean all = cm.flag(same == length, SET_RUN, 3);
+        if (all) {
+            same = length;
+        } else {
+            int actual = same;
+            same = 0;
+            while (same < length - 1) {
+                cm.base[0] = Logistic.hash(state, height << 1 | 0x80000);
+                cm.base[1] = Logistic.hash(state, more << 1 | (same == 0 ? 0x100000 : 0x100001));
+                cm.base[2] = Logistic.hash(state, length - same | 0x200000);
+                if (!cm.flag(same < actual, SET_RUN + 1, 3)) {
+                    break;
+                }
+                same++;
+            }
         }
-        for (int k = 0; k < length; k++) {
-            cell[index + k] = (char) (rock ? expected(x + k, height, z) : state);
-            view[at + k] = (char) state;
+        if (rock) {
+            for (int k = 0; k < same; k++) {
+                cell[index + k] = (char) expected(x + k, height, z);
+            }
+        } else {
+            Arrays.fill(cell, index, index + same, (char) state);
         }
-        remember(cell[index + length - 1]);
-        return true;
+        view.fill(at, same, state);
+        if (same > 0) {
+            remember(cell[index + same - 1]);
+        }
+        if (all) {
+            return length;
+        }
+        index += same;
+        candidates[0] = state;
+        int expected = rock ? expected(x + same, height, z) : state;
+        int other = other(cell[index], 1, mixed, expected, state, state, height);
+        set(index, at + same * BlockView.CELL, other, mixed && other == stone ? deepslate : other, false);
+        return same + 1;
     }
 
+    /**
+     * Codes a cell whose neighbours differ. Which of them is right is as good as random, so this code avoids
+     * branches where it can: a mispredicted one takes longer than all that it could skip.
+     *
+     * @param gaps whether neighbours may be missing in this layer or the one below, other than at the chunk's sides
+     */
     private void hard(
-            int index, int at, int x, int z, int height, boolean mixed, boolean dithered, int edge,
-            int w, int n, int d, int nw, int ne, int dw, int dn, int de, int ds)
+            int index, int at, int x, int z, int height, boolean mixed, boolean dithered, boolean gaps)
             throws StrataFormatException {
+        BlockView view = this.view;
         int actual = cell[index];
+        long north = view.four(at - BlockView.ROW - BlockView.CELL);
+        long below = view.four(at - BlockView.LAYER - BlockView.CELL);
+        long belowSouth = view.four(at - BlockView.LAYER + BlockView.ROW - BlockView.CELL);
+        long belowNorth = view.four(at - BlockView.LAYER - BlockView.ROW - BlockView.CELL);
+        int w = view.get(at - BlockView.CELL);
+        int west2 = view.get(at - 2 * BlockView.CELL);
+        int north2 = view.get(at - 2 * BlockView.ROW);
+        int below2 = view.get(at - 2 * BlockView.LAYER);
+        int n = (int) (north >>> 16) & 0xFFFF;
+        int d = (int) (below >>> 16) & 0xFFFF;
+        int nw = (int) north & 0xFFFF;
+        int edge = EDGES[z << 4 | x];
+        long missing =
+                gaps || edge != 0 ? mask(0, north, below, belowSouth, belowNorth, w, west2, north2, below2) : 0;
+
         int zone = 0;
         int rock = deepslate;
+        int k = 0;
         if (dithered) {
             zone = gradient.bedrock(chunkX * 16 + x, height, chunkZ * 16 + z, minY) ? 1 : 2;
         } else if (mixed) {
             rock = expected(x, height, z);
             zone = rock == deepslate ? 3 : 4;
         }
-        int guess = guess(w, n, d, nw, dw, dn);
-        int[] c = candidates;
-        int count = 0;
-        if (zone == 1) {
-            c[count++] = bedrock;
-        }
-        if (guess != 0) {
-            c[count++] = guess;
-        }
-        int next = 0;
-        for (int k = 0; ; k++) {
-            while (k == count && next < 7) {
-                count = add(c, count, switch (next++) {
-                    case 0 -> w;
-                    case 1 -> n;
-                    case 2 -> d;
-                    case 3 -> de;
-                    case 4 -> ds;
-                    case 5 -> ne;
-                    default -> nw;
-                });
-            }
-            if (k == count || k == 5) {
-                break;
-            }
-            int candidate = c[k];
-            int state = zone > 2 && candidate == deepslate ? rock : candidate;
-            contexts(k, zone, candidate, at, height, edge, w, n, d, nw, ne, dw, dn, de, ds);
+        int pattern = (int) (missing >>> 16) & 7
+                | equal(w, n) << 3
+                | equal(d, w) << 4
+                | equal(d, n) << 5
+                | equal(nw, n) << 6
+                | equal(nw, w) << 7
+                | equal((int) below & 0xFFFF, d) << 8
+                | equal((int) (belowNorth >>> 16) & 0xFFFF, d) << 9;
+        int guess = switch (GUESS[pattern]) {
+            case 0 -> w;
+            case 1 -> n;
+            default -> d;
+        };
+        long tried = missing | ~NEAR;
+        int candidate = zone == 1 ? bedrock : guess;
+        while (candidate != 0) {
+            long mask = mask(candidate, north, below, belowSouth, belowNorth, w, west2, north2, below2);
+            long others = Long.rotateRight(~(mask | missing) & NEAR, ROTATE);
+            int other = others == 0 ? 0 : view.get(at + DISTANCE[Long.numberOfTrailingZeros(others)]);
+            int state = mixed && candidate == deepslate ? rock : candidate;
+
+            int salt = (k * 8 + zone + 1) * 0x2C1B3C6D;
+            int hc = candidate * 0x297A2D39 + salt;
+            int near = (int) ((mask & NEAR) * 0x9E3779B97F4A7C15L >>> 32);
+            int all = (int) (mask * 0xD6E8FEB86659FD93L >>> 32);
+            int column = hc + d * 0x7F4A7C15 + w * 0x3C6EF372 + n * 0x1B873593;
+            CellPredictor cells = this.cells;
+            cells.frozen0 = mix(all + salt + edge * 0x2545F491);
+            cells.frozen1 = mix(all + hc + 0x11111111);
+            cells.frozen2 = mix(column
+                    + ((int) (below >>> 32) & 0xFFFF) * 0x4C957F2D
+                    + ((int) (belowSouth >>> 16) & 0xFFFF) * 0x6A09E667
+                    + 0x22222222);
+            cells.frozen3 = mix(near + hc + other * 0x1B56C4E9 + below2 * 0x4C957F2D + 0x33333333);
+            cells.adaptive0 = mix(column + 0x44444444);
+            cells.adaptive1 = mix((int) (mask >>> 16 & 7) * 0x5851F42D + hc + 0x55555555);
             int kind = Math.min(k, 2);
-            int material = materials[Math.min(candidate, states.size())] & 0xFF;
-            if (cells.bit(
-                            actual == state ? 1 : 0,
-                            (kind * 6 + zone) * 20 + shape,
-                            (k == 0 ? 0 : 256) + material)
-                    != 0) {
+            int shape = (kind * 6 + zone) * 20 + Long.bitCount(mask & NEAR) * 2 + (edge + 15 >> 4);
+            int material = (kind + 1 >> 1 << 8) + (materials[Math.min(candidate, lastState)] & 0xFF);
+            candidates[k++] = candidate;
+            if (cells.bit(actual == state ? 1 : 0, shape, material) != 0) {
                 set(index, at, state, candidate, dithered);
                 return;
             }
+            tried |= mask;
+            if (zone == 1 && k == 1) {
+                candidate = guess;
+            } else if (tried == -1L || k == MAX_CANDIDATES) {
+                break;
+            } else {
+                candidate = view.get(at + DISTANCE[Long.numberOfTrailingZeros(Long.rotateRight(~tried, ROTATE))]);
+            }
         }
-        int state = other(actual, count, mixed, rock, guess, d, height);
+        int state = other(actual, k, mixed, rock, guess, d, height);
         set(index, at, state, mixed && state == stone ? deepslate : state, dithered);
+    }
+
+    /** Which neighbours have the given state. */
+    private static long mask(
+            int state, long north, long below, long belowSouth, long belowNorth, int w, int west2, int north2,
+            int below2) {
+        long four = BlockView.lanes(state);
+        return (BlockView.zeroLanes(north ^ four) >>> 14
+                                | BlockView.zeroLanes(below ^ four) >>> 13
+                                | BlockView.zeroLanes(belowSouth ^ four) >>> 12
+                                | BlockView.zeroLanes(belowNorth ^ four) >>> 11)
+                        & LANES
+                | (long) equal(w, state) << 16
+                | equal(west2, state) << WEST_2
+                | (long) equal(north2, state) << NORTH_2
+                | (long) equal(below2, state) << BELOW_2;
+    }
+
+    /** 1 if two states are the same, otherwise 0. */
+    private static int equal(int a, int b) {
+        return (a ^ b) - 1 >>> 31;
     }
 
     private void set(int index, int at, int state, int seen, boolean dithered) {
         cell[index] = (char) state;
-        view[at] = (char) (dithered && state == bedrock ? 0 : seen);
+        view.set(at, dithered && state == bedrock ? 0 : seen);
         remember(state);
-    }
-
-    /** The likeliest neighbour: along the axis in which the edge between two materials seems to run. */
-    private static int guess(int w, int n, int d, int nw, int dw, int dn) {
-        if (w == 0 && n == 0) {
-            return d;
-        }
-        if (w == 0) {
-            return d == dn && d != 0 ? n : d == 0 ? n : d;
-        }
-        if (n == 0) {
-            return d == dw && d != 0 ? w : d == 0 ? w : d;
-        }
-        if (w == n) {
-            return w;
-        }
-        if (d == w || d == n) {
-            return d;
-        }
-        if (nw == n) {
-            return w;
-        }
-        if (nw == w) {
-            return n;
-        }
-        return d != 0 ? d : w;
-    }
-
-    /** Whether all neighbours that exist are the same as {@code g}, the one below. */
-    private static boolean agree(int g, int w, int n, int nw, int ne, int dw, int dn, int de, int ds) {
-        return g != 0
-                && (w == g || w == 0)
-                && (n == g || n == 0)
-                && (nw == g || nw == 0)
-                && (ne == g || ne == 0)
-                && (dw == g || dw == 0)
-                && (dn == g || dn == 0)
-                && (de == g || de == 0)
-                && (ds == g || ds == 0);
-    }
-
-    private static int add(int[] c, int count, int state) {
-        if (state == 0) {
-            return count;
-        }
-        for (int i = 0; i < count; i++) {
-            if (c[i] == state) {
-                return count;
-            }
-        }
-        c[count] = state;
-        return count + 1;
-    }
-
-    private int shape;
-
-    private void contexts(
-            int k, int zone, int c, int at, int height, int edge,
-            int w, int n, int d, int nw, int ne, int dw, int dn, int de, int ds) {
-        char[] view = this.view;
-        int near = (d == c ? 1 : 0) | (w == c ? 2 : 0) | (n == c ? 4 : 0) | (nw == c ? 8 : 0) | (dw == c ? 16 : 0)
-                | (dn == c ? 32 : 0) | (de == c ? 64 : 0) | (ds == c ? 128 : 0) | (ne == c ? 256 : 0);
-        int dd = view[at - 2 * LAYER];
-        int far = (view[at - 2] == c ? 1 : 0)
-                | (view[at - 2 * ROW] == c ? 2 : 0)
-                | (dd == c ? 4 : 0)
-                | (view[at - LAYER + ROW + 1] == c ? 8 : 0)
-                | (view[at - LAYER - ROW - 1] == c ? 16 : 0)
-                | (view[at - LAYER - ROW + 1] == c ? 32 : 0)
-                | (view[at - LAYER + ROW - 1] == c ? 64 : 0);
-        int other = d != c && d != 0 ? d
-                : w != c && w != 0 ? w
-                : n != c && n != 0 ? n
-                : nw != c && nw != 0 ? nw
-                : de != c && de != 0 ? de
-                : ds != c ? ds : 0;
-        int salt = (k * 8 + zone + 1) * 0x2C1B3C6D;
-        int hc = c * 0x297A2D39 + salt;
-        int hd = d * 0x7F4A7C15;
-        int hwn = w * 0x3C6EF372 + n * 0x1B873593;
-        int hnear = near * 0x5851F42D;
-        int hall = hnear + far * 0x14057B7F;
-        cells.frozen0 = mix(hall + salt + edge * 0x2545F491);
-        cells.frozen1 = mix(hall + hc + 0x11111111);
-        cells.frozen2 = mix(hc + hd + hwn + de * 0x4C957F2D + ds * 0x6A09E667 + 0x22222222);
-        cells.frozen3 = mix(hnear + hc + other * 0x1B56C4E9 + dd * 0x4C957F2D + 0x33333333);
-        cells.adaptive0 = mix(hc + hd + hwn + 0x44444444);
-        cells.adaptive1 = mix((near & 7) * 0x5851F42D + hc + 0x55555555);
-        shape = Integer.bitCount(near) * 2 + (edge != 0 ? 1 : 0);
     }
 
     private static int mix(int x) {

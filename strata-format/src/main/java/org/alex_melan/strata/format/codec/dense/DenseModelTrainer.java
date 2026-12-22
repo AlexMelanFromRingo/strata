@@ -29,8 +29,8 @@ import org.alex_melan.strata.format.nbt.Tag;
  */
 public final class DenseModelTrainer {
 
-    private static final int CELL_TABLE_BITS = Integer.getInteger("ctb", 21);
-    private static final int TABLE_BITS = Integer.getInteger("tb", 20);
+    private static final int CELL_TABLE_BITS = 21;
+    private static final int TABLE_BITS = 20;
     private static final int MAX_VOCABULARY = 6000;
     private static final int LEAST_USES = 4;
     /** The learning rate of the weights in each pass over the held-out samples, as a power of two: ever slower. */
