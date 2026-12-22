@@ -177,8 +177,10 @@ class LiveScenariosTest {
                     .isLessThan(indexOf(boot, "Prepar(ing|ed) spawn area"));
             // L4: armed once the server has started (ServerLoadEvent + end-of-startup save); Paper's 0600 kept
             awaitArmed(server.world(), Duration.ofSeconds(10));
-            assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(
-                    server.world().resolve("level.dat")))).isEqualTo("rw-------");
+            if (server.world().getFileSystem().supportedFileAttributeViews().contains("posix")) { // not on Windows
+                assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(
+                        server.world().resolve("level.dat")))).isEqualTo("rw-------");
+            }
 
             Live.Pregen pregen = Live.pregen(server, "world", RADIUS, false, PREGEN);
             Live.timing(paper.version(), scenario, "pregen world r" + RADIUS + " with Strata", pregen.seconds());
