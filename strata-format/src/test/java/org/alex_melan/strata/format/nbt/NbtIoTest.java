@@ -223,7 +223,53 @@ class NbtIoTest {
         NbtIo.writeGzipAtomic(levelDat, replacement);
 
         assertThat(NbtEquality.semanticEquals(NbtIo.readGzip(levelDat), replacement)).isTrue();
-        assertThat(d.resolve("level.dat.strata.tmp")).doesNotExist();
+        // never written into: it may belong to another writer
+        assertThat(d.resolve("level.dat.strata.tmp")).hasContent("stale garbage from a crashed run");
+        try (Stream<Path> files = Files.list(d)) {
+            assertThat(files.map(p -> p.getFileName().toString()))
+                    .containsExactlyInAnyOrder("level.dat", "level.dat.strata.tmp");
+        }
+    }
+
+    /**
+     * Live finding (Task 13, /reload): after a reload two copies of the plugin's classes arm the same level.dat, each
+     * under its own class's lock. With one shared temporary file name, one writer truncated the other's file or moved
+     * it away under it (NoSuchFileException "level.dat.strata.tmp -> level.dat"). Writers without a common lock must
+     * never fail and never leave a torn file.
+     */
+    @Test
+    void writersThatShareNoLockNeverCollide(@TempDir Path d) throws Exception {
+        Path levelDat = d.resolve("level.dat");
+        NbtIo.writeGzipAtomic(levelDat, new CompoundTag().put("a", new IntTag(-1)));
+        int threads = 4;
+        int rounds = 150;
+        List<Throwable> failures = java.util.Collections.synchronizedList(new ArrayList<>());
+        java.util.concurrent.CyclicBarrier start = new java.util.concurrent.CyclicBarrier(threads);
+        List<Thread> writers = new ArrayList<>();
+        for (int t = 0; t < threads; t++) {
+            int id = t;
+            Thread writer = new Thread(() -> {
+                try {
+                    start.await();
+                    for (int i = 0; i < rounds; i++) {
+                        NbtIo.writeGzipAtomic(levelDat, new CompoundTag().put("a", new IntTag(id * 1000 + i))
+                                .put("pad", new StringTag("x".repeat(20_000 + id * 997 + i))));
+                        NbtIo.readGzip(levelDat); // always a whole file
+                    }
+                } catch (Throwable e) {
+                    failures.add(e);
+                }
+            });
+            writers.add(writer);
+            writer.start();
+        }
+        for (Thread writer : writers) {
+            writer.join();
+        }
+        assertThat(failures).isEmpty();
+        try (Stream<Path> files = Files.list(d)) {
+            assertThat(files.map(p -> p.getFileName().toString())).containsExactly("level.dat");
+        }
     }
 
     @Test
@@ -240,7 +286,9 @@ class NbtIoTest {
 
             assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(levelDat))).isEqualTo(mode);
             assertThat(Files.getOwner(levelDat)).isEqualTo(owner);
-            assertThat(d.resolve("level.dat.strata.tmp")).doesNotExist();
+            try (Stream<Path> files = Files.list(d)) {
+                assertThat(files.map(p -> p.getFileName().toString())).containsExactly("level.dat");
+            }
         }
     }
 

@@ -2,9 +2,8 @@ package org.alex_melan.strata.format.nbt;
 
 import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
 import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
-import static java.nio.file.StandardOpenOption.CREATE;
+import static java.nio.file.StandardOpenOption.CREATE_NEW;
 import static java.nio.file.StandardOpenOption.READ;
-import static java.nio.file.StandardOpenOption.TRUNCATE_EXISTING;
 import static java.nio.file.StandardOpenOption.WRITE;
 
 import java.io.BufferedInputStream;
@@ -434,10 +433,12 @@ public final class NbtIo {
     }
 
     /**
-     * Writes {@code root} (with the empty root name, as Minecraft does) gzip-compressed to {@code file}: into
-     * {@code <file>.strata.tmp}, forced to disk, then moved over {@code file} with {@code ATOMIC_MOVE} and
-     * {@code REPLACE_EXISTING}. A reader sees the old file or the new one, never a mix; on any failure the temporary
-     * file is deleted and {@code file} is left as it was.
+     * Writes {@code root} (with the empty root name, as Minecraft does) gzip-compressed to {@code file}: into a new
+     * temporary file of this call's own ({@code <file>.<random>.strata.tmp}, created exclusively), forced to disk, then
+     * moved over {@code file} with {@code ATOMIC_MOVE} and {@code REPLACE_EXISTING}. A reader sees the old file or the
+     * new one, never a mix; on any failure the temporary file is deleted and {@code file} is left as it was. Writers
+     * that share no lock (the plugin's classes loaded twice after {@code /reload}) never write into each other's
+     * temporary file: the last move wins, whole. A crash may leave a {@code *.strata.tmp} behind; it is never read.
      *
      * <p>When {@code file} exists on a POSIX file system, the new file gets its permissions (Paper creates
      * {@code level.dat} as {@code rw-------}), and its owner and group where the process may set them. A process
@@ -449,10 +450,11 @@ public final class NbtIo {
      */
     public static void writeGzipAtomic(Path file, CompoundTag root) throws IOException {
         Objects.requireNonNull(root, "root");
-        Path tmp = file.resolveSibling(file.getFileName() + TMP_SUFFIX);
+        Path tmp = file.resolveSibling(file.getFileName() + "."
+                + Long.toUnsignedString(java.util.concurrent.ThreadLocalRandom.current().nextLong(), 36) + TMP_SUFFIX);
         PosixFileAttributes replaced = posixAttributes(file);
         try {
-            Set<OpenOption> options = Set.of(CREATE, TRUNCATE_EXISTING, WRITE);
+            Set<OpenOption> options = Set.of(CREATE_NEW, WRITE);
             FileAttribute<?>[] attributes = replaced == null ? new FileAttribute<?>[0]
                     : new FileAttribute<?>[] {PosixFilePermissions.asFileAttribute(replaced.permissions())};
             try (FileChannel channel = FileChannel.open(tmp, options, attributes);
