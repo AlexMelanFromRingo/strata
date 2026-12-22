@@ -29,6 +29,7 @@ import org.alex_melan.strata.format.container.RegionContainer;
 import org.alex_melan.strata.format.guard.WorldGuard;
 import org.alex_melan.strata.format.nbt.NbtEquality;
 import org.alex_melan.strata.plugin.PaperFingerprint;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
@@ -93,6 +94,8 @@ class LiveScenariosTest {
             + " protection against servers without Strata is lifted for this run");
     static final Pattern STAYS = Pattern.compile("\\[Strata\\] World '(\\S+)' \\((.+)\\) holds Strata data and stays"
             + " protected");
+    /** An error that Strata logged (console format {@code [hh:mm:ss ERROR]: [Strata] ...}). */
+    static final Pattern STRATA_ERROR = Pattern.compile("ERROR\\]: \\[Strata\\]");
     /** Paper's lines when a chunk read failed and the chunk is generated anew. */
     static final List<Pattern> CHUNK_READ_FAILURE = List.of(
             Pattern.compile("(?i)failed to (read|load|parse) chunk|couldn'?t load chunk|chunk data will be lost"));
@@ -101,6 +104,32 @@ class LiveScenariosTest {
         String only = System.getProperty("strata.live.versions", "");
         return Stream.of(PAPER_26_1_2, PAPER_26_3)
                 .filter(p -> only.isBlank() || Arrays.asList(only.split(",")).contains(p.version()));
+    }
+
+    /**
+     * A selection that matches nothing must fail, not skip every scenario and pass: each name in
+     * {@code strata.live.only} must be part of a scenario's method name, each version in {@code strata.live.versions}
+     * a version under test.
+     */
+    @BeforeAll
+    static void selectionMatchesSomething() {
+        List<String> scenarios = Arrays.stream(LiveScenariosTest.class.getDeclaredMethods())
+                .filter(m -> m.isAnnotationPresent(Test.class) || m.isAnnotationPresent(ParameterizedTest.class))
+                .map(java.lang.reflect.Method::getName).toList();
+        for (String name : selection("strata.live.only")) {
+            assertThat(scenarios).as("strata.live.only=%s: no scenario method name contains '%s'",
+                    System.getProperty("strata.live.only"), name).anyMatch(s -> s.contains(name));
+        }
+        for (String version : selection("strata.live.versions")) {
+            assertThat(List.of(PAPER_26_1_2.version(), PAPER_26_3.version())).as("strata.live.versions=%s",
+                    System.getProperty("strata.live.versions")).contains(version);
+        }
+    }
+
+    /** The comma-separated, non-blank names of a selection property (empty when it is not set). */
+    static List<String> selection(String property) {
+        return Arrays.stream(System.getProperty(property, "").split(",")).map(String::trim)
+                .filter(s -> !s.isEmpty()).toList();
     }
 
     /** {@code -Dstrata.live.only=<a>,<b>}: run only the scenarios whose method name contains one of them. */
@@ -300,6 +329,7 @@ class LiveScenariosTest {
             Live.note(paper.version(), scenario, "killed (exit " + code + ") 5 s after the first write; pregen finished"
                     + " before the kill: " + !done.isEmpty() + "; .strata bytes " + Live.bytes(Live.files(world,
                     ".strata")));
+            assertThat(done).as("kill -9 must land while the pregen still writes").isEmpty();
             assertThat(WorldGuard.isArmed(world)).as("armed after kill -9 after Done (L2)").isTrue();
             assertThat(Live.anvilFiles(world)).isEmpty();
 
@@ -318,7 +348,8 @@ class LiveScenariosTest {
             assertThat(status.quarantined()).isZero();
             assertThat(status.read()).isPositive();
             assertThat(server.stop()).isZero();
-            assertNoForbiddenLines(server, List.of(Pattern.compile("\\[Strata\\].*(SEVERE|quarantin)")));
+            // the console prints the level before the plugin: "[12:00:00 ERROR]: [Strata] ..."
+            assertNoForbiddenLines(server, List.of(STRATA_ERROR, Pattern.compile("\\[Strata\\].*quarantin")));
             Live.CliResult warm = Live.cli(server.dir(), "verify", world.toString());
             assertThat(warm.exitCode()).as(warm.output()).isZero();
             assertThat(Files.exists(world.resolve("strata/quarantine"))).isFalse();
@@ -1404,6 +1435,81 @@ class LiveScenariosTest {
     }
 
     // =================================================================================================================
+    // Compaction (final review H-I4)
+    // =================================================================================================================
+
+    /**
+     * Compaction on a running server. With {@code garbage-ratio: 0.02} and {@code min-garbage-bytes: 1024} a pregen of
+     * radius 8 and two {@code rewrite} passes (every chunk saved twice more) make the region files compact while Paper
+     * writes them. Without compaction the two passes alone leave at least two thirds of every rewritten region file
+     * dead, so the check is non-vacuous: little dead data is left, and the files did not grow with the rewrites. Then
+     * {@code strata-cli verify} passes and a restart reads every chunk: nothing generated, no error, no quarantine.
+     */
+    @Order(26)
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("versions")
+    void compactionOnALiveServerKeepsEveryChunk(Paper paper) throws Exception {
+        String scenario = "compaction";
+        int radius = 8;
+        try (PaperServer server = paper.prepare(Live.fresh(paper.root().resolve("compaction")))) {
+            Path world = server.world();
+            Path regions = Live.overworld(world, StorageType.CHUNK);
+            server.strataConfig("compaction:\n  garbage-ratio: 0.02\n  min-garbage-bytes: 1024\n").start(true);
+            server.awaitStarted(START);
+            assertThat(Live.pregen(server, "world", radius, false, PREGEN).failed()).isZero();
+            Live.saveAllFlush(server);
+            long afterPregen = Live.bytes(Live.files(regions, ".strata"));
+            for (int pass = 1; pass <= 2; pass++) {
+                assertThat(Live.pregen(server, "world", radius, true, PREGEN).failed()).as("rewrite pass " + pass)
+                        .isZero();
+                Live.saveAllFlush(server);
+            }
+            Live.Status status = Live.status(server, "world");
+            assertThat(status.errors()).isZero();
+            assertThat(status.written()).as("the rewrite passes saved every chunk of the square twice more")
+                    .isGreaterThanOrEqualTo(3 * square(radius));
+            long afterRewrites = Live.bytes(Live.files(regions, ".strata"));
+            assertThat(server.stop()).isZero();
+
+            long size = 0;
+            long garbage = 0;
+            for (Path file : Live.files(regions, ".strata")) {
+                RegionCoords r = RegionFileNames.parse(file.getFileName().toString(), "strata").orElseThrow();
+                try (RegionContainer c = RegionContainer.openReadOnly(file, r.x(), r.z())) {
+                    garbage += c.garbageBytes();
+                }
+                size += Files.size(file);
+            }
+            double dead = (double) garbage / size;
+            Live.note(paper.version(), scenario, String.format(Locale.ROOT, "region .strata bytes: %d after the pregen,"
+                    + " %d after two rewrite passes (%d chunks written), %d after the stop with %d dead (%.1f %%)",
+                    afterPregen, afterRewrites, status.written(), size, garbage, 100 * dead));
+            assertThat(dead).as("dead share of the region files: compaction ran").isLessThan(0.25);
+            assertThat(afterRewrites).as("the rewrites did not pile up in the files").isLessThan(afterPregen * 3 / 2);
+            assertThat(Live.anvilFiles(world)).isEmpty();
+            assertClosedCleanly(world);
+
+            Live.CliResult verify = Live.cli(server.dir(), "verify", world.toString());
+            Live.note(paper.version(), scenario, "strata verify: exit " + verify.exitCode() + ": "
+                    + verify.output().trim());
+            assertThat(verify.exitCode()).as(verify.output()).isZero();
+
+            server.start(true);
+            server.awaitStarted(START);
+            assertThat(Live.pregen(server, "world", radius, false, PREGEN).failed()).isZero();
+            Live.Status again = Live.status(server, "world");
+            Live.note(paper.version(), scenario, "status after the restart's pregen\n" + again.text());
+            assertThat(again.generated()).isZero();
+            assertThat(again.read()).isGreaterThanOrEqualTo(square(radius));
+            assertThat(again.errors()).isZero();
+            assertThat(again.quarantined()).isZero();
+            assertThat(server.stop()).isZero();
+            assertNoForbiddenLines(server, List.of(STRATA_ERROR, Pattern.compile("Compaction of .* failed")));
+            assertThat(Files.exists(world.resolve("strata/quarantine"))).isFalse();
+        }
+    }
+
+    // =================================================================================================================
     // helpers
     // =================================================================================================================
 
@@ -1539,6 +1645,7 @@ class LiveScenariosTest {
      * deleted) must have a quarantine copy ({@code <type>-r.<x>.<z>-<index>-<epochSec>.rec}).
      */
     static void gapCheck(Paper paper, String scenario, Path world, List<Damage.Damaged> damaged) throws IOException {
+        assertThat(damaged).as("the scenario damaged no record: nothing to check").isNotEmpty();
         Path quarantine = world.resolve("strata/quarantine");
         Set<String> quarantined = new HashSet<>();
         for (Path rec : Live.files(quarantine, ".rec")) {
@@ -1568,6 +1675,7 @@ class LiveScenariosTest {
         Live.note(paper.version(), scenario, "quarantine gap check: " + overwritten + " damaged slots overwritten, "
                 + untouched + " untouched, " + quarantined.size() + " quarantine copies, " + gaps.size() + " gaps"
                 + (gaps.isEmpty() ? "" : ": " + gaps.stream().limit(20).toList()));
+        assertThat(overwritten).as("no damaged slot was overwritten: the gap check proves nothing").isPositive();
         assertThat(gaps).as("damaged slots overwritten without a quarantine copy").isEmpty();
     }
 

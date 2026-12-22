@@ -11,7 +11,8 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * The MSPT window of {@link BenchDriver} (task 14, fix round 1): which ticks count is decided by the plugin's window
- * line, never by when the driver happens to read the console. Starts no server.
+ * line, never by when the driver happens to read the console; and a series resumes only with its own parameters.
+ * Starts no server, so it runs in {@code build}.
  */
 class BenchDriverTest {
 
@@ -43,5 +44,35 @@ class BenchDriverTest {
         assertThat(BenchDriver.ticksBetween(ticks, 100, 300)).containsExactly(1.0, 2.0);
         assertThat(BenchDriver.ticksBetween(ticks, 99, 301)).containsExactly(9.0, 1.0, 2.0, 3.0);
         assertThatThrownBy(() -> BenchDriver.ticksBetween(ticks, 400, 500)).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void aSeriesResumesOnlyWithTheParametersItStartedWith(@TempDir Path dir) throws Exception {
+        String series = BenchDriver.series(LiveScenariosTest.PAPER_26_3, 32, "3", List.of("vanilla", "strata"), "");
+        BenchDriver.checkSeries(dir, series);
+        assertThat(dir.resolve("series.txt")).hasContent(series);
+        Files.writeString(dir.resolve("runs.tsv"), "pair\tslot\n0\t0\n");
+
+        BenchDriver.checkSeries(dir, series); // the same series resumes
+        for (String other : List.of(
+                BenchDriver.series(LiveScenariosTest.PAPER_26_3, 48, "3", List.of("vanilla", "strata"), ""),
+                BenchDriver.series(LiveScenariosTest.PAPER_26_3, 32, "", List.of("vanilla", "strata"), ""),
+                BenchDriver.series(LiveScenariosTest.PAPER_26_1_2, 32, "3", List.of("vanilla", "strata"), ""),
+                BenchDriver.series(LiveScenariosTest.PAPER_26_3, 32, "3", List.of("vanilla-a", "vanilla-b"), ""),
+                BenchDriver.series(LiveScenariosTest.PAPER_26_3, 32, "3", List.of("vanilla", "strata"), "-Xint"))) {
+            assertThatThrownBy(() -> BenchDriver.checkSeries(dir, other)).as(other)
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("other parameters");
+        }
+        assertThat(dir.resolve("series.txt")).hasContent(series);
+    }
+
+    @Test
+    void aRunsFileWithoutItsParametersIsNotResumed(@TempDir Path dir) throws Exception {
+        Files.writeString(dir.resolve("runs.tsv"), "pair\tslot\n0\t0\n");
+
+        assertThatThrownBy(() -> BenchDriver.checkSeries(dir,
+                BenchDriver.series(LiveScenariosTest.PAPER_26_3, 32, "", List.of("vanilla", "strata"), "")))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("cannot be resumed");
+        assertThat(dir.resolve("series.txt")).doesNotExist();
     }
 }

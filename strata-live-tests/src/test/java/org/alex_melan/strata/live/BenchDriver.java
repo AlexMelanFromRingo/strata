@@ -35,7 +35,8 @@ import org.jspecify.annotations.Nullable;
  *       per write). A tick recorder plugin ({@code ServerTickEndEvent}) keeps every tick's duration; the ticks that
  *       end between the pregen command and the tick that completes its last load make the run's MSPT (the plugin
  *       prints that window in {@code System.nanoTime()}; the unload of the square that follows is never counted).
- *       One line per run in {@code <out>/runs.tsv}; runs already there are skipped, so an interrupted series resumes.
+ *       One line per run in {@code <out>/runs.tsv}; runs already there are skipped, so an interrupted series resumes
+ *       (only with the same version, radius, rate, variants and server options: {@code <out>/series.txt}).
  *       {@code aa} runs both slots without Strata (the self-test of the setup: it must find no difference). Two
  *       variant names compare those instead of {@code vanilla} and {@code strata}: {@code strata-l<n>} is Strata with
  *       {@code zstd-level: <n>}, {@code strata-noverify} with {@code verify-writes: false}. Each run writes the epoch
@@ -181,6 +182,8 @@ public final class BenchDriver {
         TickRecorder.build(PaperServer.cacheDir(paper.version(), paper.build()), out.resolve("tick-recorder"),
                 recorder);
         Path tsv = out.resolve("runs.tsv");
+        checkSeries(out, series(paper, radius, System.getProperty("strata.bench.pregenRate", "").trim(), variants,
+                System.getProperty("strata.bench.serverJvmArgs", "").trim()));
         Set<String> done = new HashSet<>();
         if (Files.exists(tsv)) {
             List<String> lines = Files.readAllLines(tsv);
@@ -205,6 +208,35 @@ public final class BenchDriver {
                 Files.writeString(tsv, pair + "\t" + slot + "\t" + row + "\n", StandardOpenOption.APPEND);
                 log(version + " pair " + pair + " slot " + slot + ": " + row);
             }
+        }
+    }
+
+    /** The parameters that make the runs of {@code runs.tsv} comparable: kept in {@code series.txt}. */
+    static String series(LiveScenariosTest.Paper paper, int radius, String rate, List<String> variants,
+            String serverJvmArgs) {
+        return "paper=" + paper.version() + " build " + paper.build() + "\nradius=" + radius + "\nrate="
+                + (rate.isEmpty() ? "none" : rate) + "\nvariants=" + String.join(",", variants) + "\nserverJvmArgs="
+                + serverJvmArgs + "\n";
+    }
+
+    /**
+     * A series resumes only with the parameters it was started with: {@code <out>/series.txt} records them at the
+     * first run, and a later run with other parameters (or a {@code runs.tsv} without that record, written before it
+     * existed) is refused instead of silently mixing runs of two setups in one {@code runs.tsv}.
+     */
+    static void checkSeries(Path out, String series) throws IOException {
+        Path file = out.resolve("series.txt");
+        if (Files.exists(file)) {
+            String recorded = Files.readString(file);
+            if (!recorded.equals(series)) {
+                throw new IllegalStateException(out + " holds a series with other parameters:\n" + recorded
+                        + "this run:\n" + series + "use another folder");
+            }
+        } else if (Files.exists(out.resolve("runs.tsv"))) {
+            throw new IllegalStateException(out.resolve("runs.tsv") + " has no series.txt, so its parameters are"
+                    + " unknown; it cannot be resumed: use another folder");
+        } else {
+            Files.writeString(file, series);
         }
     }
 

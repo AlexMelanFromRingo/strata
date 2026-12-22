@@ -1,6 +1,7 @@
 // End-to-end checks on real Paper servers (Task 13). The servers run as child processes in <root>/run/live/, from the
 // Paper jars cached (and sha256-checked) in <root>/run/cache/paper/. They take many minutes, so they never run in
-// `build`/`check`: only `./gradlew :strata-live-tests:liveTest` runs them.
+// `build`/`check`: only `./gradlew :strata-live-tests:liveTest` runs them (the scenarios are tagged "live"). The
+// harness's own tests that start no server (BenchDriverTest, PaperServerTest) run in `build`.
 
 // PaperFingerprint (the expected outcome of the untested-build scenario) lives in strata-plugin, whose jar task is
 // disabled (the shadow jar is the deliverable): its main source set output is used, as the adapter modules do.
@@ -14,9 +15,11 @@ dependencies {
     testImplementation("at.yawk.lz4:lz4-java:1.10.1")
 }
 
-// The regular test task would start Paper servers as part of `build`: it is switched off. Its classes still compile.
+// The regular test task runs everything except the live scenarios, which would start Paper servers in `build`.
 tasks.test {
-    enabled = false
+    useJUnitPlatform {
+        excludeTags("live")
+    }
 }
 
 // Test code only: no jar
@@ -33,11 +36,15 @@ tasks.register<Test>("liveTest") {
     val testSourceSet = sourceSets["test"]
     testClassesDirs = testSourceSet.output.classesDirs
     classpath = testSourceSet.runtimeClasspath
+    useJUnitPlatform {
+        includeTags("live")
+    }
     dependsOn(pluginJar, cliJar)
     val runRoot = rootProject.layout.projectDirectory.dir("run").asFile
     systemProperty("strata.live.run", runRoot.absolutePath)
     systemProperty("strata.live.pluginJar", pluginJar.get().outputs.files.singleFile.absolutePath)
     systemProperty("strata.live.cliJar", cliJar.get().outputs.files.singleFile.absolutePath)
+    // A selection that matches no scenario fails (LiveScenariosTest.selectionMatchesSomething).
     // -Dstrata.live.versions=26.3 (comma-separated) runs one version only; -Dstrata.live.only=<method name substring>
     for (key in listOf("strata.live.versions", "strata.live.only")) {
         providers.systemProperty(key).orNull?.let { systemProperty(key, it) }

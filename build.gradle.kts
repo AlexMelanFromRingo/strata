@@ -55,11 +55,12 @@ subprojects {
 
         // Opt-in integration tests that read a real world: -Dstrata.it.world=<world directory> on the Gradle
         // command line. Without it (or empty) they are disabled. The world is not a task input, so such a run is
-        // never reported UP-TO-DATE.
+        // neither reported UP-TO-DATE nor taken from the build cache.
         val itWorld = providers.systemProperty("strata.it.world").orNull
         if (!itWorld.isNullOrBlank()) {
             systemProperty("strata.it.world", itWorld)
             outputs.upToDateWhen { false }
+            outputs.doNotCacheIf("it reads a world that is not a task input") { true }
         }
 
         // Opt-in tests against real Paper server jars (the fingerprint of the tested builds):

@@ -39,12 +39,14 @@ import org.jspecify.annotations.Nullable;
  * and libraries are kept next to it ({@code -DbundlerRepoDir}), so they are shared by every server folder.
  *
  * <p>The server folder gets {@code eula=true} (the customer accepted Mojang's EULA on 2026-12-17; the harness writes it
- * only in its own folders under {@code run/}), the {@code server.properties} of the brief, bStats switched off, and on
+ * only in its own folders under {@code <repository>/run/} and {@code <repository>/corpus/}, and {@link #prepare} refuses
+ * any other folder), the {@code server.properties} of the brief, bStats switched off, and on
  * {@link #start(boolean) start(true)} the Strata plugin jar with {@code plugins/Strata/config.yml}
  * ({@code debug: true}). The console is read line by line from the process output (also kept in
  * {@code console-<n>.log}); commands are written to its standard input.
  *
- * <p>Not thread-safe: one test drives one server. Never more than one server runs at a time (the tests run serially).
+ * <p>Not thread-safe: one test drives one server. The tests run serially; a scenario may still run a second server
+ * next to the first (R18: two servers on one world), each through its own {@code PaperServer}.
  */
 public final class PaperServer implements AutoCloseable {
 
@@ -127,6 +129,10 @@ public final class PaperServer implements AutoCloseable {
             throw new IOException(jar + " has sha256 " + actual + ", expected " + sha256 + "; delete it to download"
                     + " it again");
         }
+        if (!mayAcceptEula(runDir, Live.RUN)) {
+            throw new IOException("refusing to accept Mojang's EULA in " + runDir + ": the harness writes eula.txt only"
+                    + " below " + Live.RUN + " or " + Live.RUN.resolveSibling("corpus"));
+        }
         Files.createDirectories(runDir);
         Files.writeString(runDir.resolve("eula.txt"), "# Mojang's EULA was accepted by the customer on 2026-12-17"
                 + " (Strata live tests)\neula=true\n");
@@ -135,6 +141,16 @@ public final class PaperServer implements AutoCloseable {
         Files.writeString(bstats, "enabled: false\nserverUuid: 00000000-0000-0000-0000-000000000000\n"
                 + "logFailedRequests: false\n");
         return new PaperServer(version, build, cache, jar, runDir.toAbsolutePath().normalize());
+    }
+
+    /**
+     * Whether the harness may write {@code eula=true} into {@code dir}: only below {@code run} ({@code <repository>/run})
+     * or its sibling {@code corpus} (the customer accepted Mojang's EULA for the harness's own server folders).
+     */
+    static boolean mayAcceptEula(Path dir, Path run) {
+        Path d = dir.toAbsolutePath().normalize();
+        Path r = run.toAbsolutePath().normalize();
+        return d.startsWith(r) || d.startsWith(r.resolveSibling("corpus"));
     }
 
     /**
@@ -517,13 +533,25 @@ public final class PaperServer implements AutoCloseable {
             Process p = new ProcessBuilder(Live.JAVA.toString(), "-DbundlerRepoDir=" + cacheDir,
                     "-Dpaperclip.patchonly=true", "-jar", paperclip.toString()).directory(dir.toFile())
                     .redirectErrorStream(true).redirectOutput(dir.resolve("paperclip-patch.log").toFile()).start();
+            RUNNING.add(p);
             try {
-                if (!p.waitFor(10, TimeUnit.MINUTES) || p.exitValue() != 0) {
-                    throw new IOException("Paperclip could not patch " + paperclip);
+                if (!p.waitFor(10, TimeUnit.MINUTES)) {
+                    throw new IOException("Paperclip did not patch " + paperclip + " within 10 minutes; it was killed"
+                            + " (see " + dir.resolve("paperclip-patch.log") + ")");
+                }
+                if (p.exitValue() != 0) {
+                    throw new IOException("Paperclip could not patch " + paperclip + ": exit code " + p.exitValue()
+                            + " (see " + dir.resolve("paperclip-patch.log") + ")");
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new IOException("interrupted", e);
+            } finally {
+                if (p.isAlive()) { // timed out or interrupted: never leave Paperclip running
+                    p.descendants().forEach(ProcessHandle::destroyForcibly);
+                    p.destroyForcibly();
+                }
+                RUNNING.remove(p);
             }
         }
         return patched;
