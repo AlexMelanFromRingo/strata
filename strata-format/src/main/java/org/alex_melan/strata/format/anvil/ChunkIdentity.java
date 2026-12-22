@@ -17,7 +17,7 @@ import org.jspecify.annotations.Nullable;
  *
  * @param lastUpdate the game time of the last save; 0 if the data does not say
  */
-record ChunkIdentity(int x, int z, long lastUpdate) {
+public record ChunkIdentity(int x, int z, long lastUpdate) {
 
     /** Chunk data of a lower data version keeps its fields inside a {@code Level} compound (as Paper reads it). */
     private static final int LEVEL_TAG_REMOVAL_VERSION = 2842;
@@ -26,7 +26,7 @@ record ChunkIdentity(int x, int z, long lastUpdate) {
      * @return null if the data names no position where data of its kind has it
      * @throws StrataFormatException if {@code nbt} does not start with a complete root compound
      */
-    static @Nullable ChunkIdentity of(StorageType type, byte[] nbt) throws StrataFormatException {
+    public static @Nullable ChunkIdentity of(StorageType type, byte[] nbt) throws StrataFormatException {
         Scan root = new Scan();
         new Scanner(nbt).root(root);
         return switch (type) {
