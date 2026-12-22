@@ -1,0 +1,441 @@
+package org.alex_melan.strata.format.codec.dense;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.zip.CRC32C;
+import org.alex_melan.strata.format.StrataFormatException;
+import org.alex_melan.strata.format.nbt.CompoundTag;
+import org.alex_melan.strata.format.nbt.NbtEquality;
+import org.alex_melan.strata.format.nbt.NbtIo;
+import org.alex_melan.strata.format.nbt.NumericTags.IntTag;
+import org.alex_melan.strata.format.nbt.Tag;
+import org.jspecify.annotations.Nullable;
+
+/**
+ * The dense chunk codec: predicts a chunk from what it knows about Minecraft worlds and stores only what the
+ * predictions get wrong. Much slower than zstd to write, a little slower to read, and half the size or less.
+ *
+ * <p>Lossless in the sense of {@link NbtEquality#semanticEquals}: the decoded NBT has the same content; the order of
+ * the keys in some compounds may differ. {@link #encode} proves this for every chunk by decoding it again.
+ *
+ * <p>The body: a byte with the noise profile (bits 0-1) and whether zstd frames follow (bit 2); the world seed, if there
+ * is a profile; the CRC-32C of the decoded NBT; the chunk's x and z; the zstd frames; the arithmetic code.
+ */
+public final class DenseCodec {
+
+    private static final int PROFILE_MASK = 3;
+    private static final int HAS_BLOBS = 4;
+
+    /** Fields bigger than this go to zstd without trying: tables of contents of a warehouse, not terrain. */
+    private static final int BLOB_BYTES = 24 << 10;
+    /** The time limit for everything but terrain, in coded bits: about a third of the decoding time of a big chunk. */
+    private static final int MAX_DECISIONS = 24_000;
+
+    /** The rate at which the mixers learn within a chunk. */
+    static final int LEARN_SHIFT = 15;
+
+    private DenseCodec() {}
+
+    /**
+     * Encodes a chunk.
+     *
+     * @param raw the chunk's uncompressed NBT: a named root compound and nothing else
+     * @param seed the world's seed if it is known; a wrong one does no harm
+     * @return the body, or null if this codec cannot represent the chunk
+     */
+    public static byte @Nullable [] encode(byte[] raw, DenseModel model, @Nullable Long seed) {
+        try {
+            CompoundTag root = NbtIo.readNamedRoot(new DataInputStream(new ByteArrayInputStream(raw)));
+            ChunkParts parts = new ChunkParts(root, model.states);
+            Set<String> blobs = new HashSet<>();
+            for (Map.Entry<String, Tag> field : root.entries().entrySet()) {
+                boolean modelled = parts.sections() > 0
+                        && (field.getKey().equals("sections") || field.getKey().equals("Heightmaps"));
+                if (!modelled && NbtCoder.payload(field.getValue()).length > BLOB_BYTES) {
+                    blobs.add(field.getKey());
+                }
+            }
+            Gradient gradient = gradient(root, parts, seed, model.states);
+            while (true) {
+                Map<String, Long> spent = new HashMap<>();
+                byte[] body = encode(root, parts, gradient, raw.length, model, blobs, spent);
+                spent.remove("sections");
+                spent.remove("Heightmaps");
+                long total = spent.values().stream().mapToLong(Long::longValue).sum();
+                if (total > MAX_DECISIONS) {
+                    blobs.add(spent.entrySet().stream()
+                            .max(Map.Entry.comparingByValue())
+                            .orElseThrow()
+                            .getKey());
+                    continue;
+                }
+                byte[] decoded = decode(body, raw.length, model);
+                CompoundTag result = NbtIo.readNamedRoot(new DataInputStream(new ByteArrayInputStream(decoded)));
+                return NbtEquality.semanticEquals(root, result) ? body : null;
+            }
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static byte[] encode(
+            CompoundTag root,
+            ChunkParts parts,
+            Gradient gradient,
+            int rawLength,
+            DenseModel model,
+            Set<String> blobFields,
+            Map<String, Long> spent)
+            throws StrataFormatException {
+        RangeCoder coder = RangeCoder.encoder();
+        Contexts cm = new Contexts(coder, model.table, model.weights.clone(), LEARN_SHIFT);
+        CellPredictor cells = new CellPredictor(coder, model.cellTable, model.cellWeights.clone(), LEARN_SHIFT);
+        int x = coordinate(root, "xPos");
+        int z = coordinate(root, "zPos");
+        List<byte[]> blobs = new ArrayList<>();
+        byte[] nbt = code(cm, cells, model, gradient, x, z, rawLength, root, parts, blobFields, blobs, spent);
+        CRC32C crc = new CRC32C();
+        crc.update(nbt);
+
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        body.write(gradient.profile() | (blobs.isEmpty() ? 0 : HAS_BLOBS));
+        if (gradient.profile() != Gradient.NONE) {
+            fixed(body, gradient.seed(), 8);
+        }
+        fixed(body, crc.getValue(), 4);
+        varint(body, x << 1 ^ x >> 31);
+        varint(body, z << 1 ^ z >> 31);
+        if (!blobs.isEmpty()) {
+            varint(body, blobs.size());
+            for (byte[] blob : blobs) {
+                varint(body, blob.length);
+                body.writeBytes(blob);
+            }
+        }
+        body.writeBytes(coder.finish());
+        return body.toByteArray();
+    }
+
+    /**
+     * Decodes a chunk to NBT.
+     *
+     * @param rawLength the length of the original NBT, which is that of the result
+     * @throws StrataFormatException if the body is damaged or was not made with this model
+     */
+    public static byte[] decode(byte[] body, int rawLength, DenseModel model) throws StrataFormatException {
+        try {
+            DataInputStream in = new DataInputStream(new ByteArrayInputStream(body));
+            int flags = in.readUnsignedByte();
+            if (flags > (PROFILE_MASK | HAS_BLOBS) || (flags & PROFILE_MASK) > Gradient.NETHER) {
+                throw new StrataFormatException("Dense chunk of an unknown version (flags " + flags + ")");
+            }
+            int profile = flags & PROFILE_MASK;
+            Gradient gradient = new Gradient(profile, profile == Gradient.NONE ? 0 : in.readLong());
+            int crc = in.readInt();
+            int x = varint(in);
+            int z = varint(in);
+            List<byte[]> blobs = new ArrayList<>();
+            if ((flags & HAS_BLOBS) != 0) {
+                int count = varint(in);
+                for (int i = 0; i < count; i++) {
+                    int length = varint(in);
+                    if (length < 0 || length > in.available()) {
+                        throw new StrataFormatException("Damaged dense chunk: a zstd frame is cut off");
+                    }
+                    blobs.add(in.readNBytes(length));
+                }
+            }
+            RangeCoder coder = RangeCoder.decoder(body, body.length - in.available(), in.available());
+            Contexts cm = new Contexts(coder, model.table, model.weights.clone(), LEARN_SHIFT);
+            CellPredictor cells = new CellPredictor(coder, model.cellTable, model.cellWeights.clone(), LEARN_SHIFT);
+            byte[] nbt = code(
+                    cm, cells, model, gradient, x >>> 1 ^ -(x & 1), z >>> 1 ^ -(z & 1), rawLength, null, null, Set.of(),
+                    blobs, null);
+            CRC32C actual = new CRC32C();
+            actual.update(nbt);
+            if ((int) actual.getValue() != crc) {
+                throw new StrataFormatException("Dense chunk is damaged: the checksum of its content is wrong");
+            }
+            return nbt;
+        } catch (StrataFormatException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new StrataFormatException("Dense chunk is cut off", e);
+        }
+    }
+
+    /** Both directions: codes the chunk and returns its NBT. */
+    static byte[] code(
+            Contexts cm,
+            CellPredictor cells,
+            DenseModel model,
+            Gradient gradient,
+            int chunkX,
+            int chunkZ,
+            int rawLength,
+            @Nullable CompoundTag root,
+            @Nullable ChunkParts parts,
+            Set<String> blobFields,
+            List<byte[]> blobs,
+            @Nullable Map<String, Long> spent)
+            throws StrataFormatException {
+        Names names = new Names(cm, model.vocabulary, model.vocabularyIndex, rawLength);
+        NbtCoder nbt = new NbtCoder(cm, names, rawLength, chunkX, chunkZ, parts, blobFields, blobs);
+        NbtOut skeleton = new NbtOut(rawLength);
+        skeleton.u8(Tag.TYPE_COMPOUND);
+        skeleton.string("");
+        nbt.root(root, skeleton);
+
+        // The sections that have blocks, by their place in the list; their heights are consecutive.
+        List<NbtCoder.SectionInfo> sections = nbt.sections;
+        int first = -1;
+        int count = 0;
+        int[] volume = new int[sections.size()];
+        for (int i = 0; i < volume.length; i++) {
+            if (sections.get(i).blocks) {
+                first = first < 0 ? i : first;
+                if (sections.get(i).y != sections.get(first).y + count) {
+                    throw new StrataFormatException("Damaged dense chunk: sections out of order");
+                }
+                count++;
+            }
+        }
+        int lowest = first < 0 ? 0 : sections.get(first).y;
+        for (int i = 0; i < volume.length; i++) {
+            volume[i] = sections.get(i).y - lowest;
+        }
+        BlockCoder blocks = new BlockCoder(
+                cm, cells, model, nbt, gradient, chunkX, chunkZ, count, lowest * 16, parts == null ? null : parts.literals);
+        int[][] palettes = new int[count][];
+        int[] forms = new int[count];
+        if (parts != null) {
+            for (int i = 0; i < volume.length; i++) {
+                if (sections.get(i).blocks) {
+                    System.arraycopy(
+                            parts.blocks(i).cells(), 0, blocks.cell, volume[i] * ChunkParts.CELLS, ChunkParts.CELLS);
+                    palettes[volume[i]] = parts.blocks(i).palette();
+                    forms[volume[i]] = parts.blocks(i).form();
+                }
+            }
+        }
+        blocks.code();
+        int form = 0;
+        for (int s = 0; s < count; s++) {
+            palettes[s] = blocks.palette(s, palettes[s]);
+            form = forms[s] = blocks.form(forms[s], s == 0 ? 3 : form);
+        }
+
+        BiomeCoder biomeCoder = new BiomeCoder(cm, names);
+        ChunkParts.Biomes[] biomes = new ChunkParts.Biomes[volume.length];
+        for (int i = 0; i < volume.length; i++) {
+            if (sections.get(i).biomes) {
+                biomes[i] = biomeCoder.section(parts == null ? null : parts.biomes(i));
+            }
+        }
+
+        int[][] heights = null;
+        if (parts != null) {
+            heights = new int[nbt.heightmaps.size()][];
+            for (int i = 0; i < heights.length; i++) {
+                heights[i] = HeightmapCoder.unpack(parts.heightmap(i));
+            }
+        }
+        heights = new HeightmapCoder(cm, model.states, blocks.cell).code(nbt.heightmaps, heights);
+
+        byte[][][] light = {light(false, cm, model, blocks, sections, volume, count, parts),
+            light(true, cm, model, blocks, sections, volume, count, parts)};
+
+        NbtOut[] deferred = new NbtOut[nbt.deferred.size()];
+        for (int i = 0; i < deferred.length; i++) {
+            long start = cm.decisions;
+            deferred[i] = new NbtOut(rawLength);
+            nbt.deferred(nbt.deferred.get(i), deferred[i]);
+            nbt.spent.merge(nbt.deferred.get(i).name(), cm.decisions - start, Long::sum);
+        }
+        if (spent != null) {
+            spent.putAll(nbt.spent);
+        }
+
+        NbtOut out = new NbtOut(rawLength);
+        int from = 0;
+        for (int i = 0; i < skeleton.holeCount(); i++) {
+            int position = skeleton.holePosition(i);
+            out.bytes(skeleton.buffer(), from, position - from);
+            from = position;
+            int index = skeleton.holeTag(i) & 0xFFFF;
+            switch (skeleton.holeTag(i) & ~0xFFFF) {
+                case NbtCoder.HOLE_BLOCKS -> blocks(out, blocks, volume[index], palettes, forms);
+                case NbtCoder.HOLE_BIOMES -> biomes(out, biomes[index]);
+                case NbtCoder.HOLE_BLOCK_LIGHT -> light(out, light[0][volume[index] + 1]);
+                case NbtCoder.HOLE_SKY_LIGHT -> light(out, light[1][volume[index] + 1]);
+                case NbtCoder.HOLE_HEIGHTMAP -> longs(out, HeightmapCoder.pack(heights[index]));
+                default -> out.bytes(deferred[index].buffer(), 0, deferred[index].size());
+            }
+        }
+        out.bytes(skeleton.buffer(), from, skeleton.size() - from);
+        if (out.size() != rawLength) {
+            throw new StrataFormatException(
+                    "Dense chunk decodes to " + out.size() + " bytes instead of the " + rawLength + " it declares");
+        }
+        return out.toByteArray();
+    }
+
+    private static byte[][] light(
+            boolean sky,
+            Contexts cm,
+            DenseModel model,
+            BlockCoder blocks,
+            List<NbtCoder.SectionInfo> sections,
+            int[] volume,
+            int count,
+            @Nullable ChunkParts parts)
+            throws StrataFormatException {
+        boolean[] present = new boolean[count + 2];
+        byte[][] actual = parts == null ? null : new byte[count + 2][];
+        boolean any = false;
+        for (int i = 0; i < volume.length; i++) {
+            if (sky ? sections.get(i).skyLight : sections.get(i).blockLight) {
+                int at = volume[i] + 1;
+                if (at < 0 || at >= present.length || present[at]) {
+                    throw new StrataFormatException("Damaged dense chunk: light in the wrong place");
+                }
+                any = true;
+                present[at] = true;
+                if (actual != null) {
+                    actual[at] = parts.light(i, sky);
+                }
+            }
+        }
+        return any ? new LightCoder(cm, model.states, blocks.cell).code(sky, present, actual) : new byte[0][];
+    }
+
+    private static void blocks(NbtOut out, BlockCoder blocks, int section, int[][] palettes, int[] forms)
+            throws StrataFormatException {
+        int[] palette = palettes[section];
+        if (palette.length > 1) {
+            blocks.pack(out, section, palette);
+        }
+        boolean strings = true;
+        for (int state : palette) {
+            strings &= blocks.isPlain(state, forms[section]);
+        }
+        out.u8(Tag.TYPE_LIST);
+        out.string("palette");
+        out.u8(strings ? Tag.TYPE_STRING : Tag.TYPE_COMPOUND);
+        out.number(palette.length, 4);
+        for (int state : palette) {
+            boolean wrap = !strings && blocks.isPlain(state, forms[section]);
+            if (wrap) {
+                out.u8(Tag.TYPE_STRING);
+                out.string("");
+            }
+            byte[] entry = blocks.entry(state, forms[section]);
+            out.bytes(entry, 0, entry.length);
+            if (wrap) {
+                out.u8(Tag.TYPE_END);
+            }
+        }
+        out.u8(Tag.TYPE_END);
+    }
+
+    private static void biomes(NbtOut out, ChunkParts.Biomes biomes) throws StrataFormatException {
+        String[] palette = biomes.palette();
+        if (palette.length > 1) {
+            int bits = ChunkParts.bits(palette.length, 1);
+            int perLong = 64 / bits;
+            out.u8(Tag.TYPE_LONG_ARRAY);
+            out.string("data");
+            out.number((ChunkParts.BIOME_CELLS + perLong - 1) / perLong, 4);
+            for (int i = 0; i < ChunkParts.BIOME_CELLS; i += perLong) {
+                long word = 0;
+                for (int k = 0; k < perLong && i + k < ChunkParts.BIOME_CELLS; k++) {
+                    word |= (long) biomes.cells()[i + k] << k * bits;
+                }
+                out.number(word, 8);
+            }
+        }
+        out.u8(Tag.TYPE_LIST);
+        out.string("palette");
+        out.u8(Tag.TYPE_STRING);
+        out.number(palette.length, 4);
+        for (String name : palette) {
+            out.string(name);
+        }
+        out.u8(Tag.TYPE_END);
+    }
+
+    private static void light(NbtOut out, byte[] light) throws StrataFormatException {
+        out.number(light.length, 4);
+        out.bytes(light, 0, light.length);
+    }
+
+    private static void longs(NbtOut out, long[] longs) throws StrataFormatException {
+        out.number(longs.length, 4);
+        for (long value : longs) {
+            out.number(value, 8);
+        }
+    }
+
+    static int coordinate(CompoundTag root, String key) {
+        return root.get(key) instanceof IntTag t ? t.value() : 0;
+    }
+
+    /** The noise that explains the chunk's bedrock, if any does. */
+    static Gradient gradient(CompoundTag root, ChunkParts parts, @Nullable Long seed, StateTable states) {
+        Gradient none = new Gradient(Gradient.NONE, 0);
+        char[] lowest = parts.lowestBlocks();
+        if (seed == null || lowest == null) {
+            return none;
+        }
+        int bedrock = states.indexOf("minecraft:bedrock");
+        int x = coordinate(root, "xPos") << 4;
+        int z = coordinate(root, "zPos") << 4;
+        int minY = parts.lowestSection() << 4;
+        for (int profile = Gradient.OVERWORLD; profile <= Gradient.NETHER; profile++) {
+            Gradient gradient = new Gradient(profile, seed);
+            int wrong = 0;
+            for (int i = 256; i < 5 * 256; i++) {
+                boolean expected = gradient.bedrock(x + (i & 15), minY + (i >> 8), z + (i >> 4 & 15), minY);
+                wrong += expected == (lowest[i] == bedrock) ? 0 : 1;
+            }
+            if (wrong < 100) {
+                return gradient;
+            }
+        }
+        return none;
+    }
+
+    private static void fixed(ByteArrayOutputStream out, long value, int width) {
+        for (int shift = 8 * width - 8; shift >= 0; shift -= 8) {
+            out.write((int) (value >>> shift));
+        }
+    }
+
+    private static void varint(ByteArrayOutputStream out, int value) {
+        while ((value & ~0x7F) != 0) {
+            out.write(value & 0x7F | 0x80);
+            value >>>= 7;
+        }
+        out.write(value);
+    }
+
+    private static int varint(DataInputStream in) throws IOException {
+        int value = 0;
+        for (int shift = 0; shift < 35; shift += 7) {
+            int b = in.readUnsignedByte();
+            value |= (b & 0x7F) << shift;
+            if (b < 0x80) {
+                return value;
+            }
+        }
+        throw new StrataFormatException("Damaged dense chunk: number too long");
+    }
+}

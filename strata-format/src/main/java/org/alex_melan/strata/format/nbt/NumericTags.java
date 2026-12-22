@@ -53,7 +53,7 @@ public final class NumericTags {
         }
 
         /** The bits that are written to the wire. */
-        int rawBits() {
+        public int rawBits() {
             return Float.floatToRawIntBits(value);
         }
     }
@@ -75,7 +75,7 @@ public final class NumericTags {
         }
 
         /** The bits that are written to the wire. */
-        long rawBits() {
+        public long rawBits() {
             return Double.doubleToRawLongBits(value);
         }
     }
