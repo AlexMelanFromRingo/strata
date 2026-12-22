@@ -172,7 +172,8 @@ class LiveScenariosTest {
                 assertThat(Live.grep(boot, "\\[Strata\\] Strata \\(LAZY\\) installed in world '" + w + "'$"))
                         .as(w).hasSize(1);
             }
-            assertThat(indexOf(boot, "installed in world 'world'$")).isLessThan(indexOf(boot, "Prepar(ing|ed) spawn area"));
+            assertThat(indexOf(boot, "installed in world 'world'$"))
+                    .isLessThan(indexOf(boot, "Prepar(ing|ed) spawn area"));
             // L4: armed once the server has started (ServerLoadEvent + end-of-startup save); Paper's 0600 kept
             awaitArmed(server.world(), Duration.ofSeconds(10));
             assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(
