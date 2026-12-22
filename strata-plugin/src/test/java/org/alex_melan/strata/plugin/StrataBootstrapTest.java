@@ -234,19 +234,42 @@ class StrataBootstrapTest {
     }
 
     @Test
-    void dimensionFoldersAreFoundWithoutWalkingIntoStorageFolders() throws IOException {
-        Path dimensions = world.resolve("dimensions");
-        Files.createDirectories(dimensions.resolve("foo/bar/baz/poi"));
-        Path inside = Files.createDirectories(dimensions.resolve("minecraft/overworld/region/sub/region"));
-        Path locked = inside.getParent();
-        try {
-            org.junit.jupiter.api.Assumptions.assumeTrue(PluginGlueTest.lockOut(locked), "permissions do not apply");
+    void aDimensionNamedLikeAStorageFolderMustBeListedToo() throws IOException {
+        // R37: ns:poi, whose region files are in dimensions/ns/poi/region
+        Path data = Files.createDirectories(world.resolve("dimensions/ns/poi/region")).resolve("r.0.0.strata");
+        Files.write(data, new byte[16]);
+        Files.writeString(config, "worlds: [world]\n");
 
-            assertThat(StrataBootstrap.dimensionFolders(dimensions)).containsExactly(
-                    dimensions.resolve("foo/bar/baz"), dimensions.resolve("minecraft/overworld"));
-        } finally {
-            PluginGlueTest.unlock(locked);
-        }
+        StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD);
+
+        assertThat(log.severe()).anySatisfy(m -> assertThat(m).contains("'poi'"));
+        assertStaysArmed(handover, "'worlds'");
+    }
+
+    @Test
+    void aDimensionBehindABrokenLinkIsNotAReasonToDropTheGuard() throws IOException {
+        // the disk with the nether is not mounted: "no Strata data" would be a guess, and the guard would go for good
+        Files.delete(world.resolve("dimensions/minecraft/overworld/region/r.0.0.strata"));
+        Files.createSymbolicLink(world.resolve("dimensions/minecraft/the_nether"), server.resolve("not-mounted"));
+        Files.writeString(config, "mode: OFF\n");
+
+        StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD);
+
+        assertThat(log.warnings()).anySatisfy(m -> assertThat(m).contains("the_nether").contains("leads nowhere"));
+        assertStaysArmed(handover, "'mode' is OFF");
+    }
+
+    @Test
+    void aWorldOfAPluginMayBeListedByItsBukkitName() throws IOException {
+        // Bukkit.createWorld("My World") has the key minecraft:my_world, so the folder is my_world
+        Files.delete(world.resolve("dimensions/minecraft/overworld/region/r.0.0.strata"));
+        Files.createDirectories(world.resolve("dimensions/minecraft/my_world/region"));
+        Files.write(world.resolve("dimensions/minecraft/my_world/region/r.0.0.strata"), new byte[16]);
+
+        Files.writeString(config, "worlds: [world, My World]\n");
+        bootstrap(TESTED_BUILD);
+
+        assertThat(WorldGuard.isArmed(world)).isFalse();
     }
 
     @Test

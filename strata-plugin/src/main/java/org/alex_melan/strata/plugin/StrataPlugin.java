@@ -331,19 +331,23 @@ public final class StrataPlugin extends JavaPlugin {
     /**
      * The worlds the server opens that hold {@code .strata} files (ruling R27): the world it opens first,
      * {@code mainWorld}, which in Paper 26.x holds every world as a dimension; if that is not known, every folder with
-     * {@code level.dat} directly in the container. Only the storage folders a server with Strata writes are looked at
-     * ({@link GuardKeeper#holdsStrataData}); a world whose storage folders cannot be read counts as holding them, and
-     * is logged.
+     * {@code level.dat} (or {@code level.dat_old}, which Paper falls back to) directly in the container. Only the
+     * storage folders a server with Strata writes are looked at ({@link GuardKeeper#holdsStrataData}); a world whose
+     * storage folders cannot be read counts as holding them, and is logged. If not even the container can be read, it
+     * stands for the worlds that may be in it.
      */
     static List<Path> worldsWithStrataData(Path container, @Nullable Path mainWorld, GuardLog log) {
         List<Path> worlds;
         if (mainWorld != null) {
-            worlds = Files.isRegularFile(mainWorld.resolve("level.dat")) ? List.of(mainWorld) : List.of();
+            worlds = GuardKeeper.saved(mainWorld) ? List.of(mainWorld) : List.of();
         } else {
             try (Stream<Path> children = Files.list(container)) {
-                worlds = children.filter(p -> Files.isRegularFile(p.resolve("level.dat"))).sorted().toList();
-            } catch (IOException e) {
-                return List.of();
+                worlds = children.filter(GuardKeeper::saved).sorted().toList();
+            } catch (java.nio.file.NoSuchFileException e) {
+                return List.of(); // no container, no worlds
+            } catch (IOException | java.io.UncheckedIOException e) {
+                log.warning(GuardKeeper.cannotScan(container, e)); // one of them may be opened, and may hold data
+                return List.of(container.toAbsolutePath().normalize());
             }
         }
         List<Path> holding = new java.util.ArrayList<>();

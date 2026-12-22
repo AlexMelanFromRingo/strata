@@ -229,21 +229,51 @@ final class GuardKeeper implements Listener {
         }
     }
 
+    /** Whether a folder holds Strata data. */
+    enum StrataData {
+        /** It holds none. */
+        NONE,
+        /** It does. */
+        FOUND,
+        /** It cannot be told; everything that decides anything takes it as "it does". */
+        ASSUMED;
+
+        /** For messages: "holds", or "may hold". */
+        String verb() {
+            return this == ASSUMED ? "may hold" : "holds";
+        }
+    }
+
     /**
      * Whether {@code folder} (a world or one of its dimension folders) holds Strata data ({@link WorldGuard#hasStrataData}:
      * only the storage folders a server with Strata writes count, ruling R27). Only a folder that does not exist holds
-     * none; any other failure of the scan of those paths (an unreadable storage folder...) is logged and taken to mean
-     * that it does, so that a world is never opened without Strata because its data could not be seen. Folders of the
-     * world folder that Strata never writes ({@code lost+found}, {@code .snapshots}, backups) are not looked at; below
-     * {@code dimensions/} any unreadable folder counts as "may hold data".
+     * none; any other failure of the scan of those paths (an unreadable storage folder, a link to a disk that is not
+     * mounted...) is logged and taken to mean that it does, so that a world is never opened without Strata because its
+     * data could not be seen. Folders of the world folder that Strata never writes ({@code lost+found},
+     * {@code .snapshots}, backups) are not looked at; below {@code dimensions/} any unreadable folder counts as "may
+     * hold data".
      */
+    static StrataData strataData(Path folder, GuardLog log) {
+        return scan(folder, log, f -> {
+            if (WorldGuard.hasStrataData(f)) {
+                return true;
+            }
+            DimensionFolders.requireNoBrokenLink(f); // the scan takes a link that leads nowhere for a missing folder
+            return false;
+        });
+    }
+
+    /** {@link #strataData} as a decision: found, or not known to be absent. */
     static boolean holdsStrataData(Path folder, GuardLog log) {
-        return holdsStrataData(folder, log, WorldGuard::hasStrataData);
+        return strataData(folder, log) != StrataData.NONE;
     }
 
     /** Like {@link #holdsStrataData(Path, GuardLog)} for one storage folder ({@code region}, {@code entities}...). */
     static boolean storageHoldsStrataData(Path storageFolder, GuardLog log) {
-        return holdsStrataData(storageFolder, log, WorldGuard::storageFolderHoldsStrataData);
+        return scan(storageFolder, log, f -> {
+            DimensionFolders.requireReachable(f);
+            return WorldGuard.storageFolderHoldsStrataData(f);
+        }) != StrataData.NONE;
     }
 
     @FunctionalInterface
@@ -251,24 +281,22 @@ final class GuardKeeper implements Listener {
         boolean holdsStrataData(Path folder) throws IOException;
     }
 
-    private static boolean holdsStrataData(Path folder, GuardLog log, Scan scan) {
+    private static StrataData scan(Path folder, GuardLog log, Scan scan) {
         try {
-            return scan.holdsStrataData(folder);
-        } catch (java.nio.file.NoSuchFileException e) {
-            if (Files.notExists(folder)) {
-                return false; // the folder itself is missing (a world that is being created)
+            return scan.holdsStrataData(folder) ? StrataData.FOUND : StrataData.NONE;
+        } catch (IOException | RuntimeException e) {
+            if (e instanceof java.nio.file.NoSuchFileException && Files.notExists(folder)
+                    && !Files.isSymbolicLink(folder)) {
+                return StrataData.NONE; // the folder itself is missing (a world that is being created)
             }
             log.warning(cannotScan(folder, e));
-            return true;
-        } catch (IOException | RuntimeException e) {
-            log.warning(cannotScan(folder, e));
-            return true;
+            return StrataData.ASSUMED;
         }
     }
 
-    private static String cannotScan(Path folder, Exception e) {
-        return "Strata cannot tell whether " + folder + " holds Strata data (" + e + "), so it assumes it does: the"
-                + " world is not opened without Strata";
+    static String cannotScan(Path folder, Exception e) {
+        return "Strata cannot tell whether " + folder + " holds Strata data (" + e + "), so it assumes it does: its"
+                + " worlds are not opened without Strata";
     }
 
     /** Whether the server has saved the world: it has {@code level.dat} or {@code level.dat_old}. */
