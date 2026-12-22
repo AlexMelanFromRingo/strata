@@ -14,14 +14,20 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 import org.alex_melan.strata.format.StorageType;
 import org.bukkit.Bukkit;
+import org.bukkit.NamespacedKey;
 import org.bukkit.World;
 import org.bukkit.command.CommandSender;
+import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.Plugin;
 
 /**
  * {@code /strata status | export <world> <type> <x> <z> | verify <world>} (permission {@code strata.admin}). Paper
  * plugins cannot declare commands in {@code paper-plugin.yml}; {@link StrataPlugin} registers this one through
  * {@code LifecycleEvents.COMMANDS}. Export and verify read whole regions, so they run off the main thread.
+ *
+ * <p>With {@code debug: true} in {@code config.yml} (a developer switch, not in the shipped file) there is also
+ * {@code /strata debug pregen <world> <radiusChunks> [rewrite]} ({@link DebugPregen}), which the live tests use.
  */
 final class StrataCommand implements BasicCommand {
 
@@ -31,11 +37,19 @@ final class StrataCommand implements BasicCommand {
     private final Plugin plugin;
     private final StrataBackend backend;
     private final Logger log;
+    /** {@code debug: true} in {@code config.yml}: {@code /strata debug ...} exists. */
+    private final boolean debug;
 
-    StrataCommand(Plugin plugin, StrataBackend backend, Logger log) {
+    StrataCommand(Plugin plugin, StrataBackend backend, Logger log, boolean debug) {
         this.plugin = Objects.requireNonNull(plugin, "plugin");
         this.backend = Objects.requireNonNull(backend, "backend");
         this.log = Objects.requireNonNull(log, "log");
+        this.debug = debug;
+    }
+
+    /** Whether {@code config.yml} switches the developer commands on: only a literal {@code debug: true} does. */
+    static boolean debugEnabled(ConfigurationSection config) {
+        return Boolean.TRUE.equals(config.get("debug"));
     }
 
     @Override
@@ -51,26 +65,104 @@ final class StrataCommand implements BasicCommand {
             case "status" -> statusLines(backend.worlds()).forEach(sender::sendPlainMessage);
             case "export" -> export(sender, args);
             case "verify" -> verify(sender, args);
-            default -> sender.sendPlainMessage("Usage: /strata status | export <world> <region|entities|poi> <x> <z>"
-                    + " | verify <world>");
+            case "debug" -> {
+                if (debug) {
+                    debug(sender, args);
+                } else {
+                    usage(sender);
+                }
+            }
+            default -> usage(sender);
         }
+    }
+
+    private static void usage(CommandSender sender) {
+        sender.sendPlainMessage("Usage: /strata status | export <world> <region|entities|poi> <x> <z>"
+                + " | verify <world>");
     }
 
     @Override
     public Collection<String> suggest(CommandSourceStack source, String[] args) {
         if (args.length <= 1) {
             String prefix = args.length == 0 ? "" : args[0].toLowerCase(Locale.ROOT);
-            return SUBCOMMANDS.stream().filter(s -> s.startsWith(prefix)).toList();
+            List<String> subcommands = debug ? List.of("status", "export", "verify", "debug") : SUBCOMMANDS;
+            return subcommands.stream().filter(s -> s.startsWith(prefix)).toList();
         }
         String sub = args[0].toLowerCase(Locale.ROOT);
+        if (debug && sub.equals("debug")) {
+            if (args.length == 2) {
+                return List.of("pregen");
+            }
+            if (args.length == 3) {
+                return worldNames(args[2]);
+            }
+            return args.length == 5 ? List.of("rewrite") : List.of();
+        }
         if (args.length == 2 && (sub.equals("export") || sub.equals("verify"))) {
-            return Bukkit.getWorlds().stream().map(World::getName)
-                    .filter(n -> n.toLowerCase(Locale.ROOT).startsWith(args[1].toLowerCase(Locale.ROOT))).toList();
+            return worldNames(args[1]);
         }
         if (args.length == 3 && sub.equals("export")) {
             return List.of("region", "entities", "poi");
         }
         return List.of();
+    }
+
+    private static List<String> worldNames(String prefix) {
+        return Bukkit.getWorlds().stream().map(World::getName)
+                .filter(n -> n.toLowerCase(Locale.ROOT).startsWith(prefix.toLowerCase(Locale.ROOT))).toList();
+    }
+
+    /** {@code /strata debug pregen <world> <radiusChunks> [rewrite]}: see {@link DebugPregen}. */
+    private void debug(CommandSender sender, String[] args) {
+        boolean rewrite = args.length == 5 && args[4].equalsIgnoreCase("rewrite");
+        if (!(args.length == 4 || rewrite) || !args[1].equalsIgnoreCase("pregen")) {
+            sender.sendPlainMessage("Usage: /strata debug pregen <world> <radiusChunks> [rewrite]");
+            return;
+        }
+        World world = Bukkit.getWorld(args[2]);
+        if (world == null) {
+            sender.sendPlainMessage("No world named '" + args[2] + "'");
+            return;
+        }
+        int radius;
+        try {
+            radius = Integer.parseInt(args[3]);
+        } catch (NumberFormatException e) {
+            radius = -1;
+        }
+        if (radius < 0 || radius > 1000) {
+            sender.sendPlainMessage("The radius must be a whole number of chunks from 0 to 1000");
+            return;
+        }
+        // Every line goes to the log too: the live tests read it there.
+        Consumer<String> report = line -> {
+            log.info(line);
+            if (!(sender instanceof org.bukkit.command.ConsoleCommandSender)) {
+                sender.sendPlainMessage(line);
+            }
+        };
+        NamespacedKey key = new NamespacedKey(plugin, "debug_rewrite");
+        DebugPregen pregen = new DebugPregen(world.getName(), radius, world::getChunkAtAsync,
+                rewrite ? chunk -> chunk.getPersistentDataContainer().set(key, PersistentDataType.LONG,
+                        System.currentTimeMillis()) : null, report, System::nanoTime);
+        report.accept("debug pregen " + world.getName() + ": " + pregen.total() + " chunks (radius " + radius
+                + (rewrite ? ", rewrite" : "") + ")");
+        Bukkit.getScheduler().runTaskTimer(plugin, task -> {
+            if (!pregen.tick()) {
+                return;
+            }
+            task.cancel();
+            int[] b = pregen.bounds();
+            long unloaded = 0;
+            for (int x = b[0]; x <= b[2]; x++) {
+                for (int z = b[1]; z <= b[3]; z++) {
+                    if (world.isChunkLoaded(x, z) && world.unloadChunk(x, z, true)) {
+                        unloaded++;
+                    }
+                }
+            }
+            report.accept(pregen.summary(unloaded));
+        }, 1L, 1L);
     }
 
     private void export(CommandSender sender, String[] args) {

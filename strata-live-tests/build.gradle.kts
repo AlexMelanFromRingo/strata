@@ -1,0 +1,54 @@
+// End-to-end checks on real Paper servers (Task 13). The servers run as child processes in <root>/run/live/, from the
+// Paper jars cached (and sha256-checked) in <root>/run/cache/paper/. They take many minutes, so they never run in
+// `build`/`check`: only `./gradlew :strata-live-tests:liveTest` runs them.
+
+// PaperFingerprint (the expected outcome of the untested-build scenario) lives in strata-plugin, whose jar task is
+// disabled (the shadow jar is the deliverable): its main source set output is used, as the adapter modules do.
+evaluationDependsOn(":strata-plugin")
+val pluginMain = project(":strata-plugin").the<SourceSetContainer>()["main"]
+
+dependencies {
+    testImplementation(project(":strata-format"))
+    testImplementation(pluginMain.output)
+    // Paper writes deflate by default, but the reader may meet lz4 regions (R3)
+    testImplementation("at.yawk.lz4:lz4-java:1.10.1")
+}
+
+// The regular test task would start Paper servers as part of `build`: it is switched off. Its classes still compile.
+tasks.test {
+    enabled = false
+}
+
+// Test code only: no jar
+tasks.jar {
+    enabled = false
+}
+
+val pluginJar = project(":strata-plugin").tasks.named("shadowJar")
+val cliJar = project(":strata-cli").tasks.named("shadowJar")
+
+tasks.register<Test>("liveTest") {
+    group = "verification"
+    description = "Starts real Paper 26.1.2 and 26.3 servers and runs the end-to-end scenarios (slow; not in build)."
+    val testSourceSet = sourceSets["test"]
+    testClassesDirs = testSourceSet.output.classesDirs
+    classpath = testSourceSet.runtimeClasspath
+    dependsOn(pluginJar, cliJar)
+    val runRoot = rootProject.layout.projectDirectory.dir("run").asFile
+    systemProperty("strata.live.run", runRoot.absolutePath)
+    systemProperty("strata.live.pluginJar", pluginJar.get().outputs.files.singleFile.absolutePath)
+    systemProperty("strata.live.cliJar", cliJar.get().outputs.files.singleFile.absolutePath)
+    // -Dstrata.live.versions=26.3 (comma-separated) runs one version only; -Dstrata.live.only=<method name substring>
+    for (key in listOf("strata.live.versions", "strata.live.only")) {
+        providers.systemProperty(key).orNull?.let { systemProperty(key, it) }
+    }
+    // Servers, worlds and logs are outside Gradle's view: never up to date, never from the cache.
+    outputs.upToDateWhen { false }
+    outputs.doNotCacheIf("it runs real servers") { true }
+    maxHeapSize = "1g"
+    testLogging {
+        events("passed", "skipped", "failed")
+        showStandardStreams = true
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+}

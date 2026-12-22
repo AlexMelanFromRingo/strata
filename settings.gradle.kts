@@ -13,4 +13,5 @@ include(
     "strata-plugin",
     "strata-paper-v26_1_2",
     "strata-paper-v26_3",
+    "strata-live-tests",
 )

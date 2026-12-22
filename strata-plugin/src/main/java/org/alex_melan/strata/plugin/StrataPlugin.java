@@ -123,7 +123,7 @@ public final class StrataPlugin extends JavaPlugin {
         getServer().getPluginManager().registerEvents(
                 new WorldInitListener(config, adapter, backend, stopper(log, shutdown), log, guard), this);
         getServer().getPluginManager().registerEvents(new ChunkGenerationListener(backend), this);
-        StrataCommand command = new StrataCommand(this, backend, log);
+        StrataCommand command = new StrataCommand(this, backend, log, StrataCommand.debugEnabled(getConfig()));
         getLifecycleManager().registerEventHandler(LifecycleEvents.COMMANDS, event -> event.registrar()
                 .register("strata", "Strata world storage: status, export, verify", List.of(), command));
         log.info("Strata " + getPluginMeta().getVersion() + " enabled: mode " + config.mode() + ", zstd level "
