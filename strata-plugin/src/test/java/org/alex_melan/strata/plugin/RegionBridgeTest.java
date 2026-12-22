@@ -193,6 +193,116 @@ class RegionBridgeTest {
     }
 
     @Test
+    void damageNobodyHasReadIsNoticedAndQuarantinedWhenTheSlotIsReplaced() throws IOException {
+        // the index is intact (the checkpoint is), so only the record's own checksum can tell
+        ChunkEntry entry = writeThenCorrupt(5, 6);
+        byte[] original = recordBytes(strataFile(), entry);
+        backend.closeAll();
+        backend = null;
+        RegionBridge bridge = open(Mode.LAZY);
+        assertThat(bridge.entry(5, 6).orElseThrow().corrupted()).isFalse(); // nothing known yet
+
+        bridge.writeEnvelope(5, 6, rawEnvelope(payload(12, 2500)));
+
+        assertThat(quarantined("region-r.0.0-" + (6 * 32 + 5) + "-*.rec")).singleElement()
+                .satisfies(p -> assertThat(Files.readAllBytes(p)).isEqualTo(original));
+        assertThat(quarantined("*.txt")).singleElement()
+                .satisfies(p -> assertThat(Files.readString(p)).contains("noticed only when it was about to be"));
+        bridge.writeEnvelope(31, 31, rawEnvelope(payload(14, 100))); // intact, read or not: nothing to keep
+        assertThat(quarantined("*.rec")).hasSize(1);
+    }
+
+    @Test
+    void aDecodingFailureThatComesAfterTheSlotWasRewrittenIsReported() throws IOException {
+        RegionBridge bridge = open(Mode.LAZY);
+        bridge.writeEnvelope(4, 4, envelope(undecodableZstdChunk()));
+        InputStream late = bridge.openRead(4, 4); // read by an I/O thread, decoded later on another one
+        bridge.writeEnvelope(4, 4, rawEnvelope(payload(4, 100)));
+
+        assertThatThrownBy(late::read).isInstanceOf(IOException.class);
+
+        assertThat(log.messages(Level.SEVERE)).anySatisfy(m -> assertThat(m).contains("(4, 4)")
+                .contains("already been written again").contains("could not be quarantined"));
+        assertThat(backend.metrics().snapshot().errors()).isEqualTo(1);
+        bridge.writeEnvelope(4, 4, rawEnvelope(payload(5, 100))); // the new data is good: no mark was left on it
+        assertThat(quarantined("*.rec")).isEmpty();
+    }
+
+    @Test
+    void aFailedCompactionIsLoggedAndTheWriteStands() throws IOException {
+        backend(config(Mode.LAZY, CorruptChunkPolicy.QUARANTINE, 0.0, 1)); // compact on any garbage
+        RegionBridge bridge = open(Mode.LAZY);
+        bridge.writeEnvelope(1, 1, rawEnvelope(payload(1, 300)));
+        Path blocked = Files.createDirectories(regionDir().resolve("r.0.0.strata.compact.tmp/not-empty")).getParent();
+
+        bridge.writeEnvelope(1, 1, rawEnvelope(payload(2, 300)));
+
+        assertThat(log.messages(Level.WARNING)).anySatisfy(m -> assertThat(m).contains("Compaction of")
+                .contains("will be retried later"));
+        assertThat(readAll(bridge.openRead(1, 1))).isEqualTo(payload(2, 300));
+        assertThat(backend.metrics().snapshot().errors()).isZero();
+
+        Files.delete(blocked.resolve("not-empty"));
+        Files.delete(blocked);
+        bridge.writeEnvelope(1, 1, rawEnvelope(payload(3, 300))); // the retry
+        assertThat(log.messages(Level.INFO)).anySatisfy(m -> assertThat(m).startsWith("Compacted"));
+        assertThat(readAll(bridge.openRead(1, 1))).isEqualTo(payload(3, 300));
+    }
+
+    @Test
+    void readersAndWritersOfOneRegionNeverSeeHalfAChunk() throws Exception {
+        backend(config(Mode.LAZY, CorruptChunkPolicy.QUARANTINE, 0.2, 20_000)); // compaction happens in between
+        RegionBridge bridge = open(Mode.LAZY);
+        for (int slot = 0; slot < 4; slot++) {
+            bridge.writeEnvelope(slot, 0, rawEnvelope(payload(slot * 1000, 2000)));
+        }
+        List<java.util.concurrent.Callable<Void>> work = new java.util.ArrayList<>();
+        for (int t = 0; t < 4; t++) {
+            int slot = t;
+            work.add(() -> { // Paper's I/O thread, one writer per chunk
+                for (int i = 1; i <= 150; i++) {
+                    bridge.writeEnvelope(slot, 0, rawEnvelope(payload(slot * 1000 + i, 2000)));
+                }
+                return null;
+            });
+            work.add(() -> { // its readers, and /strata verify
+                for (int i = 0; i < 150; i++) {
+                    byte[] raw = readAll(bridge.openRead(slot, 0));
+                    String text = new String(raw, java.nio.charset.StandardCharsets.US_ASCII);
+                    int seed = Integer.parseInt(text.substring("seed=".length(), text.indexOf(';')));
+                    assertThat(seed / 1000).isEqualTo(slot);
+                    assertThat(raw).isEqualTo(payload(seed, 2000));
+                }
+                return null;
+            });
+        }
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(work.size())) {
+            for (var done : pool.invokeAll(work)) {
+                done.get();
+            }
+        }
+
+        assertThat(log.messages(Level.INFO)).anySatisfy(m -> assertThat(m).startsWith("Compacted"));
+        assertThat(log.messages(Level.WARNING)).noneMatch(m -> m.contains("r.0.0") || m.contains("Compaction"));
+        for (int slot = 0; slot < 4; slot++) {
+            assertThat(readAll(bridge.openRead(slot, 0))).isEqualTo(payload(slot * 1000 + 150, 2000));
+        }
+    }
+
+    @Test
+    void aTemporaryFileOfAnotherWriterInTheQuarantineIsLeftAlone() throws IOException {
+        writeThenCorrupt(5, 6);
+        Path dir = Files.createDirectories(world.resolve("strata/quarantine"));
+        Path theirs = Files.writeString(dir.resolve("region-r.0.0-" + (6 * 32 + 5) + "-" + NOW + ".rec.tmp"), "x");
+        RegionBridge bridge = open(Mode.LAZY);
+
+        bridge.writeEnvelope(5, 6, rawEnvelope(payload(12, 2500)));
+
+        assertThat(theirs).hasContent("x");
+        assertThat(quarantined("*-2.rec")).hasSize(1); // under the next name
+    }
+
+    @Test
     void aDamagedTombstoneInTheMiddleIsAPresentCorruptedChunk() throws IOException {
         RegionBridge bridge = open(Mode.LAZY);
         bridge.writeEnvelope(3, 3, rawEnvelope(payload(1, 100)));
@@ -550,6 +660,22 @@ class RegionBridgeTest {
     }
 
     @Test
+    void anMccFileOfAChunkThatStrataHoldsIsDeadDataWhateverTheMcaHeaderSays() throws IOException {
+        writeMca();
+        Path leftover = Files.write(regionDir().resolve("c.3.3.mcc"), new byte[] {1}); // the header has no (3, 3)
+        RegionBridge bridge = open(Mode.LAZY);
+        for (int i = 1; i <= 3; i++) {
+            bridge.writeEnvelope(i, i, rawEnvelope(payload(i, 100)));
+        }
+
+        backend.release(bridge);
+
+        assertThat(mcaFile()).doesNotExist(); // ruling R17-c
+        assertThat(leftover).doesNotExist();
+        assertThat(log.messages(Level.WARNING)).noneMatch(m -> m.contains("r.0.0") || m.contains("Compaction"));
+    }
+
+    @Test
     void mcaKeptWhileAChunkIsOnlyInIt() throws IOException {
         writeMca();
         RegionBridge bridge = open(Mode.LAZY);
@@ -706,6 +832,24 @@ class RegionBridgeTest {
         assertThatThrownBy(() -> first.has(0, 0)).isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> backend.release(first)).isInstanceOf(IllegalStateException.class);
         backend.release(other);
+    }
+
+    @Test
+    void twoPathsToOneFolderShareTheBridge() throws IOException {
+        backend(config(Mode.LAZY));
+        Path link = Files.createSymbolicLink(world.resolve("link"), regionDir());
+        RegionBridge first = backend.acquire(CHUNK, regionDir(), 0, 0, false);
+        RegionBridge second = backend.acquire(CHUNK, link, 0, 0, false);
+
+        assertThat(second).isSameAs(first); // never two writable containers on one file
+        assertThat(backend.openRegions()).isEqualTo(1);
+        first.writeEnvelope(0, 0, rawEnvelope(payload(1, 10)));
+        RegionBridge third = backend.acquireIfOpen(link.resolve("r.0.0.strata"));
+        assertThat(third).isSameAs(first);
+        backend.release(first);
+        backend.release(second);
+        backend.release(third);
+        assertThat(backend.openRegions()).isZero();
     }
 
     /** Sets the compression type byte of a chunk in r.0.0.mca to an unknown value. */

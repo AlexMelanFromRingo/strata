@@ -50,7 +50,7 @@ public final class WorldBackend {
             encoders.put(type, new ChunkEncoder(type, config.zstdLevel(), dict, config.verifyWrites(), metrics));
         }
         this.quarantine = new Quarantine(this.root, config.onCorruptChunk(), shutdown, metrics, clock, log);
-        this.context = new RegionBridge.Context(this.root, config.mode(), config, dictionaries, metrics, quarantine,
+        this.context = new RegionBridge.Context(ContainerRegistry.folder(this.root), config.mode(), config, dictionaries, metrics, quarantine,
                 clock, log, java.util.concurrent.ConcurrentHashMap.newKeySet());
         this.registry = new ContainerRegistry((type, dir, x, z, sync) ->
                 RegionBridge.open(context, type, encoders.get(type), dir, x, z, sync));
@@ -102,8 +102,12 @@ public final class WorldBackend {
     }
 
     /** The bridge of a file with one more reference if it is open, else null; release it when done. */
-    @Nullable RegionBridge acquireIfOpen(Path strataFile) {
+    @Nullable RegionBridge acquireIfOpen(Path strataFile) throws IOException {
         return registry.acquireIfOpen(strataFile);
+    }
+
+    RegionBridge.Context context() {
+        return context;
     }
 
     Quarantine quarantine() {

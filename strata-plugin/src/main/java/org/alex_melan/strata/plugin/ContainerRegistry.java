@@ -1,6 +1,8 @@
 package org.alex_melan.strata.plugin;
 
 import java.io.IOException;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.NotDirectoryException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -17,8 +19,13 @@ import org.jspecify.annotations.Nullable;
  * region while the server runs (Paper's region cache through the adapters, {@code /strata export},
  * {@code /strata verify}) goes through here, so there is never a second writable {@link RegionContainer} on a file.
  *
- * <p>Opening and the final close happen under the registry's lock, so a file is never being closed by one caller while
- * another opens it again.
+ * <p>Two paths that lead to the same file (a dimension folder that is a symbolic link, say) are one region: files are
+ * told apart by the real path of their folder ({@link #folder}).
+ *
+ * <p><b>Locks.</b> Opening and the final close of a file, which may read, retire and compact it, run under the lock of
+ * that file ({@link Ref}), so it is never closed by one caller while another opens it, and nobody waits for a file they
+ * do not use. The registry's own lock guards only the map and the reference counts and is never held during I/O; it is
+ * taken after a file's lock, never before one.
  */
 final class ContainerRegistry {
 
@@ -29,56 +36,100 @@ final class ContainerRegistry {
                 throws IOException;
     }
 
+    /** A region file somebody uses, or waits for; also the lock of that file. */
     private static final class Ref {
-        final RegionBridge bridge;
+        /** Callers that have the bridge or wait for it (guarded by the registry). */
         int count;
-
-        Ref(RegionBridge bridge) {
-            this.bridge = bridge;
-        }
+        /** Null before it is opened and after it is closed (guarded by this object). */
+        @Nullable RegionBridge bridge;
     }
 
     private final Opener opener;
-    private final Map<Path, Ref> open = new HashMap<>();
-    /** {@code open.size()}, readable without the lock: a close or compaction may hold it for long (/strata status). */
+    /** Guarded by this registry. */
+    private final Map<Path, Ref> refs = new HashMap<>();
+    /** Bridges open now, readable without a lock (/strata status). */
     private final AtomicInteger openCount = new AtomicInteger();
 
     ContainerRegistry(Opener opener) {
         this.opener = Objects.requireNonNull(opener, "opener");
     }
 
-    /** The key of a region file: its absolute, normalized path. */
-    static Path key(Path storageDir, int regionX, int regionZ) {
-        return storageDir.toAbsolutePath().normalize().resolve(RegionContainer.fileName(regionX, regionZ));
+    /**
+     * The one path a storage folder is known by: its real path (links resolved); of a folder that does not exist yet,
+     * the real path of the nearest folder above it that does, and the rest.
+     */
+    static Path folder(Path storageDir) throws IOException {
+        Path wanted = storageDir.toAbsolutePath().normalize();
+        for (Path existing = wanted; existing != null; existing = existing.getParent()) {
+            try {
+                return existing.toRealPath().resolve(existing.relativize(wanted)).normalize();
+            } catch (NoSuchFileException | NotDirectoryException e) {
+                DimensionFolders.requireReachable(existing); // else a link to nowhere would pass for a new folder
+            }
+        }
+        return wanted;
     }
 
     /**
      * The bridge for the file, opened if needed, with one more reference. A bridge that is already open keeps the
      * {@code sync} setting it was opened with.
      */
-    synchronized RegionBridge acquire(StorageType type, Path storageDir, int regionX, int regionZ, boolean sync)
+    RegionBridge acquire(StorageType type, Path storageDir, int regionX, int regionZ, boolean sync)
             throws IOException {
-        Path key = key(storageDir, regionX, regionZ);
-        Ref ref = open.get(key);
-        if (ref == null) {
-            ref = new Ref(opener.open(type, storageDir, regionX, regionZ, sync));
-            open.put(key, ref);
-            openCount.set(open.size());
-        } else if (ref.bridge.type() != type) {
-            throw new IllegalArgumentException(key + " is open as " + ref.bridge.type() + ", not " + type);
+        Path folder = folder(storageDir);
+        Path key = folder.resolve(RegionContainer.fileName(regionX, regionZ));
+        Ref ref;
+        synchronized (this) {
+            ref = refs.computeIfAbsent(key, k -> new Ref());
+            ref.count++;
         }
-        ref.count++;
-        return ref.bridge;
+        boolean acquired = false;
+        try {
+            synchronized (ref) {
+                RegionBridge bridge = ref.bridge;
+                if (bridge == null) {
+                    bridge = opener.open(type, folder, regionX, regionZ, sync);
+                    ref.bridge = bridge;
+                    openCount.incrementAndGet();
+                } else if (bridge.type() != type) {
+                    throw new IllegalArgumentException(key + " is open as " + bridge.type() + ", not " + type);
+                }
+                acquired = true;
+                return bridge;
+            }
+        } finally {
+            if (!acquired) {
+                giveUp(key, ref);
+            }
+        }
     }
 
     /** The bridge with one more reference if the file is open; null (and nothing opened) if it is not. */
-    synchronized @Nullable RegionBridge acquireIfOpen(Path strataFile) {
-        Ref ref = open.get(strataFile.toAbsolutePath().normalize());
-        if (ref == null) {
-            return null;
+    @Nullable RegionBridge acquireIfOpen(Path strataFile) throws IOException {
+        Path parent = Objects.requireNonNull(strataFile.toAbsolutePath().normalize().getParent());
+        Path key = folder(parent).resolve(strataFile.getFileName().toString());
+        Ref ref;
+        synchronized (this) {
+            ref = refs.get(key);
+            if (ref == null) {
+                return null;
+            }
+            ref.count++;
         }
-        ref.count++;
-        return ref.bridge;
+        synchronized (ref) { // waits for an opening or a close under way
+            if (ref.bridge != null) {
+                return ref.bridge;
+            }
+        }
+        giveUp(key, ref);
+        return null;
+    }
+
+    /** Takes back a reference that never got a bridge. */
+    private synchronized void giveUp(Path key, Ref ref) {
+        if (--ref.count == 0) {
+            refs.remove(key, ref);
+        }
     }
 
     /**
@@ -86,39 +137,71 @@ final class ContainerRegistry {
      *
      * @throws IllegalStateException if the bridge is not open in this registry
      */
-    synchronized void release(RegionBridge bridge) throws IOException {
+    void release(RegionBridge bridge) throws IOException {
         Path key = bridge.file();
-        Ref ref = open.get(key);
-        if (ref == null || ref.bridge != bridge) {
-            throw new IllegalStateException("region " + key + " is not open (released more often than acquired?)");
+        Ref ref;
+        synchronized (this) {
+            ref = refs.get(key);
         }
-        if (--ref.count > 0) {
-            return;
+        if (ref == null) {
+            throw notOpen(key);
         }
-        open.remove(key);
-        openCount.set(open.size());
-        bridge.close();
+        synchronized (ref) {
+            if (ref.bridge != bridge) {
+                throw notOpen(key);
+            }
+            synchronized (this) {
+                if (--ref.count > 0) {
+                    return; // used by others, or waited for
+                }
+            }
+            ref.bridge = null; // whoever asks for the file from here on waits for the close, then opens it anew
+            openCount.decrementAndGet();
+            try {
+                bridge.close();
+            } finally {
+                synchronized (this) {
+                    if (ref.count == 0) {
+                        refs.remove(key, ref);
+                    }
+                }
+            }
+        }
     }
 
-    /** Region files open now; never waits for the registry's lock. */
+    private static IllegalStateException notOpen(Path key) {
+        return new IllegalStateException("region " + key + " is not open (released more often than acquired?)");
+    }
+
+    /** Region files open now; never waits for a lock. */
     int openCount() {
         return openCount.get();
     }
 
     /** Closes every open bridge regardless of references (tests, and a last resort). Returns the first failure. */
-    synchronized void closeAll() throws IOException {
-        List<Ref> refs = new ArrayList<>(open.values());
-        open.clear();
-        openCount.set(0);
+    void closeAll() throws IOException {
+        List<Ref> all;
+        synchronized (this) {
+            all = new ArrayList<>(refs.values());
+            refs.clear();
+        }
         IOException first = null;
-        for (Ref ref : refs) {
-            try {
-                ref.bridge.close();
-            } catch (IOException e) {
-                if (first == null) {
-                    first = e;
-                } else {
-                    first.addSuppressed(e);
+        for (Ref ref : all) {
+            synchronized (ref) {
+                RegionBridge bridge = ref.bridge;
+                if (bridge == null) {
+                    continue;
+                }
+                ref.bridge = null;
+                openCount.decrementAndGet();
+                try {
+                    bridge.close();
+                } catch (IOException e) {
+                    if (first == null) {
+                        first = e;
+                    } else {
+                        first.addSuppressed(e);
+                    }
                 }
             }
         }

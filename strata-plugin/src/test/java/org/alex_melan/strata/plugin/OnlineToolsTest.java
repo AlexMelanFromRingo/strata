@@ -13,6 +13,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.stream.Stream;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
@@ -165,5 +166,50 @@ class OnlineToolsTest {
                 .anySatisfy(p -> assertThat(p).contains("r.-1.0.strata").contains("(1, 1)"));
         assertThat(backend.openRegions()).isEqualTo(1); // the closed region was not opened for writing
         assertThat(shutdown.reasons).isEmpty(); // verifying is not a server read: no shutdown policy
+    }
+
+    @Test
+    void verifyFollowsLinksToDimensionsAndRefusesToGuessBehindABrokenOne(@TempDir Path disk) throws IOException {
+        Path entities = Files.createDirectories(disk.resolve("the_end/entities"));
+        Files.createSymbolicLink(dir("dimensions/minecraft").resolve("the_end"), entities.getParent());
+        backend(Mode.LAZY);
+        RegionBridge bridge = backend.acquire(StorageType.ENTITIES,
+                world.resolve("dimensions/minecraft/the_end/entities"), 0, 0, false);
+        bridge.writeEnvelope(0, 0, rawEnvelope(payload(2, 500)));
+        backend.release(bridge);
+
+        OnlineVerify.Report report = OnlineVerify.verify(backend);
+
+        assertThat(report.regions()).isEqualTo(1); // hosts move dimensions to other disks
+        assertThat(report.chunks()).isEqualTo(1);
+
+        Files.move(disk.resolve("the_end"), disk.resolve("unmounted"));
+        assertThatThrownBy(() -> OnlineVerify.verify(backend)).isInstanceOf(IOException.class)
+                .hasMessageContaining("leads nowhere"); // not "0 problems"
+    }
+
+    @Test
+    void verifyGoesOnAfterAChunkThatCannotBeReadFromTheDisk() throws IOException {
+        // a dictionary file that cannot be read is an IOException of its own, not damage to the record
+        Path region = dir("region");
+        backend(Mode.LAZY);
+        RegionBridge closed = backend.acquire(StorageType.CHUNK, region, 0, 0, false);
+        closed.writeEnvelope(0, 0, rawEnvelope(payload(1, 5000)));
+        closed.writeEnvelope(1, 0, rawEnvelope(payload(2, 5000)));
+        backend.release(closed);
+        List<Integer> asked = new java.util.ArrayList<>();
+        List<String> problems = new java.util.ArrayList<>();
+
+        OnlineVerify.Counts counts = OnlineVerify.check(new int[] {0, 1}, "r.0.0.strata", problems, index -> {
+            asked.add(index);
+            if (index == 0) {
+                throw new IOException("Input/output error");
+            }
+        });
+
+        assertThat(asked).containsExactly(0, 1);
+        assertThat(counts.ok).isEqualTo(1);
+        assertThat(counts.bad).isEqualTo(1);
+        assertThat(problems).containsExactly("r.0.0.strata chunk (0, 0): Input/output error");
     }
 }

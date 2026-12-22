@@ -277,11 +277,12 @@ final class Quarantine {
         }
     }
 
-    /** Creates {@code target} with {@code bytes}, forced to disk; never replaces an existing file. */
+    /** Creates {@code target} with {@code bytes}, forced to disk; never replaces an existing file, nor a .tmp file. */
     private static void writeNew(Path target, byte[] bytes) throws IOException {
         Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
+        FileChannel created = FileChannel.open(tmp, CREATE_NEW, WRITE); // fails if another writer has it: it is not ours
         try {
-            try (FileChannel out = FileChannel.open(tmp, CREATE_NEW, WRITE)) {
+            try (FileChannel out = created) {
                 ByteBuffer buffer = ByteBuffer.wrap(bytes);
                 while (buffer.hasRemaining()) {
                     out.write(buffer);
