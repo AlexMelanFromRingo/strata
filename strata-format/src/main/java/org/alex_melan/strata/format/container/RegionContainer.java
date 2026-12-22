@@ -45,9 +45,9 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>{@link #write} and {@link #delete} append one record (a chunk or a tombstone) at the logical end of the file;
  * bytes that belong to an intact record are never modified. The latest record of a slot wins. With
- * {@link ContainerOptions#sync()} every append is forced to disk before the method returns, and creating the file
- * forces its header and (where the platform allows) its directory entry. If an append fails, the logical end does not
- * move and the exception propagates: the partly written bytes become a tail that is cut off before the next append.
+ * {@link ContainerOptions#sync()} every append is forced to disk before the method returns. If an append fails, the
+ * logical end does not move and the exception propagates: the partly written bytes become a tail that is cut off
+ * before the next append.
  *
  * <p>The file is created by the first write, not by {@link #open}. Its parent directory must exist. The header of a
  * new file (with its nonce) and its directory entry are forced to disk at once, with or without {@code sync}
