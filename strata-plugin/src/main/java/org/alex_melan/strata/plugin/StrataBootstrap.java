@@ -67,7 +67,7 @@ import org.jspecify.annotations.Nullable;
  * {@link GuardKeeper}). In both modes the command line is read as {@link ServerLaunch} describes, with its limits.
  *
  * <p>If the plugin is then never created, or fails to load outside {@code onEnable}'s own error handling, Paper goes on
- * without it, and nothing stops the server (accepted, ruling T12-a).
+ * without it; {@link PluginWatch} halts the server before it uses the world.
  */
 public final class StrataBootstrap implements PluginBootstrap {
 
@@ -118,7 +118,7 @@ public final class StrataBootstrap implements PluginBootstrap {
         }
         handover = result;
         if (result.openedRoot() != null) {
-            // The exit hook must work even if the plugin never runs and its class loader is closed
+            // The watch and the exit hook must work even if the plugin never runs and its class loader is closed
             try {
                 ClassPreloader.preload(context.getPluginSource(), StrataBootstrap.class.getClassLoader(),
                         List.of("org/alex_melan/strata/plugin/", "org/alex_melan/strata/format/"));
@@ -126,6 +126,7 @@ public final class StrataBootstrap implements PluginBootstrap {
                 log.warning("Could not preload Strata's classes (" + e + "); protecting the world again when the"
                         + " server exits may fail if the plugin does not start");
             }
+            PluginWatch.start(exitGuard, result.openedRoot(), log);
         }
     }
 

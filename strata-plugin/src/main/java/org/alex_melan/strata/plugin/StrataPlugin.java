@@ -170,29 +170,7 @@ public final class StrataPlugin extends JavaPlugin {
     private StrataStop stopper(Logger log, ServerShutdown shutdown) {
         GuardKeeper guard = startKeeper(log);
         return new StrataStop(StrataStop.serverStarted(enabledIntoRunningServer, guard), guard, shutdown,
-                reason -> halt(log, reason));
-    }
-
-    /** The real {@link ServerHalt}: log, flush what can be flushed, halt with exit code 1. */
-    private static void halt(Logger log, String reason) {
-        log.severe(reason);
-        for (Logger l = log; l != null; l = l.getParent()) {
-            for (java.util.logging.Handler handler : l.getHandlers()) {
-                try {
-                    handler.flush();
-                } catch (RuntimeException e) {
-                    // best effort
-                }
-            }
-        }
-        System.out.flush();
-        System.err.flush();
-        try {
-            org.apache.logging.log4j.LogManager.shutdown(); // Paper's logs go through log4j: drain its appenders
-        } catch (Throwable t) {
-            // best effort: the halt must happen anyway
-        }
-        Runtime.getRuntime().halt(1);
+                reason -> ServerHalt.now(GuardLog.of(log), reason));
     }
 
     /** Mode B's part of the world guard, which the bootstrapper installed; null in mode A. */

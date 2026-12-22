@@ -68,7 +68,7 @@ import org.jspecify.annotations.Nullable;
  * them, because there Paper writes the armed series itself.
  *
  * <p>If the bootstrapper has lifted the guard but the plugin then never comes to life, so that neither this keeper nor
- * {@link StrataStop} runs, nothing stops the server; the {@link ExitGuard} arms the worlds when the JVM exits.
+ * {@link StrataStop} runs, {@link PluginWatch} halts the server before it uses the worlds.
  */
 final class GuardKeeper implements Listener {
 

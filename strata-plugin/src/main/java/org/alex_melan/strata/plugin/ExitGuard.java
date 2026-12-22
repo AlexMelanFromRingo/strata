@@ -101,6 +101,11 @@ final class ExitGuard {
         keeperAttached.set(true);
     }
 
+    /** Whether the plugin's {@link GuardKeeper} runs, that is, whether the plugin was enabled for the worlds. */
+    boolean keeperAttached() {
+        return keeperAttached.get();
+    }
+
     /** The plugin was disabled: the next write of {@code root}'s {@code level.dat} is the server's last. */
     void expectFinalSave(Path root) {
         Path main = root.toAbsolutePath().normalize();
