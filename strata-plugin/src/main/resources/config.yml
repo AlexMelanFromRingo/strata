@@ -36,7 +36,9 @@ worlds: ["*"]
 # The same as allow-untested: the JVM flag -Dstrata.allowUntestedPaper=true.
 paper-compatibility: fingerprint
 
-# When stored chunk data cannot be read (corruption, a missing dictionary):
+# When stored chunk data cannot be read (corruption):
 #   quarantine - the server regenerates the chunk; the old data is first copied to <world>/strata/quarantine/.
 #   shutdown   - the same, and the server is stopped at the first such chunk.
+# A chunk whose zstd dictionary is missing always stops the server, whatever this says (every chunk that uses that
+# dictionary would fail); its stored data is copied to the quarantine first.
 on-corrupt-chunk: quarantine
