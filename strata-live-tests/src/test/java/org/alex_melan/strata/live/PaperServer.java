@@ -54,6 +54,18 @@ public final class PaperServer implements AutoCloseable {
     private static final String FILL = "https://fill.papermc.io/v3/projects/paper/versions/%s/builds/%d";
     private static final Duration STOP_TIMEOUT = Duration.ofMinutes(5);
 
+    /** Server processes still running; the shutdown hook ends them if the test JVM goes away first. */
+    private static final java.util.Set<Process> RUNNING = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    static {
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            for (Process p : RUNNING) {
+                p.descendants().forEach(ProcessHandle::destroyForcibly);
+                p.destroyForcibly();
+            }
+        }, "paper-server-reaper"));
+    }
+
     /** What every Strata config of the harness starts with. */
     public static final String BASE_CONFIG = "debug: true\n";
 
@@ -95,6 +107,7 @@ public final class PaperServer implements AutoCloseable {
         properties.put("enable-query", "false");
         properties.put("enable-rcon", "false");
         properties.put("motd", "Strata live test");
+        properties.put("server-ip", "127.0.0.1");
     }
 
     /**
@@ -266,6 +279,8 @@ public final class PaperServer implements AutoCloseable {
         Files.writeString(consoleLog, String.join(" ", command) + "\n");
         startedNanos = System.nanoTime();
         Process p = builder.start();
+        RUNNING.add(p);
+        p.onExit().thenRun(() -> RUNNING.remove(p));
         process = p;
         stdin = new BufferedWriter(new OutputStreamWriter(p.getOutputStream(), StandardCharsets.UTF_8));
         Thread t = new Thread(() -> pump(p, consoleLog), "paper-console-" + version);

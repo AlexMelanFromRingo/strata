@@ -587,9 +587,10 @@ class LiveScenariosTest {
     // =================================================================================================================
 
     /**
-     * L2: {@code kill -9} right after {@code save-all} (the milliseconds between Paper's {@code level.dat} write and
-     * Strata's re-arm), and {@code kill -9} before "Done" (the startup window, accepted by ruling T12-a): the outcome
-     * is recorded; a world that is armed is refused by plain Paper.
+     * L2. Asserted: {@code kill -9} one second after {@code save-all flush} has completed leaves the world armed, and
+     * plain Paper refuses it as the kill left it. Recorded only (accepted windows, ruling T12-a): {@code kill -9} 0, 20
+     * and 40 ms after {@code save-all} starts (the milliseconds between Paper's {@code level.dat} write and Strata's
+     * re-arm), and {@code kill -9} before "Done" (the startup window).
      */
     @Order(9)
     @ParameterizedTest(name = "{0}")
@@ -611,14 +612,29 @@ class LiveScenariosTest {
                         + WorldGuard.isArmed(world));
             }
             Live.note(paper.version(), scenario, String.join("; ", outcomes));
-            if (!WorldGuard.isArmed(world)) {
-                WorldGuard.arm(world); // the exposure was recorded; the next checks need an armed world
-            }
+
+            // The hard check: kill -9 after a save has completed, clear of the accepted window (the milliseconds
+            // between Paper's level.dat write and the re-arm). A start with Strata re-arms whatever the probes left.
+            server.start(true);
+            server.awaitStarted(START);
+            awaitArmed(world, Duration.ofSeconds(10));
+            server.command("save-all flush");
+            server.awaitLog(Pattern.compile("Saved the game"), Duration.ofMinutes(5));
+            PaperServer.sleep(1000);
+            server.kill9();
+            assertThat(WorldGuard.isArmed(world)).as("armed after kill -9 1 s after 'Saved the game' (L2)").isTrue();
+            assertThat(armedFile(world.resolve("level.dat_old"))).isTrue();
+
+            // ...so plain Paper refuses that world as the kill left it (nothing repaired in between)
+            Map<String, String> hashes = Live.strataHashes(world);
             server.start(false);
             int code = server.awaitExit(EXIT);
             assertThat(Live.grep(server.lines(), INCOMPATIBLE.pattern())).as("plain Paper after kill -9").isNotEmpty();
+            assertThat(Live.grep(server.lines(), PaperServer.DONE.pattern())).isEmpty();
             assertThat(Live.anvilFiles(world)).isEmpty();
-            Live.note(paper.version(), scenario, "plain Paper on the killed world: exit " + code + ", refused");
+            assertThat(Live.strataHashes(world)).isEqualTo(hashes);
+            Live.note(paper.version(), scenario, "kill -9 1 s after 'Saved the game': armed (asserted); plain Paper"
+                    + " on that world: exit " + code + ", refused");
 
             // before "Done": expected to leave the world unarmed (known exposure, ruling T12-a)
             server.start(true);
@@ -1088,6 +1104,10 @@ class LiveScenariosTest {
                     + Live.first(lines, "Stopping server").orElse("(no 'Stopping server')"));
             assertThat(Live.grep(lines, "Stopping server")).isNotEmpty();
             assertThat(code).isZero();
+            // checklist 7: the reason is logged, and Bukkit.shutdown() called right after it (StrataPlugin's
+            // ServerShutdown), on Paper's I/O thread, which read the chunk
+            assertThat(server.latestLog()).containsPattern("\\[Paper I/O Worker #\\d+/ERROR\\]: \\[Strata\\] Strata:"
+                    + " stored data of \\S+ chunk \\(\\d+, \\d+\\) cannot be read, and 'on-corrupt-chunk' is shutdown");
             assertNoForbiddenLines(server, List.of(), CHUNK_READ_FAILURE);
             gapCheck(paper, scenario, world, damaged);
             assertThat(WorldGuard.isArmed(world)).isTrue();
@@ -1160,15 +1180,23 @@ class LiveScenariosTest {
             Files.writeString(server.dir().resolve("plugins/Strata/config.yml"), PaperServer.BASE_CONFIG
                     + "zstd-level: 99\n");
             server.command("bukkit:reload confirm");
-            PaperServer.sleep(15_000);
+            // Strata itself must be enabled again, refuse, and stop the server: nobody else stops it here (awaitExit
+            // kills it and fails after the timeout)
+            server.awaitLog(Pattern.compile("\\[Strata\\] Strata was enabled while the server is running"),
+                    Duration.ofMinutes(2));
+            server.awaitLog(Pattern.compile("\\[Strata\\] Strata cannot start: plugins/Strata/config.yml: 'zstd-level'"
+                    + " must be a whole number from 1 to 22, but is 99"), Duration.ofMinutes(2));
+            server.awaitLog(Pattern.compile("Stopping server"), Duration.ofMinutes(2));
+            int code = server.awaitExit(EXIT);
             List<String> after = server.linesSinceMark();
-            boolean running = server.isRunning();
-            Live.note(paper.version(), scenario, "after 'bukkit:reload confirm' with an invalid config: running="
-                    + running
-                    + "; lines: " + Live.grep(after, "(?i)reload|Strata|Stopping|halt").stream().limit(12).toList());
-            int code = running ? server.stop() : server.awaitExit(EXIT);
-            assertThat(code).as("never a halt (exit code 1)").isZero();
+            Live.note(paper.version(), scenario, "after 'bukkit:reload confirm' with an invalid config: Strata stopped"
+                    + " the server, exit " + code + "; lines: " + Live.grep(after, "(?i)reload|Strata|Stopping|halt")
+                    .stream().limit(12).toList());
+            assertThat(code).as("a graceful stop, never a halt (exit code 1)").isZero();
             assertThat(Live.grep(server.lines(), "is halted now")).isEmpty();
+            assertThat(server.latestLog()).containsPattern(
+                    "\\[Server thread/ERROR\\]: \\[Strata\\] Strata cannot start: plugins/Strata/config.yml")
+                    .containsPattern("\\[Server thread/INFO\\]: Stopping server");
             assertThat(WorldGuard.isArmed(server.world())).isTrue();
             assertNoForbiddenLines(server, List.of());
         }
