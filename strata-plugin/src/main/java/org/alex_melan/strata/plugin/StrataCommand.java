@@ -159,6 +159,7 @@ final class StrataCommand implements BasicCommand {
                 return;
             }
             task.cancel();
+            report.accept(pregen.windowLine()); // before the unload below: it must not count as a pregen tick
             int[] b = pregen.bounds();
             long unloaded = 0;
             for (int x = b[0]; x <= b[2]; x++) {

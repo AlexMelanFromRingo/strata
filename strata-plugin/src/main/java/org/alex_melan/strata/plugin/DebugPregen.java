@@ -155,6 +155,17 @@ final class DebugPregen {
         }
     }
 
+    /**
+     * The line printed in the tick that completes the last load, before the square is unloaded:
+     * {@code debug pregen <world> window: <start> <now>}, both {@code System.nanoTime()} (the clock given to the
+     * constructor), from when the run was created to now. A tick that ended strictly between the two belongs to the
+     * run; the tick that prints this line ends after it, so the unload that follows (one long tick) is never counted
+     * (task 14, fix round 1).
+     */
+    String windowLine() {
+        return "debug pregen " + world + " window: " + started + " " + nanoTime.getAsLong();
+    }
+
     /** The line that ends the run; the live tests wait for it ({@code debug pregen <world> done: ...}). */
     String summary(long unloaded) {
         double seconds = (nanoTime.getAsLong() - started) / 1e9;

@@ -117,6 +117,19 @@ class DebugPregenTest {
     }
 
     @Test
+    void theWindowLineSpansFromTheStartToNowOnTheGivenClock() {
+        AtomicLong clock = new AtomicLong(1_000);
+        DebugPregen pregen = new DebugPregen("world", 1, (x, z) -> CompletableFuture.completedFuture(chunk()), null,
+                line -> {}, clock::get);
+        while (!pregen.tick()) {
+            clock.addAndGet(50_000_000L);
+        }
+        clock.set(7_500_000_123L);
+
+        assertThat(pregen.windowLine()).isEqualTo("debug pregen world window: 1000 7500000123");
+    }
+
+    @Test
     void aLoaderThatThrowsCountsAsAFailedChunk() {
         DebugPregen pregen = new DebugPregen("w", 0, (x, z) -> {
             throw new IllegalStateException("no");

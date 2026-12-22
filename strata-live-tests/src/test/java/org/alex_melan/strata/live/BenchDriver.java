@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.regex.MatchResult;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.jspecify.annotations.Nullable;
 
@@ -31,13 +32,16 @@ import org.jspecify.annotations.Nullable;
  *       new world (seed 12345) with {@code debug pregen world <radius>}, once with Strata (the shipped defaults: LAZY,
  *       every world) and once without (the plugin installed, no world in {@code worlds}); the order alternates from
  *       pair to pair. The JVM has no {@code -DPaper.enable-sync-chunk-writes=true}, as Paper is usually run (no fsync
- *       per write). A tick recorder plugin ({@code ServerTickEndEvent}) keeps every tick's duration; the ticks between
- *       the pregen command and its last line make the run's MSPT. One line per run in {@code <out>/runs.tsv}; runs
- *       already there are skipped, so an interrupted series resumes. {@code aa} runs both slots without Strata (the
- *       self-test of the setup: it must find no difference). Two variant names compare those instead of
- *       {@code vanilla} and {@code strata}: {@code strata-l<n>} is Strata with {@code zstd-level: <n>},
- *       {@code strata-noverify} with {@code verify-writes: false}. Each run writes the epoch millis of the pregen
- *       command and of its last line to {@code window.txt} in its server folder (for a flight recording).</li>
+ *       per write). A tick recorder plugin ({@code ServerTickEndEvent}) keeps every tick's duration; the ticks that
+ *       end between the pregen command and the tick that completes its last load make the run's MSPT (the plugin
+ *       prints that window in {@code System.nanoTime()}; the unload of the square that follows is never counted).
+ *       One line per run in {@code <out>/runs.tsv}; runs already there are skipped, so an interrupted series resumes.
+ *       {@code aa} runs both slots without Strata (the self-test of the setup: it must find no difference). Two
+ *       variant names compare those instead of {@code vanilla} and {@code strata}: {@code strata-l<n>} is Strata with
+ *       {@code zstd-level: <n>}, {@code strata-noverify} with {@code verify-writes: false}. Each run writes the epoch
+ *       millis of the pregen command and of its last line to {@code window.txt} in its server folder (for a flight
+ *       recording). Every run's tick file is kept as {@code <out>/ticks/<pair>-<slot>-<variant>.tsv}, with its window
+ *       ({@code .window}); ticks of at least {@value #LONG_TICK_MS} ms are also counted apart in {@code runs.tsv}.</li>
  * </ul>
  *
  * <p>System properties, which the {@code bench} task passes on:
@@ -160,7 +164,14 @@ public final class BenchDriver {
     // --- mspt ------------------------------------------------------------------------------------------------------
 
     private static final String HEADER = "pair\tslot\tvariant\tstarted\tpregen_s\twall_s\tticks\tmspt_mean\tmspt_p50"
-            + "\tmspt_p95\tmspt_p99\tmspt_max\tticks_over_50ms\tworld_bytes\n";
+            + "\tmspt_p95\tmspt_p99\tmspt_max\tticks_over_50ms\tworld_bytes\tlong_ticks\tlong_ticks_ms\n";
+
+    /**
+     * A tick at least this long (ms) is counted apart ({@code long_ticks}, {@code long_ticks_ms}): Paper reports an
+     * occasional 0.3-0.6 s tick a few seconds into a pregen, with and without Strata, during which the server thread
+     * mostly waits (task 14, fix round 1).
+     */
+    static final double LONG_TICK_MS = 100;
 
     static void mspt(String version, int pairs, int radius, Path out, List<String> variants) throws IOException {
         variants.forEach(BenchDriver::strataYaml); // fail on an unknown variant before any server starts
@@ -190,7 +201,7 @@ public final class BenchDriver {
                     continue;
                 }
                 String variant = order.get(slot);
-                String row = run(paper, variant, radius, out, recorder);
+                String row = run(paper, variant, radius, out, recorder, pair + "-" + slot + "-" + variant);
                 Files.writeString(tsv, pair + "\t" + slot + "\t" + row + "\n", StandardOpenOption.APPEND);
                 log(version + " pair " + pair + " slot " + slot + ": " + row);
             }
@@ -218,14 +229,15 @@ public final class BenchDriver {
     }
 
     /** One run; the TSV columns after {@code pair} and {@code slot}. */
-    private static String run(LiveScenariosTest.Paper paper, String variant, int radius, Path out, Path recorder)
-            throws IOException {
+    private static String run(LiveScenariosTest.Paper paper, String variant, int radius, Path out, Path recorder,
+            String tag) throws IOException {
         String yaml = strataYaml(variant);
         boolean strata = yaml != null;
         Path dir = Live.fresh(out.resolve("server-" + variant));
         String started = LocalDateTime.now().withNano(0).toString();
         long t0;
         long t1;
+        long[] window;
         Live.Pregen pregen;
         long worldBytes;
         try (PaperServer server = paper.prepare(dir)) {
@@ -245,6 +257,7 @@ public final class BenchDriver {
             pregen = pregen(server, "world", radius + (rate.isEmpty() ? "" : " rate " + rate));
             t1 = System.currentTimeMillis();
             Files.writeString(dir.resolve("window.txt"), t0 + "\t" + t1 + "\n");
+            window = pregenWindow(server.lines(), "world");
             if (pregen.failed() > 0) {
                 throw new IllegalStateException(pregen.line());
             }
@@ -263,29 +276,57 @@ public final class BenchDriver {
             worldBytes = Live.bytes(Live.anvilFiles(server.world()))
                     + Live.bytes(Live.files(server.world(), ".strata"));
         }
-        double[] ticks = ticksBetween(dir.resolve("ticks.tsv"), t0, t1);
+        double[] ticks = ticksBetween(dir.resolve("ticks.tsv"), window[0], window[1]);
+        // keep every run's ticks: the server folder is replaced by the next run of the variant
+        Path kept = Files.createDirectories(out.resolve("ticks"));
+        Files.copy(dir.resolve("ticks.tsv"), kept.resolve(tag + ".tsv"), StandardCopyOption.REPLACE_EXISTING);
+        Files.writeString(kept.resolve(tag + ".window"), window[0] + "\t" + window[1] + "\n");
+        double[] longTicks = Arrays.stream(ticks).filter(t -> t >= LONG_TICK_MS).toArray();
         double[] sorted = ticks.clone();
         Arrays.sort(sorted);
         double mean = Arrays.stream(ticks).average().orElse(Double.NaN);
         long over = Arrays.stream(ticks).filter(t -> t > 50).count();
-        return String.format(Locale.ROOT, "%s\t%s\t%.1f\t%.3f\t%d\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%d\t%d", variant,
-                started, pregen.seconds(), (t1 - t0) / 1e3, ticks.length, mean, quantile(sorted, 0.5),
+        return String.format(Locale.ROOT, "%s\t%s\t%.1f\t%.3f\t%d\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%d\t%d\t%d\t%.3f",
+                variant, started, pregen.seconds(), (t1 - t0) / 1e3, ticks.length, mean, quantile(sorted, 0.5),
                 quantile(sorted, 0.95), quantile(sorted, 0.99), sorted.length == 0 ? Double.NaN
-                        : sorted[sorted.length - 1], over, worldBytes);
+                        : sorted[sorted.length - 1], over, worldBytes, longTicks.length,
+                Arrays.stream(longTicks).sum());
     }
 
-    /** Durations (ms) of the ticks that ended in {@code [t0, t1]} (epoch millis), from the recorder's file. */
-    private static double[] ticksBetween(Path file, long t0, long t1) throws IOException {
+    private static final Pattern WINDOW = Pattern.compile("debug pregen (\\S+) window: (-?\\d+) (-?\\d+)");
+
+    /**
+     * The run's window from the plugin's line {@code debug pregen <world> window: <start> <end>}: the server's
+     * {@code System.nanoTime()} when the pregen command ran and in the tick that completed its last load, before the
+     * square is unloaded. Ticks that ended strictly in between are the run's: the unload tick (hundreds of ms) never
+     * is, however late the console line reaches the driver (task 14, fix round 1).
+     */
+    static long[] pregenWindow(List<String> lines, String world) {
+        for (String line : lines) {
+            Matcher m = WINDOW.matcher(line);
+            if (m.find() && m.group(1).equals(world)) {
+                return new long[] {Long.parseLong(m.group(2)), Long.parseLong(m.group(3))};
+            }
+        }
+        throw new IllegalStateException("no 'debug pregen " + world + " window:' line");
+    }
+
+    /**
+     * Durations (ms) of the ticks that ended strictly between {@code fromNanos} and {@code toNanos} (the server's
+     * {@code System.nanoTime()}), from the recorder's file ({@code <epoch ms> <duration ms> <nanoTime>} per tick).
+     */
+    static double[] ticksBetween(Path file, long fromNanos, long toNanos) throws IOException {
         List<Double> ms = new ArrayList<>();
         for (String line : Files.readAllLines(file)) {
             String[] f = line.split("\t");
-            long at = Long.parseLong(f[0]);
-            if (at >= t0 && at <= t1) {
+            long at = Long.parseLong(f[2]);
+            if (at > fromNanos && at < toNanos) {
                 ms.add(Double.parseDouble(f[1]));
             }
         }
         if (ms.isEmpty()) {
-            throw new IllegalStateException("no ticks recorded in " + file + " between " + t0 + " and " + t1);
+            throw new IllegalStateException("no ticks recorded in " + file + " between " + fromNanos + " and "
+                    + toNanos);
         }
         return ms.stream().mapToDouble(Double::doubleValue).toArray();
     }
@@ -314,6 +355,7 @@ public final class BenchDriver {
                 public final class Recorder extends org.bukkit.plugin.java.JavaPlugin
                         implements org.bukkit.event.Listener {
                     private long[] at = new long[1 << 15];
+                    private long[] nanos = new long[1 << 15];
                     private double[] ms = new double[1 << 15];
                     private int n;
 
@@ -326,9 +368,11 @@ public final class BenchDriver {
                     public void onTickEnd(com.destroystokyo.paper.event.server.ServerTickEndEvent event) {
                         if (n == at.length) {
                             at = java.util.Arrays.copyOf(at, n * 2);
+                            nanos = java.util.Arrays.copyOf(nanos, n * 2);
                             ms = java.util.Arrays.copyOf(ms, n * 2);
                         }
                         at[n] = System.currentTimeMillis();
+                        nanos[n] = System.nanoTime();
                         ms[n] = event.getTickDuration();
                         n++;
                     }
@@ -337,7 +381,8 @@ public final class BenchDriver {
                     public void onDisable() {
                         StringBuilder text = new StringBuilder();
                         for (int i = 0; i < n; i++) {
-                            text.append(at[i]).append('\\t').append(ms[i]).append('\\n');
+                            text.append(at[i]).append('\\t').append(ms[i]).append('\\t').append(nanos[i])
+                                    .append('\\n');
                         }
                         try {
                             java.nio.file.Files.writeString(java.nio.file.Path.of("ticks.tsv"), text);
