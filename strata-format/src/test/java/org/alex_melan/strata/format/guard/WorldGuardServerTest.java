@@ -63,4 +63,54 @@ class WorldGuardServerTest {
         assertThat(series("level.dat")).isEqualTo("strata");
         assertThat(series("level.dat_old")).isEqualTo("strata");
     }
+
+    @Test
+    void theServerIsToldTheRecordedSeries() throws IOException {
+        assertThat(WorldGuard.originalSeries(world)).isEqualTo("main");
+
+        Files.writeString(world.resolve("strata/guard.properties"), "series-absent=true\n");
+        assertThat(WorldGuard.originalSeries(world)).as("a level.dat without the value is read as main")
+                .isEqualTo("main");
+
+        Files.delete(world.resolve("strata/guard.properties"));
+        assertThatThrownBy(() -> WorldGuard.originalSeries(world)).isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("guard.properties");
+    }
+
+    @Test
+    void theSeriesTheServerWouldWriteIsRecorded() throws IOException {
+        Path record = world.resolve("strata/guard.properties");
+        Object before = Files.getLastModifiedTime(record);
+
+        WorldGuard.recordOriginal(world, "main");
+        assertThat(Files.getLastModifiedTime(record)).as("already recorded: not written again").isEqualTo(before);
+
+        WorldGuard.recordOriginal(world, "april_fools");
+        assertThat(WorldGuard.originalSeries(world)).isEqualTo("april_fools");
+
+        Files.delete(record);
+        WorldGuard.recordOriginal(world, "main");
+        assertThat(WorldGuard.originalSeries(world)).isEqualTo("main");
+
+        Files.writeString(record, "nonsense=1\n");
+        WorldGuard.recordOriginal(world, "main");
+        assertThat(WorldGuard.originalSeries(world)).as("a damaged record is replaced").isEqualTo("main");
+
+        assertThatThrownBy(() -> WorldGuard.recordOriginal(world, "strata"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void theLevelDatOfAnUpgradedCopyIsArmedWithTheRecordOfTheWorld() throws IOException {
+        Path copy = Files.createDirectories(world.resolve("filefix/new_world"));
+        NbtIo.writeGzipAtomic(copy.resolve("level.dat"), new CompoundTag().put("Data",
+                new CompoundTag().put("Version", new CompoundTag().put("Series", new StringTag("main")))));
+
+        WorldGuard.armReplacement(world, copy.resolve("level.dat"));
+
+        assertThat(series("filefix/new_world/level.dat")).isEqualTo("strata");
+        assertThat(copy.resolve("strata")).as("the server moves the world's own record into the copy")
+                .doesNotExist();
+        assertThat(WorldGuard.originalSeries(world)).isEqualTo("main");
+    }
 }
