@@ -37,15 +37,6 @@ final class RecordScanner {
          * no slot from now on.
          */
         void skipped(long offset, long bytes);
-
-        /** Whether an intact chunk or tombstone record is older than the version its slot has at this point. */
-        boolean stale(RecordHeader h);
-
-        /**
-         * An intact record in the crash zone, found after the scan resynchronised, that is older than its slot's
-         * version (ruling R33): it is not applied. It belongs to no slot from now on.
-         */
-        void skippedStale(RecordHeader h, long offset);
     }
 
     /**
@@ -79,7 +70,6 @@ final class RecordScanner {
         byte[] buffer = new byte[RecordIo.BUFFER_BYTES];
         List<Damaged> pending = new ArrayList<>();
         long intact = 0;
-        boolean resynced = false;
         long pos = start;
         while (pos < size) {
             RecordHeader h = RecordIo.readValidHeader(ch, pos, size, header, nonce);
@@ -94,7 +84,6 @@ final class RecordScanner {
                 }
                 settle(pending, crashFrom, visitor); // followed by the intact record at next
                 visitor.skipped(pos, next - pos);
-                resynced = true;
                 pos = next;
                 continue;
             }
@@ -104,12 +93,7 @@ final class RecordScanner {
             }
             if (RecordIo.bodyMatches(ch, pos, h, buffer, nonce)) {
                 settle(pending, crashFrom, visitor);
-                if (resynced && h.type() != RecordCodec.RecordType.CHECKPOINT && visitor.stale(h)) {
-                    // R33: after a resync only the timestamp can tell an old image of this file from a real record
-                    visitor.skippedStale(h, pos);
-                } else {
-                    visitor.intact(h, pos);
-                }
+                visitor.intact(h, pos);
                 intact++;
             } else {
                 pending.add(new Damaged(h, pos)); // (c), judged later

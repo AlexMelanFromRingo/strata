@@ -713,7 +713,7 @@ class RegionContainerCrashTest {
             assertThat((char) r.read(5, 0).body()[0]).as("the checkpointed version").isEqualTo('G');
             assertThat(r.read(6, 0)).isNull();
             assertThat((char) r.read(7, 0).body()[0]).isEqualTo('Y');
-            assertThat(r.skippedStale()).isEmpty(); // it does not even verify: another file's nonce
+            // it does not even verify (another file's nonce): only the damaged range is skipped
             assertThat(r.skippedDamage()).singleElement().satisfies(d -> assertThat(d.offset()).isEqualTo(crash.six()));
         }
     }
@@ -733,31 +733,6 @@ class RegionContainerCrashTest {
         try (RegionContainer r = RegionContainer.openReadOnly(crash.file(), 0, 0)) {
             assertThat((char) r.read(5, 0).body()[0]).isEqualTo('B');
             assertThat((char) r.read(7, 0).body()[0]).isEqualTo('Y');
-            assertThat(r.skippedStale()).isEmpty();
-        }
-    }
-
-    @Test
-    void anOlderVersionFoundAfterAResyncIsSkippedAsStale(@TempDir Path dir) throws IOException {
-        // Same file, same nonce: only the timestamp tells that the image is not the slot's newest version.
-        byte[][] older = new byte[1][];
-        Path file = dir.resolve(RegionContainer.fileName(0, 0));
-        Crash crash = crashWithAHole(dir, v -> {
-            v.write(5, 0, filled('A', 200), 10);
-            older[0] = recordImage(file, v.entry(5, 0).orElseThrow());
-            v.write(5, 0, filled('B', 200), 11);
-        });
-        crash.showInTheHole(older[0]);
-
-        try (RegionContainer r = RegionContainer.open(crash.file(), 0, 0, OPTS)) {
-            assertThat((char) r.read(5, 0).body()[0]).as("the newer, checkpointed version").isEqualTo('B');
-            assertThat((char) r.read(7, 0).body()[0]).isEqualTo('Y');
-            assertThat(r.skippedStale()).singleElement().satisfies(d -> {
-                assertThat(d.offset()).isEqualTo(crash.six() + 100);
-                assertThat(d.bytes()).isEqualTo(older[0].length);
-            });
-            assertThat(r.recoveryWarning()).hasValueSatisfying(w -> assertThat(w)
-                    .contains("1 record(s)").contains("older").contains(String.valueOf(crash.six() + 100)));
         }
     }
 
@@ -779,7 +754,93 @@ class RegionContainerCrashTest {
 
         try (RegionContainer r = RegionContainer.openReadOnly(file, 0, 0)) {
             assertThat((char) r.read(5, 0).body()[0]).isEqualTo('C');
-            assertThat(r.skippedStale()).isEmpty();
+        }
+    }
+
+    @Test
+    void aNewerRecordWithAnOlderTimestampAfterAResyncIsStillApplied(@TempDir Path dir) throws IOException {
+        // R37 (B2), the re-review's clock-back probe: NTP stepped the clock back between two writes of slot 5, and a
+        // crash hole lies between them. The record order in the file decides, never the wall clock.
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        byte[] snapshot;
+        long six;
+        try (RegionContainer v = RegionContainer.open(file, 0, 0, NO_SYNC)) {
+            v.write(5, 0, filled('A', 200), 1000);
+            v.flush();
+            v.write(6, 0, filled('X', 2000), 1001);
+            v.write(5, 0, filled('C', 200), 995);
+            six = v.entry(6, 0).orElseThrow().offset();
+            snapshot = Files.readAllBytes(file);
+        }
+        java.util.Arrays.fill(snapshot, (int) six, (int) six + RECORD_HEADER, (byte) 0);
+        Files.write(file, snapshot);
+
+        try (RegionContainer r = RegionContainer.openReadOnly(file, 0, 0)) {
+            assertThat((char) r.read(5, 0).body()[0]).as("the newest write").isEqualTo('C');
+            assertThat(r.recoveryWarning()).hasValueSatisfying(w -> assertThat(w).doesNotContain("older"));
+        }
+    }
+
+    // --- Ruling R37 (B1): a new file's header is on disk before any record is appended, whatever sync says ---------
+
+    @Test
+    void aNewFilesHeaderIsForcedBeforeItsFirstRecordEvenWithoutSync(@TempDir Path dir) throws IOException {
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        FaultyFileSystem fs = new FaultyFileSystem();
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, NO_SYNC, fs)) {
+            region.write(0, 0, filled('a', 100), 1);
+            region.write(1, 0, filled('b', 100), 1);
+
+            assertThat(fs.events()).containsExactly(
+                    "write 0 " + HEADER, "force", // once, at creation: one fsync per new region file
+                    "write " + HEADER + " " + RECORD_HEADER, "write " + (HEADER + RECORD_HEADER) + " 100",
+                    "write " + (HEADER + RECORD_HEADER + 100) + " " + RECORD_HEADER,
+                    "write " + (HEADER + 2 * RECORD_HEADER + 100) + " 100");
+            assertThat(RegionContainerTest.nonce(file)).isNotZero();
+        }
+    }
+
+    @Test
+    void aFileRecreatedAfterCompactionEmptiedItGetsAForcedHeaderToo(@TempDir Path dir) throws IOException {
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        FaultyFileSystem fs = new FaultyFileSystem();
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, NO_SYNC, fs)) {
+            region.write(0, 0, filled('a', 100), 1);
+            region.delete(0, 0, 2);
+            region.compact(i -> false); // nothing left: the file is deleted
+            assertThat(file).doesNotExist();
+            fs.clearEvents();
+
+            region.write(1, 0, filled('b', 100), 3);
+
+            assertThat(fs.events()).startsWith("write 0 " + HEADER, "force");
+        }
+    }
+
+    @Test
+    void losingTheFirstPageOfANewFileBeforeItsFirstCheckpointKeepsItsLaterRecords(@TempDir Path dir)
+            throws IOException {
+        // The re-review's first-page probe (B1). Twelve records, no sync, power lost before the first checkpoint, and
+        // page 0 never got its later writes. Its header was forced at creation, so the disk shows that header and
+        // zeros after it: the records of page 0 are lost, the later ones are found.
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        byte[] snapshot;
+        try (RegionContainer v = RegionContainer.open(file, 0, 0, NO_SYNC)) {
+            for (int i = 0; i < 12; i++) {
+                v.write(i, 0, filled((char) ('a' + i), 1500), 100 + i);
+            }
+            snapshot = Files.readAllBytes(file);
+        }
+        java.util.Arrays.fill(snapshot, HEADER, 4096, (byte) 0);
+        Files.write(file, snapshot);
+
+        try (RegionContainer r = RegionContainer.open(file, 0, 0, OPTS)) {
+            int[] present = r.presentIndexes().toArray();
+            assertThat(present).containsExactly(3, 4, 5, 6, 7, 8, 9, 10, 11); // record 2 straddles the page
+            for (int i : present) {
+                assertThat((char) r.read(i, 0).body()[0]).isEqualTo((char) ('a' + i));
+            }
+            assertThat(r.recoveryWarning()).isPresent();
         }
     }
 

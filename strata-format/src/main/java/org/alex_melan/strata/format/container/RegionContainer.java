@@ -27,7 +27,6 @@ import java.util.Optional;
 import java.util.function.IntPredicate;
 import java.util.function.LongFunction;
 import java.util.stream.IntStream;
-import java.util.stream.Stream;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.codec.CodecId;
 import org.alex_melan.strata.format.codec.EncodedChunk;
@@ -50,7 +49,9 @@ import org.jspecify.annotations.Nullable;
  * forces its header and (where the platform allows) its directory entry. If an append fails, the logical end does not
  * move and the exception propagates: the partly written bytes become a tail that is cut off before the next append.
  *
- * <p>The file is created by the first write, not by {@link #open}. Its parent directory must exist.
+ * <p>The file is created by the first write, not by {@link #open}. Its parent directory must exist. The header of a
+ * new file (with its nonce) and its directory entry are forced to disk at once, with or without {@code sync}
+ * (ruling R37): every later record depends on the nonce.
  *
  * <h2>Checkpoints</h2>
  *
@@ -118,9 +119,8 @@ import org.jspecify.annotations.Nullable;
  *       damage the scan <em>resynchronises</em> at the next intact record and goes on there: the bytes in between are
  *       skipped. A hole may show stale disk blocks; a record image of another file (another region, or this region's
  *       file before a compaction, which writes a new file) is never intact here, since both record checksums are
- *       seeded with the file's nonce ({@link RecordCodec}, ruling R33). And every intact chunk or tombstone record
- *       after a resync whose timestamp is older than the version its slot already has is skipped as stale
- *       ({@link #skippedStale}): an image of an older record of this file, not an append.
+ *       seeded with the file's nonce ({@link RecordCodec}, ruling R33). Records after the resync are applied in file
+ *       order like any others; their timestamps (the wall clock) decide nothing (ruling R37).
  *   <li><b>(b)</b> The header is valid but the body runs past the end of the file: a torn append. {@code p} starts the
  *       tail.
  *   <li>The record is intact: it is applied and the scan goes on at {@code next}. A chunk record whose codec id is
@@ -258,8 +258,6 @@ public final class RegionContainer implements AutoCloseable {
     private boolean closed;
     /** What recovery on open skipped as crash damage; see {@link #skippedDamage}. */
     private final List<SkippedDamage> skipped = new ArrayList<>();
-    /** Records recovery on open skipped as stale after a resync; see {@link #skippedStale}. */
-    private final List<SkippedDamage> stale = new ArrayList<>();
     /**
      * The file's nonce (ruling R33): every record checksum is seeded with it. 0 while there is no file (or no usable
      * header): the first append draws one.
@@ -423,43 +421,22 @@ public final class RegionContainer implements AutoCloseable {
     }
 
     /**
-     * The intact records that recovery on open found after resynchronising past crash damage but did not apply,
-     * because they are older than the version their slot already had (ruling R33): images of this file's older
-     * records, not appends. In file order; empty if there were none.
-     */
-    public synchronized List<SkippedDamage> skippedStale() {
-        return List.copyOf(stale);
-    }
-
-    /**
-     * A message for the operator if recovery on open skipped crash damage or stale records (see
-     * {@link #skippedDamage}, {@link #skippedStale}): it names the file, what was skipped, where, and what it means
-     * for the chunks. Callers log it as a warning.
+     * A message for the operator if recovery on open skipped crash damage (see {@link #skippedDamage}): it names the
+     * file, what was skipped, where, and what it means for the chunks. Callers log it as a warning.
      */
     public synchronized Optional<String> recoveryWarning() {
-        if (skipped.isEmpty() && stale.isEmpty()) {
+        if (skipped.isEmpty()) {
             return Optional.empty();
         }
-        StringBuilder text = new StringBuilder(file.toString()).append(":");
-        if (!skipped.isEmpty()) {
-            text.append(" skipped ").append(skipped.size()).append(" damaged record(s) or unreadable range(s) after")
-                    .append(" the region's last checkpoint, at offset(s) ").append(places(skipped))
-                    .append(", most likely left by a crash or power loss. The records there are lost: a chunk whose")
-                    .append(" newest version was among them reads as the version before it (or as missing, if it had")
-                    .append(" none).");
-        }
-        if (!stale.isEmpty()) {
-            text.append(" Ignored ").append(stale.size()).append(" record(s) found after the damage, at offset(s) ")
-                    .append(places(stale)).append(": they are older than the version their chunk already had (left")
-                    .append(" over from earlier writes, not new ones).");
-        }
-        long bytes = Stream.concat(skipped.stream(), stale.stream()).mapToLong(SkippedDamage::bytes).sum();
-        return Optional.of(text.append(" The ").append(bytes).append(" bytes stay in the file until it is compacted")
-                .toString());
-    }
-
-    private static String places(List<SkippedDamage> list) {
-        return String.join(", ", list.stream().map(d -> d.offset() + " (" + d.bytes() + " bytes)").toList());
+        long bytes = skipped.stream().mapToLong(SkippedDamage::bytes).sum();
+        String places = String.join(", ", skipped.stream()
+                .map(d -> d.offset() + " (" + d.bytes() + " bytes)")
+                .toList());
+        return Optional.of(file + ": skipped " + skipped.size() + " damaged record(s) or unreadable range(s) after the"
+                + " region's last checkpoint, at offset(s) " + places + ", most likely left by a crash or power loss."
+                + " The records there are lost: a chunk whose newest version was among them reads as the version"
+                + " before it (or as missing, if it had none). The " + bytes + " bytes stay in the file until it is"
+                + " compacted");
     }
 
     /** Logical size of the file: up to the end of the last record in the index; 0 while there is no file. */
@@ -654,22 +631,10 @@ public final class RegionContainer implements AutoCloseable {
                 garbage += bytes; // belongs to no slot; compaction drops it
                 skipped.add(new SkippedDamage(offset, bytes));
             }
-
-            @Override
-            public boolean stale(RecordHeader h) {
-                Slot slot = slots[h.index()];
-                return slot != null && Integer.compareUnsigned(h.timestamp(), slot.entry().timestamp()) < 0;
-            }
-
-            @Override
-            public void skippedStale(RecordHeader h, long offset) {
-                garbage += h.recordBytes(); // an image of an older record, not an append: never applied
-                stale.add(new SkippedDamage(offset, h.recordBytes()));
-            }
         });
         end = result.end();
         tailPending = result.tail();
-        if ((!skipped.isEmpty() || !stale.isEmpty()) && !readOnly) {
+        if (!skipped.isEmpty() && !readOnly) {
             modified = true; // the next checkpoint settles the rollback, and the next open no longer meets the damage
         }
         return result;
@@ -863,15 +828,14 @@ public final class RegionContainer implements AutoCloseable {
                 tailPending = false;
             }
             if (end == 0) {
-                // the header of a new file: the nonce the records about to be appended were encoded with
+                // The header of a new file, with the nonce the records about to be appended were encoded with. It is
+                // forced at once whatever sync says (R37): without it, a power loss before the first checkpoint could
+                // lose the header (and so the nonce) while later records reached the disk, and no record could be
+                // verified. One fsync (and one of the directory) per new region file.
                 writeFully(ch, RecordCodec.encodeFileHeader(regionX, regionZ, 0, nonceForAppend()), 0);
-                if (options.sync()) {
-                    ch.force(true);
-                    if (created) {
-                        RecordIo.syncDirectory(file);
-                    }
-                } else {
-                    unsynced = true;
+                ch.force(true);
+                if (created) {
+                    RecordIo.syncDirectory(file);
                 }
                 end = FILE_HEADER_BYTES;
                 headerStale = false;
