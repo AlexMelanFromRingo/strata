@@ -8,7 +8,6 @@ import static org.alex_melan.strata.format.anvil.AnvilFormat.CHUNK_HEADER_BYTES;
 import static org.alex_melan.strata.format.anvil.AnvilFormat.EXTERNAL_FLAG;
 import static org.alex_melan.strata.format.anvil.AnvilFormat.EXTERNAL_SECTOR_THRESHOLD;
 import static org.alex_melan.strata.format.anvil.AnvilFormat.HEADER_BYTES;
-import static org.alex_melan.strata.format.anvil.AnvilFormat.MAX_SECTOR;
 import static org.alex_melan.strata.format.anvil.AnvilFormat.SECTOR_BYTES;
 import static org.alex_melan.strata.format.anvil.AnvilFormat.SIDE;
 import static org.alex_melan.strata.format.anvil.AnvilFormat.VERSION_GZIP;
@@ -27,6 +26,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.zip.DeflaterOutputStream;
+import org.alex_melan.strata.format.FolderSync;
 
 /**
  * Writes a vanilla Anvil region file ({@code r.<x>.<z>.mca}) in one go. Chunks are zlib-compressed (vanilla's
@@ -41,12 +41,12 @@ import java.util.zip.DeflaterOutputStream;
  *
  * <p>Everything is written to temporary files next to the target: {@code <mca>.tmp} and {@code <mcc>.tmp}. The
  * {@link #close} order is: force and close the {@code .mca} temp file, move every {@code .mcc} temp file into place,
- * and move the {@code .mca} temp file into place last (all with {@code ATOMIC_MOVE}), so a region file never refers
- * to an external file that is not there yet. An existing {@code .mca} is replaced only by that last move. The writer
- * does not delete anything else: a previous {@code .mcc} that the new region file does not refer to stays. Callers
- * that replace a region delete only those that the old region file's header lists as external
- * ({@link AnvilRegionReader#storage}), and only after the new file is in place: a file that no slot refers to may be
- * the only copy of a chunk whose header entry was damaged.
+ * force the folder, and move the {@code .mca} temp file into place last (all with {@code ATOMIC_MOVE}), so a region
+ * file never refers to an external file that is not there yet, not even after a power loss. An existing {@code .mca} is
+ * replaced only by that last move. The writer does not delete anything else: a previous {@code .mcc} that the new
+ * region file does not refer to stays. Callers that replace a region delete only those that the old region file's
+ * header lists as external ({@link AnvilRegionReader#storage}), and only after the new file is in place: a file that no
+ * slot refers to may be the only copy of a chunk whose header entry was damaged.
  *
  * <h2>Failure</h2>
  *
@@ -57,7 +57,8 @@ import java.util.zip.DeflaterOutputStream;
  * {@link #abort} first (it is a no-op on a closed writer).
  *
  * <p>If committing itself fails midway (an {@code .mcc} moved, the {@code .mca} move then fails), the {@code .mca} is
- * untouched and the temporary files are deleted, but the {@code .mcc} files that were already moved stay.
+ * untouched and the temporary files are deleted, but the {@code .mcc} files that were already moved stay. If only the
+ * last step fails, forcing the folder, the new {@code .mca} is in place but may not survive a power loss.
  *
  * <p>The methods are synchronized, but a writer is meant for one region and one producer.
  */
@@ -76,11 +77,15 @@ public final class AnvilRegionWriter implements AutoCloseable {
     private boolean closed;
     private boolean failed;
 
-    private AnvilRegionWriter(Path mca, Path tmp, FileChannel channel, RegionCoords region) {
+    private final FolderSync.Opener folders;
+
+    private AnvilRegionWriter(Path mca, Path tmp, FileChannel channel, RegionCoords region,
+            FolderSync.Opener folders) {
         this.mca = mca;
         this.tmp = tmp;
         this.channel = channel;
         this.region = region;
+        this.folders = folders;
     }
 
     /**
@@ -91,6 +96,11 @@ public final class AnvilRegionWriter implements AutoCloseable {
      * @throws IllegalArgumentException if the name is not of that form
      */
     public static AnvilRegionWriter create(Path mca) throws IOException {
+        return create(mca, FileChannel::open);
+    }
+
+    /** For tests: {@code folders} opens the folder whenever it is to be forced to disk. */
+    static AnvilRegionWriter create(Path mca, FolderSync.Opener folders) throws IOException {
         RegionCoords region = RegionFileNames.parse(String.valueOf(mca.getFileName()), "mca")
                 .orElseThrow(() -> new IllegalArgumentException("not a region file name (r.<x>.<z>.mca): " + mca));
         try {
@@ -103,7 +113,7 @@ public final class AnvilRegionWriter implements AutoCloseable {
         }
         Path tmp = mca.resolveSibling(mca.getFileName() + ".tmp");
         FileChannel channel = FileChannel.open(tmp, CREATE, WRITE, TRUNCATE_EXISTING);
-        return new AnvilRegionWriter(mca, tmp, channel, region);
+        return new AnvilRegionWriter(mca, tmp, channel, region, folders);
     }
 
     private static int chunkCoordinate(int region, int local) {
@@ -185,9 +195,7 @@ public final class AnvilRegionWriter implements AutoCloseable {
                 block = ByteBuffer.allocate(sectors * SECTOR_BYTES);
                 block.putInt(compressed.length + 1).put((byte) version).put(compressed);
             }
-            if (nextSector + sectors - 1 > MAX_SECTOR) {
-                throw new IOException("region file " + mca + " would exceed the 24-bit sector numbers");
-            }
+            // 1024 chunks of at most 255 sectors: the sector number always fits its 24 bits.
             block.rewind(); // the zero padding up to the sector end is written too
             writeFully(channel, block, (long) nextSector * SECTOR_BYTES);
             entries[index] = nextSector << 8 | sectors;
@@ -266,8 +274,11 @@ public final class AnvilRegionWriter implements AutoCloseable {
         for (External external : externals) {
             Files.move(external.tmp(), external.target(), ATOMIC_MOVE);
         }
+        if (!externals.isEmpty()) {
+            FolderSync.forceEntryOf(mca, folders); // or a power loss could keep the region file and lose these
+        }
         Files.move(tmp, mca, ATOMIC_MOVE);
-        AnvilFormat.syncDirectory(mca);
+        FolderSync.forceEntryOf(mca, folders);
     }
 
     /** Closes the channel and deletes the temporary files that are still there; failures go to {@code primary}. */

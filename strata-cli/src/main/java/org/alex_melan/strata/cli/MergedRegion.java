@@ -1,7 +1,7 @@
 package org.alex_melan.strata.cli;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -10,8 +10,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import java.util.stream.IntStream;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
@@ -38,6 +36,11 @@ import org.jspecify.annotations.Nullable;
  * (that would show an older chunk), and an {@code .mca} chunk that cannot be read is a problem, never "no chunk". Both
  * files are opened read-only; either may be missing ({@code .strata} only, {@code .mca} only). A view must not be
  * used while a command replaces one of its files; the commands close it first.
+ *
+ * <p>The header of an {@code .mca} may turn out to be damaged only when a chunk is read (ruling R24, see
+ * {@link AnvilRegionReader}). What the view said about its slots until then is wrong, so the read throws
+ * {@link WorldContext.HeaderDamagedException}, and the command starts over with a new view
+ * ({@link WorldContext#startingOver}), which locates the chunks by reading the whole file.
  */
 final class MergedRegion implements AutoCloseable {
 
@@ -89,6 +92,8 @@ final class MergedRegion implements AutoCloseable {
     private final @Nullable Path strata;
     private final @Nullable AnvilRegionReader reader;
     private final @Nullable RegionContainer container;
+    /** The header of the {@code .mca} was known to be damaged when the view was opened: its chunks were located. */
+    private final boolean headerDamaged;
 
     private MergedRegion(WorldContext ctx, @Nullable Path mca, @Nullable Path strata,
             @Nullable AnvilRegionReader reader, @Nullable RegionContainer container) {
@@ -97,6 +102,7 @@ final class MergedRegion implements AutoCloseable {
         this.strata = strata;
         this.reader = reader;
         this.container = container;
+        this.headerDamaged = reader != null && reader.headerWarning().isPresent();
     }
 
     /**
@@ -113,7 +119,7 @@ final class MergedRegion implements AutoCloseable {
         try {
             if (mca != null) {
                 try {
-                    reader = AnvilRegionReader.open(mca);
+                    reader = ctx.openMca(mca);
                 } catch (StrataFormatException e) {
                     throw new RegionFailure(ctx.label(mca) + ": " + Text.chunkReason(e, mca, 0, 0));
                 }
@@ -125,7 +131,8 @@ final class MergedRegion implements AutoCloseable {
                     throw new RegionFailure(ctx.label(strata) + ": " + Text.chunkReason(e, strata, 0, 0));
                 }
                 // Crash damage after the last checkpoint was skipped: those chunks read as their previous versions.
-                container.recoveryWarning().ifPresent(w -> ctx.reporter().warning(w));
+                container.recoveryWarning().ifPresent(warning -> ctx.reporter()
+                        .warningOnce(warning.replace(String.valueOf(strata), ctx.label(strata))));
             }
             return new MergedRegion(ctx, mca, strata, reader, container);
         } catch (Throwable t) {
@@ -141,6 +148,25 @@ final class MergedRegion implements AutoCloseable {
 
     boolean hasMca() {
         return reader != null;
+    }
+
+    /**
+     * What the {@code .strata} holds besides the records in its index, if a crash left something: damage that was
+     * skipped, or an incomplete record at the end. The chunks written there read as their previous versions.
+     */
+    @Nullable String strataDropped() throws IOException {
+        if (container == null || strata == null) {
+            return null;
+        }
+        String warning = container.recoveryWarning().orElse(null);
+        long tail = Files.size(strata) - container.fileBytes();
+        return warning != null || tail <= 0 ? warning
+                : strata + ": the last " + tail + " bytes are what is left of records that were being written";
+    }
+
+    /** Whether the {@code .mca} has a damaged header, so that its chunks had to be located in the file (R24). */
+    boolean mcaHeaderDamaged() {
+        return headerDamaged;
     }
 
     boolean hasStrata() {
@@ -236,6 +262,7 @@ final class MergedRegion implements AutoCloseable {
         int z = index >> 5;
         try {
             byte[] raw = mcaReader.readRaw(x, z);
+            requireKnownHeader(mcaReader, mca);
             if (raw == null) {
                 throw problem(Source.MCA, index, "the chunk disappeared while it was read", null);
             }
@@ -243,7 +270,15 @@ final class MergedRegion implements AutoCloseable {
         } catch (ChunkProblem p) {
             throw p;
         } catch (StrataFormatException e) {
+            requireKnownHeader(mcaReader, mca);
             throw problem(Source.MCA, index, Text.chunkReason(e, mca, x, z), e);
+        }
+    }
+
+    /** Throws if the header turned out to be damaged by this read: what the view said before is wrong then. */
+    private void requireKnownHeader(AnvilRegionReader mcaReader, Path file) throws IOException {
+        if (!headerDamaged && mcaReader.headerWarning().isPresent()) {
+            throw ctx.headerDamaged(file, mcaReader.headerWarning().get());
         }
     }
 
@@ -306,15 +341,6 @@ final class MergedRegion implements AutoCloseable {
         return external;
     }
 
-    /** The {@code c.<x>.<z>.mcc} files of the region whose {@code .mca} is (or would be) {@code mcaName}. */
-    static List<Path> externalFiles(Path mcaName) throws IOException {
-        try {
-            return AnvilRegionReader.externalFiles(mcaName);
-        } catch (UncheckedIOException e) {
-            throw e.getCause();
-        }
-    }
-
     /** What an {@code .mcc} file of the region is (ruling R17-c). */
     enum MccKind {
         /** The header of the {@code .mca} lists its slot as external: in use, and goes with the {@code .mca}. */
@@ -328,12 +354,13 @@ final class MergedRegion implements AutoCloseable {
         DEAD,
         /**
          * Needed: the slot is not listed in the header and the {@code .strata} has nothing for the chunk. After damage
-         * to the header the file may be the only copy of the chunk.
+         * to the header the file may be the only copy of the chunk. So is one beside a header that is known to be
+         * damaged, if the chunk that was located is not the one in this file: nothing proves that this file is older.
          */
         STRAY,
         /**
-         * The header lists the slot, but its stub cannot be read (damaged, or an overlapping allocation that the data
-         * does not resolve): whether the file is in use, and with which compression, cannot be told. Kept, unless the
+         * The header lists the slot, but its stub cannot be read (or the header is damaged, and the chunk was not found
+         * in the file): whether the file is in use, and with which compression, cannot be told. Kept, unless the
          * region's files were copied to the quarantine ({@code --quarantine-unreadable}).
          */
         UNDETERMINED
@@ -360,25 +387,18 @@ final class MergedRegion implements AutoCloseable {
         }
     }
 
-    private static final Pattern MCC_NAME = Pattern.compile("c\\.(-?\\d+)\\.(-?\\d+)\\.mcc");
-
-    /** The slot ({@code localZ * 32 + localX}) of the chunk that an {@code .mcc} file is named after, or -1. */
+    /** The slot ({@code localZ * 32 + localX}) of the chunk that an {@code .mcc} file is named after. */
     private static int slotOf(Path mcc) {
-        Matcher m = MCC_NAME.matcher(String.valueOf(mcc.getFileName()));
-        if (!m.matches()) {
-            return -1;
-        }
-        return Math.floorMod(Integer.parseInt(m.group(2)), 32) * 32 + Math.floorMod(Integer.parseInt(m.group(1)), 32);
+        RegionCoords chunk =
+                RegionFileNames.parseExternalChunkName(String.valueOf(mcc.getFileName())).orElseThrow();
+        return Math.floorMod(chunk.z(), 32) * 32 + Math.floorMod(chunk.x(), 32);
     }
 
     /** The slots that have an {@code .mcc} file in the folder, whatever it is ({@link MccKind}). */
     Set<Integer> mccSlots() throws IOException {
         Set<Integer> slots = new HashSet<>();
-        for (Path file : externalFiles(mcaPath())) {
-            int slot = slotOf(file);
-            if (slot >= 0) {
-                slots.add(slot);
-            }
+        for (Path file : ctx.externalFiles(mcaPath())) {
+            slots.add(slotOf(file));
         }
         return slots;
     }
@@ -389,19 +409,23 @@ final class MergedRegion implements AutoCloseable {
      */
     MccFiles mccFiles() throws IOException {
         Path name = mcaPath();
-        List<Path> files = externalFiles(name);
+        List<Path> files = ctx.externalFiles(name);
         List<Mcc> classified = new ArrayList<>();
         for (Path file : files) {
             int index = slotOf(file);
-            if (index < 0) {
-                continue;
-            }
             AnvilRegionReader.Storage storage;
             try {
                 storage = mcaStorage(index);
             } catch (ChunkProblem p) {
                 classified.add(new Mcc(file, MccKind.UNDETERMINED, "the stub of " + Text.chunk(index) + " in the header"
                         + " of " + name.getFileName() + " cannot be read (" + p.getMessage() + ")"));
+                continue;
+            }
+            ChunkEntry entry = strataEntry(index);
+            boolean covered = entry != null && !entry.corrupted();
+            if (headerDamaged && !covered && storage != null && !storage.external()) {
+                classified.add(new Mcc(file, MccKind.STRAY, "that header is damaged, and the chunk was found inside"
+                        + " the .mca, which may be an older version"));
                 continue;
             }
             if (storage != null) {
@@ -412,8 +436,7 @@ final class MergedRegion implements AutoCloseable {
                                 + " that shrank"));
                 continue;
             }
-            ChunkEntry entry = strataEntry(index);
-            if (entry != null && !entry.corrupted()) {
+            if (covered) {
                 classified.add(new Mcc(file, MccKind.DEAD, "the .strata has a "
                         + (entry.tombstone() ? "tombstone" : "record") + " for " + Text.chunk(index)
                         + " and the .mca does not list it as external, so it is the leftover of an interrupted"
@@ -449,7 +472,8 @@ final class MergedRegion implements AutoCloseable {
                     + (mca != null
                             ? "no chunk of " + name.getFileName() + " lists it as external in the header"
                             : "there is no " + name.getFileName())
-                    + ", and " + mcc.reason() + " (a damaged header?); it may be the only copy of a chunk, "
+                    + ", and " + mcc.reason() + (mca != null ? " (a damaged header?)" : "")
+                    + "; it may be the only copy of a chunk, "
                     + consequence);
         }
         return lines;

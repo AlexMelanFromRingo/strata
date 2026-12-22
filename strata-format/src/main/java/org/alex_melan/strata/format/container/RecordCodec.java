@@ -15,7 +15,7 @@ import org.jspecify.annotations.Nullable;
  * <pre>
  * File header, 64 bytes at offset 0:
  *   [0..8)   magic "STRATA\r\n"
- *   [8..10)  u16 formatVersion = 1        [10..12) u16 flags = 0
+ *   [8..10)  u16 formatVersion = 1        [10..12) u16 flags: bit 0 = appends forced; others 0
  *   [12..16) i32 regionX                  [16..20) i32 regionZ
  *   [20..28) u64 checkpointOffset (0 = no checkpoint)
  *   [28..36) u64 nonce: random, never 0, drawn when the file is created (controller ruling R33)
@@ -36,10 +36,17 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>The nonce binds every record to its file: a record image from another region file, or from this region's file as
  * it was before a compaction (which writes a new file with a new nonce), never verifies here, so recovery cannot take
- * stale or foreign bytes for a record. A header with nonce 0 was written by a pre-release build and is refused.
+ * stale or foreign bytes for a record. (All the checksums see of the nonce is its own CRC32C, so two files are told
+ * apart by 32 bits; {@link NonceRecovery} makes use of that.) A header with nonce 0 was written by a pre-release build
+ * and is refused.
  *
- * <p>The header has its own checksum so that a damaged {@code bodyLength} or {@code index} is detected before it is
- * used: with one checksum over header and body, a corrupt record's length and slot could not be trusted.
+ * <p>The flag "appends forced" says that every record appended since the checkpoint the header points to (since the
+ * file was created, if it points to none) was forced to disk before the next one was appended. A crash cannot leave a
+ * hole in front of an intact record of such a file, so damage there is bit rot; {@link RegionContainer} describes when
+ * the flag is set and cleared.
+ *
+ * <p>The record header has its own checksum so that a damaged {@code bodyLength} or {@code index} is detected before it
+ * is used: with one checksum over header and body, a corrupt record's length and slot could not be trusted.
  *
  * <p>The body of a CHECKPOINT record is described in {@link CheckpointCodec}.
  *
@@ -61,6 +68,8 @@ final class RecordCodec {
     static final long MAX_BODY_BYTES = Integer.MAX_VALUE - 64;
 
     private static final byte[] FILE_MAGIC = "STRATA\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final int FLAGS_OFFSET = 10;
+    private static final int FLAG_APPENDS_FORCED = 1;
     private static final int NONCE_OFFSET = 28;
     private static final int FILE_CRC_OFFSET = 60;
     private static final SecureRandom NONCES = new SecureRandom();
@@ -91,8 +100,12 @@ final class RecordCodec {
         }
     }
 
-    /** The decoded fields of a file header that passed every check of {@link #decodeFileHeader}. */
-    record FileHeader(int regionX, int regionZ, long checkpointOffset, long nonce) {}
+    /**
+     * The decoded fields of a file header that passed every check of {@link #decodeFileHeader}.
+     *
+     * @param appendsForced every record appended since the checkpoint was forced to disk before the next append
+     */
+    record FileHeader(int regionX, int regionZ, long checkpointOffset, long nonce, boolean appendsForced) {}
 
     /**
      * A valid record header: its header checksum matches, the magic is right, the type is known, the index fits the
@@ -128,14 +141,15 @@ final class RecordCodec {
         return nonce;
     }
 
-    static byte[] encodeFileHeader(int regionX, int regionZ, long checkpointOffset, long nonce) {
+    static byte[] encodeFileHeader(int regionX, int regionZ, long checkpointOffset, long nonce,
+            boolean appendsForced) {
         if (nonce == 0) {
             throw new IllegalArgumentException("a file nonce is never 0");
         }
         ByteBuffer header = ByteBuffer.allocate(FILE_HEADER_BYTES);
         header.put(FILE_MAGIC)
                 .putShort((short) FORMAT_VERSION)
-                .putShort((short) 0)
+                .putShort((short) (appendsForced ? FLAG_APPENDS_FORCED : 0))
                 .putInt(regionX)
                 .putInt(regionZ)
                 .putLong(checkpointOffset)
@@ -182,8 +196,8 @@ final class RecordCodec {
         if (version < FORMAT_VERSION) {
             throw new StrataFormatException("corrupt header: invalid format version " + version);
         }
-        int flags = Short.toUnsignedInt(in.getShort(10));
-        if (flags != 0) {
+        int flags = Short.toUnsignedInt(in.getShort(FLAGS_OFFSET));
+        if ((flags & ~FLAG_APPENDS_FORCED) != 0) {
             throw new StrataFormatException("unsupported header flags 0x" + Integer.toHexString(flags));
         }
         long nonce = in.getLong(NONCE_OFFSET);
@@ -191,7 +205,7 @@ final class RecordCodec {
             throw new StrataFormatException("written by a pre-release build of Strata (the header has no file nonce),"
                     + " whose records this build cannot verify; export it with the build that wrote it");
         }
-        return new FileHeader(in.getInt(12), in.getInt(16), in.getLong(20), nonce);
+        return new FileHeader(in.getInt(12), in.getInt(16), in.getLong(20), nonce, (flags & FLAG_APPENDS_FORCED) != 0);
     }
 
     /**

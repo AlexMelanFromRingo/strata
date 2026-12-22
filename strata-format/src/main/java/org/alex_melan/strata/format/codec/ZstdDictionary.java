@@ -14,6 +14,10 @@ import org.alex_melan.strata.format.StrataFormatException;
  * once, up front, instead of surfacing from a later {@code encode} or {@code decode}. An instance that exists is
  * always usable. The digested forms ({@link ZstdDictCompress} per compression level, {@link ZstdDictDecompress}) are
  * cached and safe to share between threads, and so is this class.
+ *
+ * <p>There is no {@code close}: any thread may be using the native forms at any time, so they are released (by
+ * zstd-jni's finalizers) when nothing refers to the dictionary any more. A process has a handful of dictionaries, and
+ * uses each with one or two levels.
  */
 public final class ZstdDictionary {
 

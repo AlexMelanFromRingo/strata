@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.stream.Stream;
 import java.util.zip.GZIPOutputStream;
 import org.alex_melan.strata.format.StrataFormatException;
+import org.alex_melan.strata.format.nbt.ArrayTags.ByteArrayTag;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
 import org.alex_melan.strata.format.nbt.NumericTags.DoubleTag;
 import org.alex_melan.strata.format.nbt.NumericTags.FloatTag;
@@ -305,6 +306,47 @@ class NbtIoTest {
         assertThat(Files.readAllBytes(levelDat)).isEqualTo(before);
         try (Stream<Path> files = Files.list(d)) {
             assertThat(files.map(p -> p.getFileName().toString())).containsExactly("level.dat");
+        }
+    }
+
+    @Test
+    void aMoveThatFailsLeavesTheTargetUntouchedAndRemovesTheTmp(@TempDir Path d) throws IOException {
+        Path target = Files.createDirectory(d.resolve("level.dat")); // no file can be moved over a folder with contents
+        Files.writeString(target.resolve("keep"), "x");
+
+        assertThatThrownBy(() -> NbtIo.writeGzipAtomic(target, new CompoundTag().put("a", new IntTag(1))))
+                .isInstanceOf(IOException.class);
+
+        assertThat(target.resolve("keep")).hasContent("x");
+        try (Stream<Path> files = Files.list(d)) {
+            assertThat(files.map(p -> p.getFileName().toString())).containsExactly("level.dat");
+        }
+    }
+
+    @Test
+    void readGzipStopsAtItsSizeBudget(@TempDir Path d) throws IOException {
+        Path file = d.resolve("level.dat");
+        NbtIo.writeGzipAtomic(file, new CompoundTag().put("zeros", new ByteArrayTag(new byte[1_000_000])));
+        assertThat(Files.size(file)).as("a small file that needs much memory").isLessThan(5_000);
+
+        assertThatThrownBy(() -> NbtIo.readGzip(file, 500_000))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("500000");
+        assertThat(NbtIo.readGzip(file, 1_100_000).keys()).containsExactly("zeros");
+    }
+
+    /** As Minecraft reads it: refusing the file would keep the server from a world that it can open. */
+    @Test
+    void bytesAfterTheGzipStreamAreIgnored(@TempDir Path d) throws IOException {
+        CompoundTag root = new CompoundTag().put("a", new IntTag(1));
+        byte[] gz = gzip(write("", root));
+        Path file = d.resolve("level.dat");
+        for (byte[] tail : new byte[][] {new byte[4096], "garbage after the stream".getBytes()}) {
+            byte[] bytes = Arrays.copyOf(gz, gz.length + tail.length);
+            System.arraycopy(tail, 0, bytes, gz.length, tail.length);
+            Files.write(file, bytes);
+
+            assertThat(NbtEquality.semanticEquals(NbtIo.readGzip(file), root)).isTrue();
         }
     }
 

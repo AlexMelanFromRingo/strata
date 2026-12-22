@@ -296,6 +296,7 @@ class AnvilRoundTripTest {
                     assertThat(raw[0]).as("NBT root tag type of %s chunk %d", mca, index).isEqualTo((byte) 10);
                     n++;
                 }
+                assertThat(r.headerWarning()).as("every chunk of %s is where the header says", mca).isEmpty();
                 perFolder.merge(world.relativize(mca.getParent()).toString(), n, Integer::sum);
                 total += n;
             }
@@ -314,8 +315,15 @@ class AnvilRoundTripTest {
             Path copy = out.resolve(mca.getFileName());
             try (AnvilRegionReader r = AnvilRegionReader.open(mca);
                     AnvilRegionWriter w = AnvilRegionWriter.create(copy)) {
-                for (int index : r.presentIndexes().toArray()) {
-                    w.write(index % 32, index / 32, r.readRaw(index % 32, index / 32), r.timestamp(index % 32, index / 32));
+                try {
+                    for (int index : r.presentIndexes().toArray()) {
+                        int x = index % 32;
+                        int z = index / 32;
+                        w.write(x, z, r.readRaw(x, z), r.timestamp(x, z));
+                    }
+                } catch (Throwable t) {
+                    w.abort(); // close() would commit the chunks written so far
+                    throw t;
                 }
             }
             try (AnvilRegionReader before = AnvilRegionReader.open(mca);

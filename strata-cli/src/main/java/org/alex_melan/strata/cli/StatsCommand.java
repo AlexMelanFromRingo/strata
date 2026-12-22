@@ -13,6 +13,7 @@ import org.alex_melan.strata.cli.WorldScanner.StorageDir;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
 import org.alex_melan.strata.format.container.ChunkEntry;
+import org.jspecify.annotations.Nullable;
 import picocli.CommandLine.Command;
 
 /**
@@ -61,20 +62,22 @@ final class StatsCommand extends ReadCommand {
         long strataBytes = 0;
         long mcaChunks = -1;
         long strataChunks = -1;
+        Path readable = mca; // the .strata is counted even if nothing can be said about the .mca
         try {
             if (mca != null) {
-                mcaBytes = FileStates.of(mca).totalBytes();
-                try (AnvilRegionReader reader = AnvilRegionReader.open(mca)) {
+                mcaBytes = FileStates.of(mca, ctx.externalFiles(mca)).totalBytes();
+                try (AnvilRegionReader reader = ctx.openMca(mca)) {
                     mcaChunks = reader.presentIndexes().count();
                 }
             }
         } catch (IOException | RuntimeException e) {
-            ctx.reporter().error(ctx.label(mca) + ": " + Text.message(e));
+            readable = null;
+            ctx.reporter().error(ctx.label(mca) + ": " + Text.chunkReason(e, mca, 0, 0));
         }
         try {
             if (strata != null) {
                 strataBytes = Files.size(strata);
-                strataChunks = countStrata(ctx, region, mca, strata, totals);
+                strataChunks = countStrata(ctx, region, readable, strata, totals);
             }
         } catch (IOException | RuntimeException e) {
             ctx.reporter().error(ctx.label(strata) + ": " + Text.message(e));
@@ -92,10 +95,10 @@ final class StatsCommand extends ReadCommand {
     /**
      * Counts the chunks of the region and tallies the codecs of the {@code .strata} records. With an {@code .mca} too,
      * the chunks are those of the merged region (see {@link MergedRegion}): the records, plus the chunks that only the
-     * {@code .mca} has.
+     * {@code .mca} has. The codecs are tallied only if the whole region could be counted.
      */
-    private static long countStrata(WorldContext ctx, RegionFiles region, Path mca, Path strata, Totals totals)
-            throws IOException {
+    private static long countStrata(WorldContext ctx, RegionFiles region, @Nullable Path mca, Path strata,
+            Totals totals) throws IOException {
         try (MergedRegion view = MergedRegion.open(ctx, mca, strata, region.x(), region.z())) {
             int[] chunks = view.chunkIndexes();
             for (int index : chunks) {

@@ -32,8 +32,10 @@ import org.jspecify.annotations.Nullable;
  * <p>Only the fields that {@link ChunkEntry} defines for a state are stored; the others are 0, and so is every byte of
  * an entry in state 0. The record's own header checksum is not stored: it is a function of the fields above.
  *
- * <p>{@link #decode} trusts nothing: a table that is not exactly what {@link #encode} could have written for a file in
- * which the checkpoint starts at the given offset is rejected, and the caller then falls back to a full scan.
+ * <p>{@link #decode} checks every field on its own: a table with a value that {@link #encode} never writes for a file
+ * in which the checkpoint starts at the given offset is rejected, and the caller then falls back to a full scan. It
+ * does not check that the records it lists exist or are distinct: the record's checksums vouch for the table as a
+ * whole, and every read checks the record it finds.
  */
 final class CheckpointCodec {
 
@@ -97,7 +99,7 @@ final class CheckpointCodec {
      * Decodes and validates the table of the checkpoint record at {@code checkpointOffset}, whose header {@code h} is
      * valid and whose {@code body} matches its checksum.
      *
-     * @throws StrataFormatException if this is not a table {@link #encode} could have written for that position
+     * @throws StrataFormatException if an entry or the garbage counter is impossible for that position
      */
     static Table decode(RecordHeader h, byte[] body, long checkpointOffset) throws StrataFormatException {
         if (h.type() != RecordType.CHECKPOINT || h.codec() != CodecId.ZSTD.id() || h.rawLength() != TABLE_BYTES) {

@@ -654,7 +654,7 @@ class LazyMigrationTest {
     }
 
     /** Sets the stream length of the chunk at {@code index} to 0. */
-    private static void zeroTheLengthOf(Path mca, int index) throws IOException {
+    static void zeroTheLengthOf(Path mca, int index) throws IOException {
         try (java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(mca,
                 java.nio.file.StandardOpenOption.READ, java.nio.file.StandardOpenOption.WRITE)) {
             java.nio.ByteBuffer entry = java.nio.ByteBuffer.allocate(4);

@@ -26,6 +26,7 @@ final class Text {
     static String chunkReason(Throwable e, Path file, int localX, int localZ) {
         String reason = message(e);
         reason = reason.replace(" in chunk (" + localX + ", " + localZ + ") of " + file, "");
+        reason = reason.replace(" in region file " + file, "");
         reason = reason.replace(file + ": ", "");
         reason = reason.replace("chunk (" + localX + ", " + localZ + ") is ", "");
         return reason.replace(String.valueOf(file), String.valueOf(file.getFileName()));

@@ -34,6 +34,7 @@ import java.util.Set;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 import java.util.zip.ZipException;
+import org.alex_melan.strata.format.FolderSync;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.nbt.ArrayTags.ByteArrayTag;
 import org.alex_melan.strata.format.nbt.ArrayTags.IntArrayTag;
@@ -128,22 +129,39 @@ public final class NbtIo {
     }
 
     /**
-     * Reads a gzip-compressed NBT file such as {@code level.dat}. The whole file must be one gzip stream holding one
-     * root compound and nothing after it: trailing bytes would be dropped silently by a later rewrite, so they are
-     * an error.
+     * Reads a gzip-compressed NBT file with the {@linkplain #DEFAULT_MAX_BYTES default size budget}, see
+     * {@link #readGzip(Path, long)}.
      *
      * @throws StrataFormatException if the file is not valid gzip, is damaged, or does not hold exactly one document
      * @throws IOException on an I/O failure, e.g. {@link java.nio.file.NoSuchFileException} if there is no such file
      */
     public static CompoundTag readGzip(Path file) throws IOException {
+        return readGzip(file, DEFAULT_MAX_BYTES);
+    }
+
+    /**
+     * Reads a gzip-compressed NBT file such as {@code level.dat}. The file must start with a gzip stream that holds one
+     * root compound and nothing after it: data after the root is unknown to this class and would be dropped silently by
+     * a later rewrite, so it is an error. Bytes after the gzip stream itself (its checksum is verified) are ignored, as
+     * Minecraft ignores them.
+     *
+     * @param maxBytes the size budget, as in {@link #readNamedRoot(DataInput, long)}: a few bytes of gzip can stand for
+     *     gigabytes
+     * @throws StrataFormatException if the file is not valid gzip, is damaged, exceeds the budget, or does not hold
+     *     exactly one document
+     * @throws IOException on an I/O failure, e.g. {@link java.nio.file.NoSuchFileException} if there is no such file
+     */
+    public static CompoundTag readGzip(Path file, long maxBytes) throws IOException {
         try (InputStream raw = Files.newInputStream(file, READ)) {
             DataInputStream in =
                     new DataInputStream(new BufferedInputStream(new GZIPInputStream(raw, IO_BUFFER), IO_BUFFER));
-            CompoundTag root = readNamedRoot(in);
+            CompoundTag root = readNamedRoot(in, maxBytes);
             if (in.read() != -1) { // also makes the gzip trailer (length and CRC) be verified
-                throw new StrataFormatException("Unexpected trailing data after the NBT root in " + file);
+                throw new StrataFormatException("unexpected trailing data after the NBT root");
             }
             return root;
+        } catch (StrataFormatException e) {
+            throw new StrataFormatException(file + " cannot be read: " + e.getMessage(), e);
         } catch (EOFException | ZipException e) {
             throw new StrataFormatException(file + " is not a valid gzip file: " + e.getMessage(), e);
         }
@@ -436,9 +454,11 @@ public final class NbtIo {
      * Writes {@code root} (with the empty root name, as Minecraft does) gzip-compressed to {@code file}: into a new
      * temporary file of this call's own ({@code <file>.<random>.strata.tmp}, created exclusively), forced to disk, then
      * moved over {@code file} with {@code ATOMIC_MOVE} and {@code REPLACE_EXISTING}. A reader sees the old file or the
-     * new one, never a mix; on any failure the temporary file is deleted and {@code file} is left as it was. Writers
-     * that share no lock (the plugin's classes loaded twice after {@code /reload}) never write into each other's
-     * temporary file: the last move wins, whole. A crash may leave a {@code *.strata.tmp} behind; it is never read.
+     * new one, never a mix; on any failure up to the move the temporary file is deleted and {@code file} is left as it
+     * was. If forcing the folder fails afterwards, {@code file} is the new one but a power loss may bring the old one
+     * back; that is thrown, too. Writers that share no lock (the plugin's classes loaded twice after {@code /reload})
+     * never write into each other's temporary file: the last move wins, whole. A crash may leave a {@code *.strata.tmp}
+     * behind; it is never read.
      *
      * <p>When {@code file} exists on a POSIX file system, the new file gets its permissions (Paper creates
      * {@code level.dat} as {@code rw-------}), and its owner and group where the process may set them. A process
@@ -477,7 +497,7 @@ public final class NbtIo {
             }
             throw t;
         }
-        syncDirectory(file);
+        FolderSync.forceEntryOf(file);
     }
 
     /** The POSIX attributes of {@code file}; null if it does not exist or the file system is not POSIX. */
@@ -507,19 +527,6 @@ public final class NbtIo {
             }
         } catch (IOException e) {
             // Not permitted (only root may give a file away): the new file stays the process's own.
-        }
-    }
-
-    /** Makes the rename durable. Best effort: some platforms (Windows) cannot open a directory. */
-    private static void syncDirectory(Path file) {
-        Path dir = file.toAbsolutePath().getParent();
-        if (dir == null) {
-            return;
-        }
-        try (FileChannel d = FileChannel.open(dir, READ)) {
-            d.force(true);
-        } catch (IOException | UnsupportedOperationException e) {
-            // Not supported here; the file data itself is already forced.
         }
     }
 }

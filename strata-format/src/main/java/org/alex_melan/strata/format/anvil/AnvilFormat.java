@@ -1,11 +1,8 @@
 package org.alex_melan.strata.format.anvil;
 
-import static java.nio.file.StandardOpenOption.READ;
-
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
-import java.nio.file.Path;
 
 /** Constants of the Anvil region file layout and the I/O helpers its reader and writer share. */
 final class AnvilFormat {
@@ -34,7 +31,13 @@ final class AnvilFormat {
     static final int EXTERNAL_SECTOR_THRESHOLD = 256;
 
     /** The sector number has 24 bits in a header entry. */
-    static final int MAX_SECTOR = 0xFFFFFF;
+    static final int SECTOR_NUMBERS = 1 << 24;
+
+    /**
+     * The largest chunk that is read, compressed or not: Paper's limit ({@code RegionFile.MAX_CHUNK_SIZE}). More can
+     * only come from a damaged or forged file, whose few bytes would otherwise exhaust the memory of a server.
+     */
+    static final int MAX_CHUNK_BYTES = 500 * 1024 * 1024;
 
     private AnvilFormat() {}
 
@@ -64,19 +67,6 @@ final class AnvilFormat {
         long pos = position;
         while (src.hasRemaining()) {
             pos += ch.write(src, pos);
-        }
-    }
-
-    /** Makes a rename or new file in the directory of {@code file} durable; best effort (not possible everywhere). */
-    static void syncDirectory(Path file) {
-        Path dir = file.toAbsolutePath().getParent();
-        if (dir == null) {
-            return;
-        }
-        try (FileChannel d = FileChannel.open(dir, READ)) {
-            d.force(true);
-        } catch (IOException | UnsupportedOperationException e) {
-            // Not supported on this platform; the file data itself is already forced.
         }
     }
 }

@@ -478,9 +478,94 @@ class WorldGuardTest {
     }
 
     @Test
-    void theScanDoesNotDescendIntoStorageFolders(@TempDir Path w) throws IOException {
-        // R37 (B3): a storage folder is listed once for *.strata; what lies below it (thousands of region files on a
-        // big world, or anything else) is not walked
+    void aDimensionBelowAFolderNamedLikeAStorageFolderCounts(@TempDir Path w) throws IOException {
+        // R37: the key ns:poi is legal, and so are ns:entities/a and ns:region/region
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
+        for (String place : List.of("ns/poi/region", "ns/entities/a/poi", "ns/region/region/entities")) {
+            Path storage = Files.createDirectories(w.resolve("dimensions").resolve(place));
+            assertThat(WorldGuard.hasStrataData(w)).as(place).isFalse();
+            Path file = Files.write(storage.resolve("r.0.0.strata"), new byte[1]);
+
+            assertThat(WorldGuard.hasStrataData(w)).as(place).isTrue();
+            Files.delete(file);
+        }
+        Path unreadable = w.resolve("dimensions/ns/poi/region");
+        try {
+            Assumptions.assumeTrue(lockOut(unreadable), "permissions do not apply here");
+
+            assertThatThrownBy(() -> WorldGuard.hasStrataData(w))
+                    .as("named like a storage folder: Strata data may be there").isInstanceOf(IOException.class);
+        } finally {
+            unlock(unreadable);
+        }
+    }
+
+    @Test
+    void aFolderWhoseEntriesCannotBeAskedWhatTheyAreMayHideStrataData(@TempDir Path w) throws IOException {
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
+        Files.createDirectories(w.resolve("dimensions/ns/a/region"));
+        Files.write(w.resolve("dimensions/ns/a/region/r.0.0.strata"), new byte[1]);
+        for (String place : List.of("dimensions/ns/a/region", "dimensions/ns")) {
+            Path folder = w.resolve(place);
+            try {
+                Assumptions.assumeTrue(lockOut(folder), "permissions do not apply here");
+                Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("r--------")); // names only
+
+                assertThatThrownBy(() -> WorldGuard.hasStrataData(w)).as(place).isInstanceOf(IOException.class);
+            } finally {
+                unlock(folder);
+            }
+        }
+    }
+
+    @Test
+    void linksThatLeadBackUpEndTheScan(@TempDir Path w) throws IOException {
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
+        Path region = Files.createDirectories(w.resolve("dimensions/ns/a/region"));
+        try {
+            Files.createSymbolicLink(region.resolve("up"), w.resolve("dimensions"));
+            Files.createSymbolicLink(w.resolve("dimensions/ns/again"), w.resolve("dimensions/ns"));
+            Files.createSymbolicLink(w.resolve("dimensions/ns/nowhere"), w.resolve("missing"));
+            Files.createSymbolicLink(w.resolve("dimensions/ns/itself"), w.resolve("dimensions/ns/itself"));
+        } catch (UnsupportedOperationException | IOException e) {
+            Assumptions.abort("no symbolic links here");
+        }
+        assertThat(WorldGuard.hasStrataData(w)).isFalse();
+
+        Files.createDirectories(w.resolve("dimensions/ns/z/region"));
+        Files.write(w.resolve("dimensions/ns/z/region/r.0.0.strata"), new byte[1]);
+        assertThat(WorldGuard.hasStrataData(w)).isTrue();
+    }
+
+    /** A folder with the name of a region file is not found in a storage folder: that is the price of not asking. */
+    @Test
+    void regionFilesInAStorageFolderAreToldByTheirNames(@TempDir Path w) throws IOException {
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
+        Path region = Files.createDirectories(w.resolve("dimensions/ns/a/region"));
+        for (String name : List.of("r.0.0.mca", "c.1.1.mcc", "r.0.0.strata.compact.tmp")) {
+            Files.createDirectories(region.resolve(name).resolve("region"));
+            Files.write(region.resolve(name).resolve("region/r.0.0.strata"), new byte[1]);
+        }
+        assertThat(WorldGuard.hasStrataData(w)).isFalse();
+    }
+
+    @Test
+    void aLevelDatThatWouldFillTheMemoryIsRefused(@TempDir Path w) throws IOException {
+        CompoundTag root = levelDat("main");
+        root.put("bomb", new LongArrayTag(new long[9 * 1024 * 1024])); // 72 MiB of zeros, about 70 KiB as gzip
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), root);
+
+        assertThatThrownBy(() -> WorldGuard.isArmed(w))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("level.dat")
+                .hasMessageContaining("size budget");
+        assertThatThrownBy(() -> WorldGuard.arm(w)).isInstanceOf(StrataFormatException.class);
+    }
+
+    @Test
+    void theScanSkipsOtherFoldersInStorageFolders(@TempDir Path w) throws IOException {
+        // R37 (B3): region files are not asked what they are (a big world has thousands), and a folder in a storage
+        // folder that is not a storage folder itself neither counts nor fails the scan
         NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
         Path region = Files.createDirectories(w.resolve("dimensions/minecraft/overworld/region"));
         Files.write(region.resolve("r.0.0.mca"), new byte[8192]);

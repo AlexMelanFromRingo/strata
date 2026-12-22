@@ -115,14 +115,18 @@ class RecordCodecTest {
 
     @Test
     void fileHeaderRoundTrips() throws StrataFormatException {
-        FileHeader h = RecordCodec.decodeFileHeader(RecordCodec.encodeFileHeader(-7, 12, 123_456_789_012L, NONCE));
+        for (boolean forced : new boolean[] {false, true}) {
+            byte[] header = RecordCodec.encodeFileHeader(-7, 12, 123_456_789_012L, NONCE, forced);
 
-        assertThat(h).isEqualTo(new FileHeader(-7, 12, 123_456_789_012L, NONCE));
+            assertThat(ByteBuffer.wrap(header).getShort(10)).isEqualTo((short) (forced ? 1 : 0));
+            assertThat(RecordCodec.decodeFileHeader(header))
+                    .isEqualTo(new FileHeader(-7, 12, 123_456_789_012L, NONCE, forced));
+        }
     }
 
     @Test
     void theNonceSitsInTheFileHeaderAndIsCoveredByItsChecksum() throws StrataFormatException {
-        byte[] header = RecordCodec.encodeFileHeader(1, 2, 0, NONCE);
+        byte[] header = RecordCodec.encodeFileHeader(1, 2, 0, NONCE, false);
 
         assertThat(ByteBuffer.wrap(header).getLong(28)).isEqualTo(NONCE);
         assertThat(RecordCodec.fileNonce(header)).isEqualTo(NONCE);
@@ -142,9 +146,9 @@ class RecordCodecTest {
 
     @Test
     void fileHeaderChecksumIsCheckedBeforeAnyField() throws StrataFormatException {
-        byte[] newer = RecordCodec.encodeFileHeader(1, 2, 0, NONCE);
+        byte[] newer = RecordCodec.encodeFileHeader(1, 2, 0, NONCE, false);
         newer[9] = 2; // version 1 -> 2 by damage: the checksum no longer matches
-        byte[] badMagic = RecordCodec.encodeFileHeader(1, 2, 0, NONCE);
+        byte[] badMagic = RecordCodec.encodeFileHeader(1, 2, 0, NONCE, false);
         badMagic[0] = 'X';
 
         assertThat(RecordCodec.decodeFileHeader(newer)).isNull();
@@ -162,13 +166,13 @@ class RecordCodecTest {
         assertThatThrownBy(() -> RecordCodec.decodeFileHeader(withValidCrc(h -> h.putShort(8, (short) 0))))
                 .isInstanceOf(StrataFormatException.class)
                 .hasMessageContaining("corrupt header");
-        assertThatThrownBy(() -> RecordCodec.decodeFileHeader(withValidCrc(h -> h.putShort(10, (short) 1))))
+        assertThatThrownBy(() -> RecordCodec.decodeFileHeader(withValidCrc(h -> h.putShort(10, (short) 2))))
                 .isInstanceOf(StrataFormatException.class)
                 .hasMessageContaining("flags");
     }
 
     private static byte[] withValidCrc(java.util.function.Consumer<ByteBuffer> patch) {
-        ByteBuffer header = ByteBuffer.wrap(RecordCodec.encodeFileHeader(0, 0, 0, NONCE));
+        ByteBuffer header = ByteBuffer.wrap(RecordCodec.encodeFileHeader(0, 0, 0, NONCE, false));
         patch.accept(header);
         header.putInt(60, crc32c(header.array(), 0, 60));
         return header.array();

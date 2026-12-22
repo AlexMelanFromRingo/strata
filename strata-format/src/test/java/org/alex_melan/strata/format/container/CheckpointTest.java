@@ -135,7 +135,7 @@ class CheckpointTest {
     @Test
     void damagedHeaderWithoutAnyIntactRecordIsRefused(@TempDir Path dir) throws IOException {
         Path file = dir.resolve(RegionContainer.fileName(0, 0));
-        byte[] header = RecordCodec.encodeFileHeader(0, 0, 0, RecordCodec.newNonce());
+        byte[] header = RecordCodec.encodeFileHeader(0, 0, 0, RecordCodec.newNonce(), false);
         header[40] ^= 0x55;
         byte[] junk = new byte[500];
         new Random(5).nextBytes(junk);
@@ -161,7 +161,7 @@ class CheckpointTest {
     @Test
     void damagedHeaderOfAHeaderOnlyFileIsAnEmptyRegion(@TempDir Path dir) throws IOException {
         Path file = dir.resolve(RegionContainer.fileName(4, 5));
-        byte[] header = RecordCodec.encodeFileHeader(4, 5, 0, RecordCodec.newNonce());
+        byte[] header = RecordCodec.encodeFileHeader(4, 5, 0, RecordCodec.newNonce(), false);
         header[30] ^= 0x01;
         Files.write(file, header);
         EncodedChunk a = randomChunk(1, 100);

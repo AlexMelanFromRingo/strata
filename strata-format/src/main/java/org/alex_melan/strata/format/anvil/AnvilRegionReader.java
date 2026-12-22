@@ -10,11 +10,8 @@ import static org.alex_melan.strata.format.anvil.AnvilFormat.index;
 import static org.alex_melan.strata.format.anvil.AnvilFormat.readFully;
 
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
-import java.io.EOFException;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.ClosedChannelException;
@@ -24,20 +21,14 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
-import java.util.zip.DataFormatException;
-import java.util.zip.GZIPInputStream;
-import java.util.zip.Inflater;
-import net.jpountz.lz4.LZ4BlockInputStream;
-import net.jpountz.lz4.LZ4Factory;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.StrataFormatException;
-import org.alex_melan.strata.format.nbt.ArrayTags.IntArrayTag;
-import org.alex_melan.strata.format.nbt.CompoundTag;
-import org.alex_melan.strata.format.nbt.NbtIo;
-import org.alex_melan.strata.format.nbt.NumericTags.IntTag;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -61,17 +52,21 @@ import org.jspecify.annotations.Nullable;
  * <p>A file of zero bytes is an empty region (vanilla creates such files); a file with a partial header is corrupt
  * and {@link #open} fails.
  *
- * <h2>Overlapping allocations</h2>
+ * <h2>A damaged header</h2>
  *
- * <p>A damaged header can make two slots point at the same sectors (controller ruling R24). Reading such a slot could
- * return another chunk's data as its own, so {@link #open} notes every slot whose sector range overlaps another slot's,
- * and {@link #readRaw} and {@link #storage} of such a slot throw a {@link StrataFormatException} ("overlapping
- * allocation") unless the data proves that it belongs to the slot: the chunk position it holds ({@code xPos} and
- * {@code zPos} of chunk data, inside {@code Level} before data version 2842; {@code Position} of entity data) is the
- * slot's. Which kind of data a file holds is told by the name of its folder ({@code region}, {@code entities},
- * {@code poi}); POI data holds no position, so every overlapping POI slot throws, as does every overlapping slot of a
- * file in another folder. The header is never recalculated here (vanilla does that for chunk data): the file is only
- * read, and a chunk that only recalculation would recover stays in the file.
+ * <p>A damaged header can point a slot at the sectors of another chunk (controller ruling R24). Two signs show it: two
+ * slots whose sectors overlap, seen by {@link #open}, and data that names another chunk of the region as its position
+ * ({@code xPos} and {@code zPos} of chunk data, {@code Position} of entity data), seen by {@link #readRaw}. Then the
+ * header is not used any more: the chunks are located by reading the whole file once ({@link SectorScan}, which is what
+ * Paper does with chunk data), and {@link #headerWarning} says so. From then on {@link #has} and {@link
+ * #presentIndexes} include chunks that the file holds and the header does not list, so a tool that reads a whole region
+ * must ask {@link #headerWarning} when it is done, and start over ({@link #openLocatingChunks}) if it was not there at
+ * the beginning. A slot whose own data is not found throws; it is never absent. The file is only read: nothing is
+ * repaired on disk.
+ *
+ * <p>Which kind of data a file holds is told by the name of its folder ({@code region}, {@code entities}, {@code poi}).
+ * POI data holds no position, so every overlapping POI slot throws ("overlapping allocation"), as does every
+ * overlapping slot of a file in another folder.
  *
  * <h2>Threads</h2>
  *
@@ -88,8 +83,8 @@ import org.jspecify.annotations.Nullable;
  */
 public final class AnvilRegionReader implements AutoCloseable {
 
-    /** Chunk data of a lower data version keeps its position inside a {@code Level} compound (as Paper reads it). */
-    private static final int LEVEL_TAG_REMOVAL_VERSION = 2842;
+    /** The greatest sector count of a header entry; it also stands for more, see {@link #sectorCounts}. */
+    private static final int MAX_SECTOR_COUNT = 255;
 
     private final Path file;
     private final int[] entries;
@@ -101,13 +96,19 @@ public final class AnvilRegionReader implements AutoCloseable {
     private final int @Nullable [][] overlaps;
     /** The file's identity when it was opened, to recognise a replaced file on reopen; null if not supported. */
     private final @Nullable Object fileKey;
+    /** More bytes than this, compressed or not, are no chunk; {@link AnvilFormat#MAX_CHUNK_BYTES} except in tests. */
+    private final int maxChunkBytes;
     private final Object reopenLock = new Object();
+    private final Object scanLock = new Object();
     private volatile FileChannel channel;
     private volatile boolean closed;
+    /** Not null: the header is damaged, and this is where the chunks are. */
+    private volatile @Nullable SectorScan scan;
 
     private AnvilRegionReader(Path file, FileChannel channel, int[] entries, int[] timestamps,
-            @Nullable Object fileKey) {
+            int[] @Nullable [] overlaps, @Nullable Object fileKey, int maxChunkBytes) {
         this.file = file;
+        this.maxChunkBytes = maxChunkBytes;
         this.channel = channel;
         this.entries = entries;
         this.timestamps = timestamps;
@@ -117,22 +118,65 @@ public final class AnvilRegionReader implements AutoCloseable {
         Path parent = file.toAbsolutePath().getParent();
         Path folder = parent == null ? null : parent.getFileName();
         this.type = folder == null ? null : StorageType.fromDirName(folder.toString()).orElse(null);
-        this.overlaps = findOverlaps(entries);
+        this.overlaps = overlaps;
     }
 
     /**
-     * Opens the region file and reads its header. Chunks are validated when they are read, not here.
+     * Opens the region file and reads its header. Chunks are validated when they are read, not here, unless the
+     * sectors of two chunks overlap: then the whole file is read (see the class description).
      *
      * @throws StrataFormatException if the file is shorter than the 8 KiB header but not empty
      */
     public static AnvilRegionReader open(Path mca) throws IOException {
+        return open(mca, AnvilFormat.MAX_CHUNK_BYTES);
+    }
+
+    /**
+     * Opens a region file whose header is known to be damaged: an earlier reader has a {@link #headerWarning} that it
+     * did not have when it was opened. The chunks are located by reading the whole file before anything is returned, so
+     * {@link #has} and {@link #presentIndexes} give the same answer for as long as this reader is open.
+     *
+     * @throws StrataFormatException if the header is cut short, or the kind of data in the file is not known (then no
+     *     reader has a {@link #headerWarning} for it)
+     */
+    public static AnvilRegionReader openLocatingChunks(Path mca) throws IOException {
+        AnvilRegionReader reader = open(mca, AnvilFormat.MAX_CHUNK_BYTES);
+        try {
+            if (!reader.namesPositions()) {
+                throw new StrataFormatException("the chunks of " + mca + " cannot be located without its header: the"
+                        + " data in this kind of file names no position");
+            }
+            reader.withChannel(ch -> reader.scan(ch, "a slot leads to the data of another chunk"));
+            return reader;
+        } catch (Throwable t) {
+            try {
+                reader.close();
+            } catch (IOException e) {
+                t.addSuppressed(e);
+            }
+            throw t;
+        }
+    }
+
+    static AnvilRegionReader open(Path mca, int maxChunkBytes) throws IOException {
         FileChannel channel = FileChannel.open(mca, READ);
         try {
             Object key = fileKey(mca);
             int[] entries = new int[SIDE * SIDE];
             int[] timestamps = new int[SIDE * SIDE];
             readHeader(mca, channel, entries, timestamps);
-            return new AnvilRegionReader(mca, channel, entries, timestamps, key);
+            int[][] overlaps = findOverlaps(entries, sectorCounts(channel, entries));
+            AnvilRegionReader reader =
+                    new AnvilRegionReader(mca, channel, entries, timestamps, overlaps, key, maxChunkBytes);
+            if (overlaps != null && reader.namesPositions()) {
+                int first = 0;
+                while (overlaps[first] == null) {
+                    first++;
+                }
+                reader.scan(channel, "chunks " + slotName(first) + " and " + slotName(overlaps[first][0])
+                        + " share sectors");
+            }
+            return reader;
         } catch (Throwable t) {
             try {
                 channel.close();
@@ -172,14 +216,32 @@ public final class AnvilRegionReader implements AutoCloseable {
     }
 
     /**
+     * The sectors of every slot. The count in the header has 8 bits; 255 also stands for more, as the servers wrote it
+     * that kept big chunks in the region file (Spigot before 1.15; Paper still reads them): the length says how many.
+     */
+    private static int[] sectorCounts(FileChannel channel, int[] entries) throws IOException {
+        int[] counts = new int[entries.length];
+        ByteBuffer length = ByteBuffer.allocate(Integer.BYTES);
+        for (int i = 0; i < entries.length; i++) {
+            counts[i] = entries[i] & 0xFF;
+            if (counts[i] == MAX_SECTOR_COUNT
+                    && readFully(channel, length.clear(), (long) (entries[i] >>> 8) * SECTOR_BYTES)) {
+                long bytes = (long) length.getInt(0) + Integer.BYTES;
+                counts[i] = (int) Math.max(MAX_SECTOR_COUNT, (bytes + SECTOR_BYTES - 1) / SECTOR_BYTES);
+            }
+        }
+        return counts;
+    }
+
+    /**
      * For every slot whose sectors overlap another slot's, the indexes of those slots; null where there is no overlap.
      * Entries that are invalid by themselves (sector inside the header, no sectors) are left to {@link #readStub}.
      */
-    private static int @Nullable [][] findOverlaps(int[] entries) {
+    private static int @Nullable [][] findOverlaps(int[] entries, int[] sectorCounts) {
         List<int[]> ranges = new ArrayList<>(); // {start, end, index}
         for (int i = 0; i < entries.length; i++) {
             int sector = entries[i] >>> 8;
-            int count = entries[i] & 0xFF;
+            int count = sectorCounts[i];
             if (entries[i] != 0 && sector >= 2 && count > 0) {
                 ranges.add(new int[] {sector, sector + count, i});
             }
@@ -220,9 +282,23 @@ public final class AnvilRegionReader implements AutoCloseable {
         list.add(other);
     }
 
-    /** Whether the slot has a chunk, i.e. a non-zero header entry (which {@link #readRaw} then reads or rejects). */
+    /**
+     * What is wrong with the header, if it turned out to be damaged so far: how that was noticed and which chunks were
+     * found elsewhere, were not listed or are lost. For a log or a report.
+     */
+    public Optional<String> headerWarning() {
+        SectorScan s = scan;
+        return s == null ? Optional.empty() : Optional.of(s.warning());
+    }
+
+    /** Whether the slot has a chunk (which {@link #readRaw} then reads or rejects). */
     public boolean has(int localX, int localZ) {
-        return entries[index(localX, localZ)] != 0;
+        return has(index(localX, localZ));
+    }
+
+    private boolean has(int index) {
+        SectorScan s = scan;
+        return s == null ? listed(index) : s.has(index);
     }
 
     /** The last-modified time in seconds that the header holds for the slot; 0 if it never had a chunk. */
@@ -232,7 +308,7 @@ public final class AnvilRegionReader implements AutoCloseable {
 
     /** Slot indexes ({@code localZ * 32 + localX}) of the present chunks, ascending. */
     public IntStream presentIndexes() {
-        return IntStream.range(0, entries.length).filter(i -> entries[i] != 0);
+        return IntStream.range(0, entries.length).filter(this::has);
     }
 
     /**
@@ -242,52 +318,84 @@ public final class AnvilRegionReader implements AutoCloseable {
      * @throws IOException on an I/O failure
      */
     public byte @Nullable [] readRaw(int localX, int localZ) throws IOException {
-        byte[] raw = withChannel(ch -> readUnchecked(ch, localX, localZ));
-        if (raw != null) {
-            requireOwner(localX, localZ, raw);
-        }
-        return raw;
+        int index = index(localX, localZ);
+        return withChannel(ch -> read(ch, index));
     }
 
-    /** {@link #readRaw} without the ownership check of an overlapping slot. */
-    private byte @Nullable [] readUnchecked(FileChannel channel, int localX, int localZ) throws IOException {
-        Stub stub = readStub(channel, localX, localZ);
-        if (stub == null) {
-            return null;
-        }
-        int sector = stub.sector();
-        int sectorCount = stub.sectorCount();
-        long start = (long) sector * SECTOR_BYTES;
-        int length = stub.length();
-        boolean external = stub.external();
-        int version = stub.version();
-
-        int streamLength = length - 1;
-        byte[] stream;
-        if (external) {
-            if (streamLength != 0) {
-                throw corrupt(localX, localZ, "chunk has both an internal and an external stream");
+    private byte @Nullable [] read(FileChannel channel, int index) throws IOException {
+        SectorScan s = scan;
+        if (s == null) {
+            Stub stub = readStub(channel, index);
+            if (stub == null) {
+                return null;
             }
-            stream = readExternal(localX, localZ);
+            byte[] raw = readChunk(channel, index, stub);
+            if (!namesPositions()) {
+                requireOwnSectors(index);
+                return raw;
+            }
+            ChunkIdentity foreign = foreign(index, raw);
+            if (foreign == null) {
+                return raw;
+            }
+            s = scan(channel, "the data of chunk " + slotName(index) + " is that of chunk [" + foreign.x() + ", "
+                    + foreign.z() + "]");
+        }
+        String lost = s.lost(index);
+        if (lost != null) {
+            throw new StrataFormatException(lost);
+        }
+        SectorScan.Place place = s.place(index);
+        return place == null ? null
+                : readChunk(channel, index, new Stub(place.sector(), Integer.MAX_VALUE, place.length(),
+                        place.version(), place.external()));
+    }
+
+    /** The decompressed data at the place that the stub names. */
+    private byte[] readChunk(FileChannel channel, int index, Stub stub) throws IOException {
+        int streamLength = stub.length() - 1;
+        byte[] stream;
+        if (stub.external()) {
+            if (streamLength != 0) {
+                throw corrupt(index, "chunk has both an internal and an external stream");
+            }
+            stream = readExternal(index);
         } else {
-            if ((long) length + 4 > (long) sectorCount * SECTOR_BYTES) {
-                throw corrupt(localX, localZ,
-                        "stream length " + streamLength + " overruns its " + sectorCount + " sector(s)");
+            if (stub.sectorCount() < MAX_SECTOR_COUNT
+                    && (long) stub.length() + Integer.BYTES > (long) stub.sectorCount() * SECTOR_BYTES) {
+                throw corrupt(index,
+                        "stream length " + streamLength + " overruns its " + stub.sectorCount() + " sector(s)");
+            }
+            long start = (long) stub.sector() * SECTOR_BYTES;
+            String truncated = "stream is truncated: the file ends inside it (declared length " + streamLength
+                    + ", sector " + stub.sector() + ")";
+            if (start + CHUNK_HEADER_BYTES + streamLength > channel.size()) {
+                throw corrupt(index, truncated); // before an array of a length that is only claimed is allocated
+            }
+            if (streamLength > maxChunkBytes) {
+                throw corrupt(index, "stream length " + streamLength + " exceeds the limit of " + maxChunkBytes
+                        + " bytes");
             }
             stream = new byte[streamLength];
             if (!readFully(channel, ByteBuffer.wrap(stream), start + CHUNK_HEADER_BYTES)) {
-                throw corrupt(localX, localZ, "stream is truncated: the file ends inside it (declared length "
-                        + streamLength + ", sector " + sector + ")");
+                throw corrupt(index, truncated);
             }
         }
-        return decompress(localX, localZ, version, stream);
+        if (stub.version() == AnvilFormat.VERSION_CUSTOM) {
+            throw corrupt(index, "unsupported custom compression " + customId(stream));
+        }
+        try {
+            return ChunkStreams.decompress(stub.version(), stream, maxChunkBytes);
+        } catch (IOException e) {
+            throw corrupt(index, String.valueOf(e.getMessage()), e);
+        }
     }
 
     /** How the stream of a chunk is stored; see {@link #storage}. */
     public record Storage(int version, boolean external) {}
 
     /**
-     * How a present chunk is stored, without reading or decompressing its stream: the compression version of its stub
+     * How a present chunk is stored, without decompressing its stream: the compression version of its stub
      * (1 gzip, 2 zlib, 3 none, 4 lz4, 127 custom) and whether the stream is in a {@code c.<x>.<z>.mcc} file. A tool
      * that replaces region files uses it to know which {@code .mcc} files the header refers to, and with which
      * compression.
@@ -297,84 +405,129 @@ public final class AnvilRegionReader implements AutoCloseable {
      * @throws IOException on an I/O failure
      */
     public @Nullable Storage storage(int localX, int localZ) throws IOException {
-        if (overlapping(index(localX, localZ))) {
-            readRaw(localX, localZ); // only the proven owner of shared sectors may say how they are stored
+        int index = index(localX, localZ);
+        SectorScan s = scan;
+        if (s != null) {
+            String lost = s.lost(index);
+            if (lost != null) {
+                throw new StrataFormatException(lost);
+            }
+            SectorScan.Place place = s.place(index);
+            return place == null ? null : new Storage(place.version(), place.external());
         }
-        Stub stub = withChannel(ch -> readStub(ch, localX, localZ));
+        requireOwnSectors(index);
+        Stub stub = withChannel(ch -> readStub(ch, index));
         return stub == null ? null : new Storage(stub.version(), stub.external());
     }
 
-    // --- overlapping allocations (ruling R24) ------------------------------------------------------------------------
+    // --- a damaged header (ruling R24) -------------------------------------------------------------------------------
 
-    private boolean overlapping(int index) {
-        int[][] o = overlaps;
-        return o != null && o[index] != null;
+    /** Whether the data in this file names the chunk it belongs to, and it is known which chunks belong here. */
+    private boolean namesPositions() {
+        return (type == StorageType.CHUNK || type == StorageType.ENTITIES) && coords != null;
     }
 
-    /** Throws unless the slot shares no sectors, or its data names the slot's chunk as its position. */
-    private void requireOwner(int localX, int localZ, byte[] nbt) throws StrataFormatException {
-        int index = index(localX, localZ);
+    /** Locates the chunks by reading the whole file, once; {@code why} says what is wrong with the header. */
+    private SectorScan scan(FileChannel channel, String why) throws IOException {
+        synchronized (scanLock) {
+            SectorScan s = scan;
+            if (s == null) {
+                s = SectorScan.of(this, Objects.requireNonNull(type), Objects.requireNonNull(coords), channel, why);
+                scan = s;
+            }
+            return s;
+        }
+    }
+
+    /**
+     * The chunk that the data of a slot belongs to, if that is another chunk of this region. Data that names no
+     * position, or one outside the region (the file was renamed), says nothing about the header.
+     */
+    private @Nullable ChunkIdentity foreign(int index, byte[] nbt) {
+        RegionCoords region = Objects.requireNonNull(coords);
+        ChunkIdentity identity;
+        try {
+            identity = ChunkIdentity.of(Objects.requireNonNull(type), nbt);
+        } catch (StrataFormatException e) {
+            return null; // whoever parses the data finds out
+        }
+        if (identity == null || !RegionFileNames.regionOfChunk(identity.x(), identity.z()).equals(region)
+                || Math.floorMod(identity.x(), SIDE) == index % SIDE
+                        && Math.floorMod(identity.z(), SIDE) == index / SIDE) {
+            return null;
+        }
+        return identity;
+    }
+
+    /** Throws if the slot shares sectors with another one: here nothing tells whose data they hold. */
+    private void requireOwnSectors(int index) throws StrataFormatException {
         int[][] o = overlaps;
         if (o == null || o[index] == null) {
             return;
         }
-        String why = ownershipProblem(localX, localZ, nbt);
-        if (why == null) {
-            return;
-        }
-        String others = String.join(", ", java.util.Arrays.stream(o[index])
-                .mapToObj(i -> "(" + i % SIDE + ", " + i / SIDE + ")")
-                .toList());
-        throw corrupt(localX, localZ, "overlapping allocation: the region header gives this chunk sectors that chunk(s) "
-                + others + " also use, and " + why + "; the header is damaged, so the data cannot be trusted to be"
-                + " this chunk's (restore the region file from a backup)");
+        String others = String.join(", ", Arrays.stream(o[index]).mapToObj(AnvilRegionReader::slotName).toList());
+        throw corrupt(index, "overlapping allocation: the region header gives this chunk sectors that chunk(s) "
+                + others + " also use, and " + (type == StorageType.POI
+                        ? "POI data names no chunk position"
+                        : "the kind of data in this file (and so where it names its position) is unknown")
+                + "; the header is damaged, so the data cannot be trusted to be this chunk's (restore the region file"
+                + " from a backup)");
     }
 
-    /** Null if the data proves to be the slot's chunk, else why not. */
-    private @Nullable String ownershipProblem(int localX, int localZ, byte[] nbt) {
-        StorageType t = type;
-        RegionCoords region = coords;
-        if (t == null || t == StorageType.POI || region == null) {
-            return t == StorageType.POI
-                    ? "POI data names no chunk position"
-                    : "the kind of data in this file (and so where it names its position) is unknown";
-        }
-        CompoundTag root;
+    // For SectorScan:
+
+    Path file() {
+        return file;
+    }
+
+    int maxChunkBytes() {
+        return maxChunkBytes;
+    }
+
+    /** Whether the header has an entry for the slot, valid or not. */
+    boolean listed(int index) {
+        return entries[index] != 0;
+    }
+
+    /** The sector that the header names for the slot; 0 for an empty slot. */
+    int headerSector(int index) {
+        return entries[index] >>> 8;
+    }
+
+    /** The compression that the stub of a slot names, if the header leads to the stub of an external chunk. */
+    @Nullable Integer externalVersion(FileChannel channel, int index) throws IOException {
         try {
-            root = NbtIo.readNamedRoot(new DataInputStream(new ByteArrayInputStream(nbt)));
-        } catch (IOException e) {
-            return "its data is not NBT (" + e.getMessage() + ")";
+            Stub stub = readStub(channel, index);
+            return stub != null && stub.external() ? stub.version() : null;
+        } catch (StrataFormatException e) {
+            return null;
         }
-        long expectedX = (long) region.x() * SIDE + localX;
-        long expectedZ = (long) region.z() * SIDE + localZ;
-        int[] pos = t == StorageType.CHUNK ? chunkPosition(root) : entityPosition(root);
-        if (pos == null) {
-            return "its data names no chunk position";
-        }
-        if (pos[0] != expectedX || pos[1] != expectedZ) {
-            return "its data belongs to chunk [" + pos[0] + ", " + pos[1] + "], not [" + expectedX + ", " + expectedZ
-                    + "]";
-        }
-        return null;
     }
 
-    private static int @Nullable [] chunkPosition(CompoundTag root) {
-        CompoundTag holder = root;
-        if (!(root.get("DataVersion") instanceof IntTag version) || version.value() < LEVEL_TAG_REMOVAL_VERSION) {
-            holder = root.getCompound("Level").orElse(null);
+    /**
+     * The place that the header names for a slot whose data does not name the chunk, if nothing speaks against it.
+     *
+     * @throws StrataFormatException if other slots share its sectors, it is another chunk's, or it cannot be read
+     */
+    SectorScan.Place placeByHeader(FileChannel channel, int index) throws IOException {
+        Stub stub = Objects.requireNonNull(readStub(channel, index));
+        byte[] raw = readChunk(channel, index, stub);
+        ChunkIdentity foreign = foreign(index, raw);
+        if (foreign != null) {
+            throw corrupt(index, "the data that the region header leads to belongs to chunk [" + foreign.x() + ", "
+                    + foreign.z() + "], not to the one");
         }
-        if (holder != null && holder.get("xPos") instanceof IntTag x && holder.get("zPos") instanceof IntTag z) {
-            return new int[] {x.value(), z.value()};
+        int[][] o = overlaps;
+        if (o != null && o[index] != null) {
+            throw corrupt(index, "overlapping allocation: the sectors that the region header gives this chunk are also"
+                    + " those of " + String.join(", ", Arrays.stream(o[index]).mapToObj(AnvilRegionReader::slotName)
+                            .toList()) + ", and their data does not say whose it is");
         }
-        return null;
+        return new SectorScan.Place(stub.sector(), stub.length(), stub.version(), stub.external());
     }
 
-    private static int @Nullable [] entityPosition(CompoundTag root) {
-        if (root.get("Position") instanceof IntArrayTag position && position.length() == 2) {
-            int[] value = position.value();
-            return new int[] {value[0], value[1]};
-        }
-        return null;
+    static String slotName(int index) {
+        return "(" + index % SIDE + ", " + index / SIDE + ")";
     }
 
     // --- the channel ---------------------------------------------------------------------------------------------
@@ -449,136 +602,67 @@ public final class AnvilRegionReader implements AutoCloseable {
     /** The validated entry and stub (length, compression id) of a slot. */
     private record Stub(int sector, int sectorCount, int length, int version, boolean external) {}
 
-    private @Nullable Stub readStub(FileChannel channel, int localX, int localZ) throws IOException {
-        int entry = entries[index(localX, localZ)];
+    private @Nullable Stub readStub(FileChannel channel, int index) throws IOException {
+        int entry = entries[index];
         if (entry == 0) {
             return null;
         }
         int sector = entry >>> 8;
         int sectorCount = entry & 0xFF;
         if (sector < 2) {
-            throw corrupt(localX, localZ, "sector " + sector + " overlaps the region header");
+            throw corrupt(index, "sector " + sector + " overlaps the region header");
         }
         if (sectorCount == 0) {
-            throw corrupt(localX, localZ, "sector count is 0");
+            throw corrupt(index, "sector count is 0");
         }
         long start = (long) sector * SECTOR_BYTES;
         if (start >= channel.size()) {
-            throw corrupt(localX, localZ, "chunk data lies beyond the end of the file (sector " + sector + ")");
+            throw corrupt(index, "chunk data lies beyond the end of the file (sector " + sector + ")");
         }
 
         ByteBuffer head = ByteBuffer.allocate(CHUNK_HEADER_BYTES);
         if (!readFully(channel, head, start)) {
-            throw corrupt(localX, localZ, "chunk header is truncated (sector " + sector + ")");
+            throw corrupt(index, "chunk header is truncated (sector " + sector + ")");
         }
         int length = head.getInt(0);
         int id = head.get(4) & 0xFF;
         if (length == 0) {
-            throw corrupt(localX, localZ, "chunk is allocated but its stream is missing (length 0)");
+            throw corrupt(index, "chunk is allocated but its stream is missing (length 0)");
         }
         if (length < 0) {
-            throw corrupt(localX, localZ, "negative stream length " + length);
+            throw corrupt(index, "negative stream length " + length);
         }
         boolean external = (id & EXTERNAL_FLAG) != 0;
         int version = id & ~EXTERNAL_FLAG;
-        if (!isKnownVersion(version)) {
-            throw corrupt(localX, localZ, "unknown compression version " + version);
+        if (!ChunkStreams.isKnownVersion(version)) {
+            throw corrupt(index, "unknown compression version " + version);
         }
         return new Stub(sector, sectorCount, length, version, external);
     }
 
-    private static boolean isKnownVersion(int version) {
-        return switch (version) {
-            case AnvilFormat.VERSION_GZIP,
-                    AnvilFormat.VERSION_ZLIB,
-                    AnvilFormat.VERSION_NONE,
-                    AnvilFormat.VERSION_LZ4,
-                    AnvilFormat.VERSION_CUSTOM -> true;
-            default -> false;
-        };
-    }
-
-    private byte[] readExternal(int localX, int localZ) throws IOException {
+    private byte[] readExternal(int index) throws IOException {
         RegionCoords region = coords;
         if (region == null) {
-            throw corrupt(localX, localZ, "external chunk file cannot be located: the region file is not named"
+            throw corrupt(index, "external chunk file cannot be located: the region file is not named"
                     + " r.<x>.<z>.mca");
         }
         Path external;
         try {
-            int chunkX = Math.addExact(Math.multiplyExact(region.x(), SIDE), localX);
-            int chunkZ = Math.addExact(Math.multiplyExact(region.z(), SIDE), localZ);
+            int chunkX = Math.addExact(Math.multiplyExact(region.x(), SIDE), index % SIDE);
+            int chunkZ = Math.addExact(Math.multiplyExact(region.z(), SIDE), index / SIDE);
             external = file.resolveSibling(RegionFileNames.externalChunkName(chunkX, chunkZ));
         } catch (ArithmeticException e) {
-            throw corrupt(localX, localZ, "region coordinates out of range", e);
+            throw corrupt(index, "region coordinates out of range", e);
         }
         try {
+            if (Files.size(external) > maxChunkBytes) {
+                throw corrupt(index, "external chunk file " + external + " is larger than the limit of "
+                        + maxChunkBytes + " bytes");
+            }
             return Files.readAllBytes(external);
         } catch (NoSuchFileException e) {
-            throw corrupt(localX, localZ, "external chunk file " + external + " is missing", e);
+            throw corrupt(index, "external chunk file " + external + " is missing", e);
         }
-    }
-
-    /** All of {@code stream} decompressed, or an exception: a short or damaged stream never gives partial bytes. */
-    private byte[] decompress(int localX, int localZ, int version, byte[] stream) throws IOException {
-        switch (version) {
-            case AnvilFormat.VERSION_NONE:
-                return stream;
-            case AnvilFormat.VERSION_CUSTOM:
-                throw corrupt(localX, localZ, "unsupported custom compression " + customId(stream));
-            default:
-                break;
-        }
-        try {
-            return version == AnvilFormat.VERSION_ZLIB ? inflate(stream) : readAll(version, stream);
-        } catch (IOException | DataFormatException | RuntimeException e) {
-            // The bytes are in memory: whatever fails here is the data, not the disk.
-            throw corrupt(localX, localZ, "compressed stream is corrupt (" + e + ")", e);
-        }
-    }
-
-    /**
-     * zlib with {@link Inflater} directly: an {@code InflaterInputStream} reports end-of-stream when the header asks
-     * for a preset dictionary, which would turn a damaged chunk into silently empty data.
-     */
-    private static byte[] inflate(byte[] stream) throws IOException, DataFormatException {
-        Inflater inflater = new Inflater();
-        try {
-            inflater.setInput(stream);
-            ByteArrayOutputStream out = new ByteArrayOutputStream(Math.max(1024, stream.length * 4));
-            byte[] buffer = new byte[16 * 1024];
-            while (!inflater.finished()) {
-                int n = inflater.inflate(buffer);
-                if (n > 0) {
-                    out.write(buffer, 0, n);
-                } else if (inflater.needsDictionary()) {
-                    throw new IOException("stream asks for a preset dictionary");
-                } else if (inflater.needsInput()) {
-                    throw new EOFException("unexpected end of zlib stream");
-                }
-            }
-            return out.toByteArray();
-        } finally {
-            inflater.end();
-        }
-    }
-
-    private static byte[] readAll(int version, byte[] stream) throws IOException {
-        ByteArrayInputStream source = new ByteArrayInputStream(stream);
-        try (InputStream in = version == AnvilFormat.VERSION_GZIP ? new GZIPInputStream(source) : lz4(source)) {
-            return in.readAllBytes();
-        }
-    }
-
-    /**
-     * The block stream vanilla writes with {@code LZ4BlockOutputStream}, decoded by the bounds-checking "safe"
-     * decompressor (the "fast" one that the plain constructors use is deprecated: it trusts the data). A stream that
-     * ends before its end-of-stream block is an {@link EOFException}.
-     */
-    private static InputStream lz4(InputStream source) {
-        return LZ4BlockInputStream.newBuilder()
-                .withDecompressor(LZ4Factory.fastestInstance().safeDecompressor())
-                .build(source);
     }
 
     private static String customId(byte[] stream) {
@@ -589,16 +673,16 @@ public final class AnvilRegionReader implements AutoCloseable {
         }
     }
 
-    private StrataFormatException corrupt(int localX, int localZ, String reason) {
-        return new StrataFormatException(describe(localX, localZ, reason));
+    private StrataFormatException corrupt(int index, String reason) {
+        return new StrataFormatException(describe(index, reason));
     }
 
-    private StrataFormatException corrupt(int localX, int localZ, String reason, Throwable cause) {
-        return new StrataFormatException(describe(localX, localZ, reason), cause);
+    private StrataFormatException corrupt(int index, String reason, Throwable cause) {
+        return new StrataFormatException(describe(index, reason), cause);
     }
 
-    private String describe(int localX, int localZ, String reason) {
-        return reason + " in chunk (" + localX + ", " + localZ + ") of " + file;
+    private String describe(int index, String reason) {
+        return reason + " in chunk " + slotName(index) + " of " + file;
     }
 
     /**

@@ -31,19 +31,28 @@ public final class ChunkCodec {
      */
     public static final int DEFAULT_LEVEL = 8;
 
+    /**
+     * The longest chunk, 500 MiB: Paper's own limit. Nothing longer is encoded, and a longer or unknown length in a
+     * chunk that is decoded is damage, or a forged file that is meant to exhaust the memory: nothing is allocated for
+     * it.
+     */
+    public static final int MAX_RAW_LENGTH = 500 * 1024 * 1024;
+
     private ChunkCodec() {}
 
     /**
      * Encodes {@code raw[off, off + len)}.
      *
-     * @param level zstd compression level; ignored when a dictionary is given (the dictionary's digested form is
-     *     built for this level) and for {@link CodecId#RAW}
+     * @param level zstd compression level, with a dictionary, too (it is digested once for each level that is used);
+     *     ignored for {@link CodecId#RAW}
      * @param dict dictionary to compress with, or {@code null} for none; ignored for {@link CodecId#RAW}
      * @throws IndexOutOfBoundsException if the range does not lie within {@code raw}
+     * @throws IllegalArgumentException if {@code len} exceeds {@link #MAX_RAW_LENGTH}
      */
     public static EncodedChunk encode(
             byte[] raw, int off, int len, CodecId codec, int level, @Nullable ZstdDictionary dict) {
         Objects.checkFromIndexSize(off, len, raw.length);
+        requireEncodable(len);
         return switch (codec) {
             case RAW -> new EncodedChunk(CodecId.RAW, 0, len, Arrays.copyOfRange(raw, off, off + len));
             case ZSTD -> encodeZstd(raw, off, len, level, dict);
@@ -65,6 +74,12 @@ public final class ChunkCodec {
             case RAW -> decodeRaw(chunk);
             case ZSTD -> decodeZstd(chunk, dicts);
         };
+    }
+
+    static void requireEncodable(int len) {
+        if (len > MAX_RAW_LENGTH) {
+            throw new IllegalArgumentException("chunk of " + len + " bytes exceeds the limit of 500 MiB");
+        }
     }
 
     private static EncodedChunk encodeZstd(byte[] raw, int off, int len, int level, @Nullable ZstdDictionary dict) {
@@ -119,9 +134,15 @@ public final class ChunkCodec {
 
         // Cheap header check before allocating rawLength bytes: a corrupt length must not cause a huge allocation.
         long frameSize = Zstd.getFrameContentSize(body, 0, body.length);
-        if (frameSize >= 0 && frameSize != rawLength) {
+        if (frameSize < 0) { // the encoder always writes the size
+            throw new StrataFormatException("Zstd frame is damaged: it does not name the size of its content");
+        }
+        if (frameSize != rawLength) {
             throw new StrataFormatException(
                     "Zstd frame holds " + frameSize + " bytes but rawLength is " + rawLength);
+        }
+        if (rawLength > MAX_RAW_LENGTH) {
+            throw new StrataFormatException("Zstd frame holds " + frameSize + " bytes, more than the limit of 500 MiB");
         }
 
         byte[] out = new byte[rawLength];

@@ -29,12 +29,12 @@ public final class RegionFileNames {
     }
 
     /** The chunk coordinates in an external chunk file name, if it is one. */
-    static Optional<RegionCoords> parseExternalChunkName(String fileName) {
+    public static Optional<RegionCoords> parseExternalChunkName(String fileName) {
         return parse("c.", fileName, "mcc");
     }
 
     /** The region that holds chunk {@code chunkX}, {@code chunkZ}. */
-    static RegionCoords regionOfChunk(int chunkX, int chunkZ) {
+    public static RegionCoords regionOfChunk(int chunkX, int chunkZ) {
         return new RegionCoords(Math.floorDiv(chunkX, AnvilFormat.SIDE), Math.floorDiv(chunkZ, AnvilFormat.SIDE));
     }
 

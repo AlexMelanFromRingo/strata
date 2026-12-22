@@ -211,6 +211,46 @@ class AnvilCorruptionTest {
     }
 
     @Test
+    void aCompleteStreamOfNoBytesIsNotDamage(@TempDir Path d) throws IOException {
+        Path mca = new McaBuilder()
+                .chunk(1, 0, 1, McaBuilder.gzip(new byte[0]), 1)
+                .chunk(2, 0, 2, McaBuilder.zlib(new byte[0]), 1)
+                .chunk(4, 0, 4, McaBuilder.lz4(new byte[0]), 1)
+                .writeTo(d.resolve("r.0.0.mca"));
+        try (AnvilRegionReader r = open(mca)) {
+            for (int x : new int[] {1, 2, 4}) {
+                assertThat(r.readRaw(x, 0)).as("compression %d", x).isEmpty();
+            }
+        }
+    }
+
+    @Test
+    void aChunkThatWouldInflateBeyondTheLimitIsAnErrorNotAnOutOfMemoryError(@TempDir Path d) throws IOException {
+        byte[] bomb = new byte[100_001]; // zeros: a few hundred bytes on disk
+        byte[] fits = new byte[100_000];
+        McaBuilder builder = new McaBuilder();
+        for (int row = 0; row < 2; row++) {
+            byte[] raw = row == 0 ? bomb : fits;
+            builder.chunk(1, row, 1, McaBuilder.gzip(raw), 1)
+                    .chunk(2, row, 2, McaBuilder.zlib(raw), 1)
+                    .chunk(4, row, 4, McaBuilder.lz4(raw), 1);
+        }
+        Path mca = builder.chunk(5, 0, 3 | 128, new byte[0], 1).writeTo(d.resolve("r.0.0.mca"));
+        Files.write(d.resolve("c.5.0.mcc"), bomb);
+
+        try (AnvilRegionReader r = AnvilRegionReader.open(mca, 100_000)) {
+            for (int x : new int[] {1, 2, 4, 5}) {
+                assertThatThrownBy(() -> r.readRaw(x, 0)).as("compression %d", x)
+                        .isInstanceOf(StrataFormatException.class)
+                        .hasMessageContaining("100000");
+            }
+            for (int x : new int[] {1, 2, 4}) {
+                assertThat(r.readRaw(x, 1)).as("compression %d", x).isEqualTo(fits);
+            }
+        }
+    }
+
+    @Test
     void oneDamagedChunkDoesNotSpoilItsNeighbours(@TempDir Path d) throws IOException {
         Path mca = new McaBuilder()
                 .chunk(3, 3, 2, McaBuilder.zlib(RAW), 1)

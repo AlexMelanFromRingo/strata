@@ -50,24 +50,19 @@ final class McaSafety {
      * <p>What makes a dead file dead is a record or tombstone of the {@code .strata} (or a header that lists the slot
      * as internal). The caller must keep the {@code .strata} (and not drop the world's protection) if this returns
      * false, so that the next run still finds the file as the dead data it is and retries; deleting the
-     * {@code .strata} first would turn the file into one that may be the only copy of a chunk.
+     * {@code .strata} first would turn the file into one that may be the only copy of a chunk. For the same reason
+     * the deletions are forced to disk before this returns true.
      *
+     * @param quarantined files of {@link MergedRegion.MccKind#UNDETERMINED} go, too (with an {@code info:} line): the
+     *     caller copied them to the quarantine first (R28)
      * @param deleter deletes one file; a test seam, {@code Files::deleteIfExists} in the commands
+     * @param folderSync forces the folder; a test seam, {@code FolderSync::force} in the commands
      * @return true if every file that was to go is gone
      */
     static boolean removeLeftovers(WorldContext ctx, MergedRegion.MccFiles files, Set<String> keep,
-            Disk.Deleter deleter) {
-        return removeLeftovers(ctx, files, keep, deleter, false);
-    }
-
-    /**
-     * Like {@link #removeLeftovers(WorldContext, MergedRegion.MccFiles, Set, Disk.Deleter)}; with
-     * {@code quarantined}, files of {@link MergedRegion.MccKind#UNDETERMINED} go too (with an {@code info:} line):
-     * the caller copied them to the quarantine first (R28).
-     */
-    static boolean removeLeftovers(WorldContext ctx, MergedRegion.MccFiles files, Set<String> keep,
-            Disk.Deleter deleter, boolean quarantined) {
+            boolean quarantined, Disk.Deleter deleter, Disk.FileSync folderSync) {
         boolean allRemoved = true;
+        Path folder = null;
         for (MergedRegion.Mcc mcc : files.files()) {
             if (mcc.kind() == MergedRegion.MccKind.STRAY
                     || mcc.kind() == MergedRegion.MccKind.UNDETERMINED && !quarantined
@@ -75,7 +70,9 @@ final class McaSafety {
                 continue;
             }
             try {
-                if (deleter.delete(mcc.file()) && mcc.kind() == MergedRegion.MccKind.DEAD) {
+                boolean deleted = deleter.delete(mcc.file());
+                folder = mcc.file().toAbsolutePath().getParent();
+                if (deleted && mcc.kind() == MergedRegion.MccKind.DEAD) {
                     ctx.out().println("info: " + ctx.label(mcc.file()) + ": deleted, it was dead data: "
                             + mcc.reason());
                 } else if (mcc.kind() == MergedRegion.MccKind.UNDETERMINED) {
@@ -86,6 +83,15 @@ final class McaSafety {
                 allRemoved = false;
                 ctx.reporter().error(ctx.label(mcc.file()) + ": no longer needed, but it could not be removed: "
                         + Text.message(e));
+            }
+        }
+        if (folder != null) {
+            try {
+                folderSync.force(folder);
+            } catch (IOException e) {
+                allRemoved = false;
+                ctx.reporter().error(ctx.label(folder) + ": .mcc files that are no longer needed were deleted, but"
+                        + " that could not be made durable: " + Text.message(e));
             }
         }
         return allRemoved;

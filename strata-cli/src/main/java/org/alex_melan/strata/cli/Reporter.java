@@ -1,7 +1,9 @@
 package org.alex_melan.strata.cli;
 
 import java.io.PrintWriter;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /** Prints data errors as they are found and counts them; a command exits with 1 if there was any. */
 final class Reporter {
@@ -10,6 +12,7 @@ final class Reporter {
     private static final int MAX_LINES_PER_REGION = 20;
 
     private final PrintWriter err;
+    private final Set<String> warned = new HashSet<>();
     private int errors;
 
     Reporter(PrintWriter err) {
@@ -34,6 +37,13 @@ final class Reporter {
 
     void warning(String message) {
         err.println("warning: " + message);
+    }
+
+    /** A warning that several passes over the same file would repeat. */
+    void warningOnce(String message) {
+        if (warned.add(message)) {
+            warning(message);
+        }
     }
 
     /** A closing line of a failed run; it is not an error of its own. */

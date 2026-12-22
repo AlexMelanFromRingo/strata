@@ -76,6 +76,17 @@ class DictionaryTrainerTest {
         assertThatThrownBy(() -> DictionaryTrainer.train(empties, 16 * 1024)).isInstanceOf(StrataFormatException.class);
     }
 
+    /** A chunk could not name such a dictionary: id 0 stands for "no dictionary". */
+    @Test
+    void aTrainingResultWithoutAnIdIsNotADictionary() {
+        for (byte[] bytes : List.of(SampleNbt.chunkLike(1), new byte[0])) { // raw content, no zstd dictionary header
+            assertThatThrownBy(() -> DictionaryTrainer.usable(bytes))
+                    .isInstanceOf(StrataFormatException.class)
+                    .hasMessageContaining("training")
+                    .hasMessageContaining("id");
+        }
+    }
+
     @Test
     void nonPositiveDictionarySizeIsAProgrammingError() {
         assertThatThrownBy(() -> DictionaryTrainer.train(chunkSamples(20), 0))

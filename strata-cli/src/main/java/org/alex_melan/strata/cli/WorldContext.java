@@ -13,11 +13,14 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.EnumMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import org.alex_melan.strata.cli.WorldScanner.StorageDir;
 import org.alex_melan.strata.format.StorageType;
+import org.alex_melan.strata.format.anvil.AnvilRegionReader;
 import org.alex_melan.strata.format.codec.ZstdDictionary;
 import org.alex_melan.strata.format.dict.DictionaryStore;
 
@@ -25,19 +28,23 @@ import org.alex_melan.strata.format.dict.DictionaryStore;
 final class WorldContext {
 
     private final Path root;
-    private final List<StorageDir> storageDirs;
+    private final WorldScanner.Scan scan;
     private final DictionaryStore dictionaries;
     private final PrintWriter out;
     private final Reporter reporter;
     /** The default dictionary of each storage type, resolved once per run: {@code defaultFor} re-reads its files. */
     private final Map<StorageType, Object> defaults = new EnumMap<>(StorageType.class);
+    /** The {@code .mca} files whose header turned out to be damaged while their chunks were read (R24). */
+    private final Set<Path> damagedHeaders = new HashSet<>();
 
-    private WorldContext(Path root, List<StorageDir> storageDirs, PrintWriter out, PrintWriter err) {
+    private final ExternalFiles externalFiles = new ExternalFiles();
+
+    private WorldContext(Path root, WorldScanner.Scan scan, PrintWriter out, PrintWriter err) {
         this.root = root;
-        this.storageDirs = storageDirs;
-        this.dictionaries = DictionaryStore.forWorld(root);
+        this.scan = scan;
         this.out = out;
         this.reporter = new Reporter(err);
+        this.dictionaries = DictionaryStore.forWorldReporting(root, reporter::warningOnce);
     }
 
     static WorldContext open(Path world, PrintWriter out, PrintWriter err) throws IOException {
@@ -50,10 +57,64 @@ final class WorldContext {
     }
 
     List<StorageDir> storageDirs() {
-        return storageDirs;
+        return scan.storageDirs();
     }
 
-    /** The world's dictionaries; also the resolver that decoding needs. */
+    /**
+     * Reports the folders of the world that could not be searched: an error where a server keeps regions (they are
+     * missing from what the command does), a warning elsewhere.
+     */
+    void reportUnreadableFolders() {
+        for (WorldScanner.Unreadable folder : scan.unreadable()) {
+            String line = label(folder.dir()) + ": cannot be read (" + Text.message(folder.why()) + "), so ";
+            if (folder.mayHoldRegions()) {
+                reporter.error(line + "the regions in it, if any, are left out");
+            } else {
+                reporter.warning(line + "it was not searched for region files; a server keeps none there");
+            }
+        }
+    }
+
+    /**
+     * Removes what interrupted runs left in the storage folders ({@link WorldScanner#temporaryFiles}). Only for a
+     * command that holds the lock of the world: a running plugin may be compacting.
+     */
+    void removeTemporaryFiles() {
+        int removed = 0;
+        for (StorageDir storage : storageDirs()) {
+            try {
+                for (Path file : WorldScanner.temporaryFiles(storage)) {
+                    try {
+                        Disk.deleteTree(file);
+                        removed++;
+                    } catch (IOException e) {
+                        reporter.warning(label(file) + ": left by an interrupted run, and it cannot be removed: "
+                                + Text.message(e));
+                    }
+                }
+            } catch (IOException e) {
+                // the command reports a folder that it cannot list
+            }
+        }
+        if (removed > 0) {
+            out.println("info: removed " + removed + " temporary files that interrupted runs had left");
+        }
+    }
+
+    /** The {@code .mcc} files of the region whose {@code .mca} is (or would be) {@code mca} ({@link ExternalFiles}). */
+    List<Path> externalFiles(Path mca) throws IOException {
+        return externalFiles.of(mca);
+    }
+
+    /** How often {@link #externalFiles} has listed a folder. */
+    int externalFileListings() {
+        return externalFiles.listings();
+    }
+
+    /**
+     * The world's dictionaries; also the resolver that decoding needs. If a chunk needs a dictionary of which the world
+     * has no intact copy, but Strata a bundled one, it is decoded with that and a warning says so once.
+     */
     DictionaryStore dictionaries() {
         return dictionaries;
     }
@@ -96,6 +157,61 @@ final class WorldContext {
         @SuppressWarnings("unchecked")
         Optional<ZstdDictionary> dictionary = (Optional<ZstdDictionary>) cached;
         return dictionary;
+    }
+
+    // ---- an .mca with a damaged header (ruling R24) ----------------------------------------------------------------
+
+    /**
+     * The header of an {@code .mca} turned out to be damaged in the middle of the work on its region: which chunks the
+     * region has is not what the header said. Thrown once per file; {@link #startingOver} handles it.
+     */
+    static final class HeaderDamagedException extends IOException {
+        private static final long serialVersionUID = 1L;
+
+        HeaderDamagedException(String message) {
+            super(message);
+        }
+    }
+
+    /** What a command does with one region; {@link #startingOver} may run it twice. */
+    @FunctionalInterface
+    interface RegionWork<T> {
+        T run() throws IOException;
+    }
+
+    /**
+     * Opens an {@code .mca} for reading. If its header is damaged, and that is known by now, the chunks are located by
+     * reading the whole file, and a warning says so once.
+     */
+    AnvilRegionReader openMca(Path mca) throws IOException {
+        AnvilRegionReader reader =
+                damagedHeaders.contains(mca) ? AnvilRegionReader.openLocatingChunks(mca) : AnvilRegionReader.open(mca);
+        reader.headerWarning().ifPresent(warning -> warnOfDamagedHeader(mca, warning));
+        return reader;
+    }
+
+    /** Notes that the header of {@code mca} is damaged, so that the next {@link #openMca} does not use it. */
+    HeaderDamagedException headerDamaged(Path mca, String warning) {
+        warnOfDamagedHeader(mca, warning);
+        return new HeaderDamagedException(label(mca) + ": the header is damaged");
+    }
+
+    private void warnOfDamagedHeader(Path mca, String warning) {
+        if (damagedHeaders.add(mca)) {
+            reporter.warning(warning.replace(String.valueOf(mca), label(mca)));
+        }
+    }
+
+    /**
+     * Runs the work on one region, and runs it again from the start if the header of its {@code .mca} turned out to be
+     * damaged on the way. The work must not have changed anything in the world before it has read every chunk.
+     */
+    <T> T startingOver(RegionWork<T> work) throws IOException {
+        try {
+            return work.run();
+        } catch (HeaderDamagedException e) {
+            return work.run(); // openMca knows the file now
+        }
     }
 
     /** The world is in use by another process (a running server); the message says so. */

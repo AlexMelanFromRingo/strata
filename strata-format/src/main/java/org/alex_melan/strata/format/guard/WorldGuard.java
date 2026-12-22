@@ -4,7 +4,6 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
 import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
 import static java.nio.file.StandardOpenOption.CREATE;
-import static java.nio.file.StandardOpenOption.READ;
 import static java.nio.file.StandardOpenOption.TRUNCATE_EXISTING;
 import static java.nio.file.StandardOpenOption.WRITE;
 
@@ -13,23 +12,24 @@ import java.io.Reader;
 import java.io.StringWriter;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
-import java.nio.file.FileSystemLoopException;
-import java.nio.file.FileVisitOption;
-import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.NotDirectoryException;
 import java.nio.file.Path;
-import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
-import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
+import org.alex_melan.strata.format.FolderSync;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.nbt.CompoundTag;
 import org.alex_melan.strata.format.nbt.NbtIo;
@@ -106,7 +106,7 @@ public final class WorldGuard {
     public static boolean isArmed(Path worldRoot) throws IOException {
         List<Path> files = levelFiles(worldRoot);
         Path file = files.getFirst();
-        return Series.of(NbtIo.readGzip(file), file).armed();
+        return Series.of(readLevelFile(file), file).armed();
     }
 
     /**
@@ -146,7 +146,7 @@ public final class WorldGuard {
 
     /** Arms one level file; {@code primary}: it is the file Minecraft reads first. */
     private static void armFile(Path worldRoot, Path file, boolean primary) throws IOException {
-        CompoundTag root = NbtIo.readGzip(file);
+        CompoundTag root = readLevelFile(file);
         Series series = Series.of(root, file);
         if (series.armed()) {
             return;
@@ -179,7 +179,7 @@ public final class WorldGuard {
             List<CompoundTag> roots = new ArrayList<>();
             List<Series> armed = new ArrayList<>();
             for (Path file : existingLevelFiles(worldRoot)) {
-                CompoundTag root = NbtIo.readGzip(file);
+                CompoundTag root = readLevelFile(file);
                 Series series = Series.of(root, file);
                 if (series.armed()) {
                     files.add(file);
@@ -219,7 +219,8 @@ public final class WorldGuard {
      * is not protected, and a stop is not decided, because of them, and they cannot fail the scan. Below
      * {@code dimensions/} it is different: every folder there may lead to a storage folder, so one that cannot be read
      * (even the {@code lost+found} of a disk that a dimension folder links to) fails the scan — "Strata data may be
-     * there". Storage folders themselves are listed, not walked into (R37).
+     * there". That goes for a folder inside a storage folder only if it is named like a storage folder: the key
+     * {@code ns:poi} is legal, and its chunks are in {@code dimensions/ns/poi/region} (R37).
      *
      * @throws java.nio.file.NoSuchFileException if {@code worldRoot} itself does not exist: the only failure that
      *     means "no Strata data"
@@ -243,11 +244,14 @@ public final class WorldGuard {
                 }
             }
         }
-        if (dimensionsHoldStrataFiles(worldRoot.resolve("dimensions"), beforeVisit)) {
+        if (dimensionsHoldStrataFiles(worldRoot.resolve("dimensions"), false, new HashSet<>(), beforeVisit)) {
             return true;
         }
-        subfolders(worldRoot.resolve(STRATA_FOLDER)); // Strata's own folder: if it cannot be read, nothing is certain
-        return false;
+        try (DirectoryStream<Path> readable = Files.newDirectoryStream(worldRoot.resolve(STRATA_FOLDER))) {
+            return false;
+        } catch (NoSuchFileException | NotDirectoryException absent) {
+            return false; // but if Strata's own folder is there and cannot be read, nothing is certain
+        }
     }
 
     /** Whether {@code name} is the name of a storage folder ({@code region}, {@code entities}, {@code poi}). */
@@ -256,44 +260,77 @@ public final class WorldGuard {
     }
 
     /**
-     * Whether a {@code *.strata} file lies directly in a storage folder anywhere below {@code dimensions} (R34). A
-     * storage folder is listed once and not walked into (R37: a big world has thousands of region files there, and
-     * nothing below a storage folder is a storage folder of a dimension). A missing folder holds none; links are
-     * followed (a link back up is skipped); a folder or file that vanishes during the walk is skipped; any other
-     * failure is thrown — an unreadable folder below {@code dimensions/} may hide Strata data.
+     * Whether a {@code *.strata} file lies directly in a storage folder at or below {@code folder}, which is
+     * {@code dimensions} or a folder below it (R34). Folders inside a storage folder are searched, too: a dimension may
+     * be named {@code ns:poi} or {@code ns:region/x} (R37). A folder that vanishes during the scan holds nothing; links
+     * are followed, and {@code seen} (real paths) ends the ones that lead back.
+     *
+     * @throws IOException if a folder cannot be read: it may hide Strata data. The exception is a folder in a storage
+     *     folder that is not named like one itself, such as the {@code lost+found} of a disk mounted there
      */
-    private static boolean dimensionsHoldStrataFiles(Path dimensions, Consumer<Path> beforeVisit) throws IOException {
-        if (!Files.exists(dimensions)) {
+    private static boolean dimensionsHoldStrataFiles(Path folder, boolean inStorageFolder, Set<Path> seen,
+            Consumer<Path> beforeVisit) throws IOException {
+        boolean storage = isStorageFolderName(String.valueOf(folder.getFileName()));
+        List<Path> subfolders = new ArrayList<>();
+        try {
+            if (!seen.add(folder.toRealPath())) {
+                return false;
+            }
+            try (DirectoryStream<Path> children = Files.newDirectoryStream(folder)) {
+                for (Path child : children) {
+                    beforeVisit.accept(child);
+                    String name = child.getFileName().toString();
+                    if (storage && isStrataFile(child)) {
+                        return true;
+                    }
+                    if (!(storage && isNamedLikeStorageFile(name)) && is(BasicFileAttributes::isDirectory, child)) {
+                        subfolders.add(child);
+                    }
+                }
+            } catch (DirectoryIteratorException e) {
+                throw e.getCause();
+            }
+        } catch (NoSuchFileException | NotDirectoryException absent) {
             return false;
+        } catch (IOException e) {
+            if (inStorageFolder && !storage) {
+                return false;
+            }
+            throw e;
         }
-        boolean[] found = {false};
-        Files.walkFileTree(dimensions, EnumSet.of(FileVisitOption.FOLLOW_LINKS), Integer.MAX_VALUE,
-                new SimpleFileVisitor<>() {
-                    @Override
-                    public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
-                        if (dir.equals(dimensions) || !isStorageFolderName(String.valueOf(dir.getFileName()))) {
-                            return FileVisitResult.CONTINUE;
-                        }
-                        if (holdsStrataFiles(dir, beforeVisit)) {
-                            found[0] = true;
-                            return FileVisitResult.TERMINATE;
-                        }
-                        return FileVisitResult.SKIP_SUBTREE;
-                    }
+        for (Path subfolder : subfolders) {
+            if (dimensionsHoldStrataFiles(subfolder, storage || inStorageFolder, seen, beforeVisit)) {
+                return true;
+            }
+        }
+        return false;
+    }
 
-                    @Override
-                    public FileVisitResult visitFileFailed(Path file, IOException e) throws IOException {
-                        if (e instanceof FileSystemLoopException || e instanceof NoSuchFileException
-                                && !file.equals(dimensions)) {
-                            return FileVisitResult.CONTINUE;
-                        }
-                        if (e instanceof NoSuchFileException) {
-                            return FileVisitResult.TERMINATE; // the folder itself vanished: nothing below it
-                        }
-                        throw e;
-                    }
-                });
-        return found[0];
+    private static boolean isStrataFile(Path file) throws IOException {
+        return file.getFileName().toString().endsWith(".strata") && is(BasicFileAttributes::isRegularFile, file);
+    }
+
+    /**
+     * What {@code file} is, links followed. A file that is gone, or a link that leads nowhere, is neither a file nor a
+     * folder; an answer that the system refuses (a folder that may be listed but not entered) is an error, unlike with
+     * {@link Files#isDirectory}.
+     */
+    private static boolean is(Predicate<BasicFileAttributes> kind, Path file) throws IOException {
+        try {
+            return kind.test(Files.readAttributes(file, BasicFileAttributes.class));
+        } catch (NoSuchFileException gone) {
+            return false;
+        } catch (IOException e) {
+            if (!(e instanceof AccessDeniedException) && Files.isSymbolicLink(file)) {
+                return false; // a link to itself
+            }
+            throw e;
+        }
+    }
+
+    /** By name alone: a big world has tens of thousands of these files, and asking each what it is takes seconds. */
+    private static boolean isNamedLikeStorageFile(String name) {
+        return name.endsWith(".mca") || name.endsWith(".mcc") || name.endsWith(".strata") || name.endsWith(".tmp");
     }
 
     /**
@@ -310,33 +347,29 @@ public final class WorldGuard {
         try (DirectoryStream<Path> children = Files.newDirectoryStream(folder)) {
             for (Path child : children) {
                 beforeVisit.accept(child);
-                if (child.getFileName().toString().endsWith(".strata") && Files.isRegularFile(child)) {
-                    return true; // a file that vanished meanwhile is no regular file: skipped
+                if (isStrataFile(child)) {
+                    return true;
                 }
             }
             return false;
         } catch (NoSuchFileException | NotDirectoryException absent) {
             return false;
+        } catch (DirectoryIteratorException e) {
+            throw e.getCause();
         }
-    }
-
-    /** The folders in {@code folder} (links followed), sorted; none if it does not exist or is not a folder. */
-    private static List<Path> subfolders(Path folder) throws IOException {
-        List<Path> result = new ArrayList<>();
-        try (DirectoryStream<Path> children = Files.newDirectoryStream(folder)) {
-            for (Path child : children) {
-                if (Files.isDirectory(child)) {
-                    result.add(child);
-                }
-            }
-        } catch (NoSuchFileException | NotDirectoryException absent) {
-            return List.of();
-        }
-        result.sort(null);
-        return result;
     }
 
     // ---- the files -----------------------------------------------------------------------------------------------
+
+    /**
+     * The most memory a {@code level.dat} may need. Real ones need less than a megabyte; without a limit, a few forged
+     * kilobytes of gzip would exhaust the memory of the server that is about to start.
+     */
+    private static final long MAX_LEVEL_DAT_BYTES = 64L * 1024 * 1024;
+
+    private static CompoundTag readLevelFile(Path file) throws IOException {
+        return NbtIo.readGzip(file, MAX_LEVEL_DAT_BYTES);
+    }
 
     /** {@code level.dat} and {@code level.dat_old}, those that exist, in this order. */
     private static List<Path> existingLevelFiles(Path worldRoot) {
@@ -499,15 +532,6 @@ public final class WorldGuard {
             }
             throw t;
         }
-        syncDirectory(dir);
-    }
-
-    /** Makes a rename durable. Best effort: some platforms (Windows) cannot open a directory. */
-    private static void syncDirectory(Path dir) {
-        try (FileChannel d = FileChannel.open(dir, READ)) {
-            d.force(true);
-        } catch (IOException | UnsupportedOperationException e) {
-            // Not supported here; the file itself is already forced.
-        }
+        FolderSync.force(dir);
     }
 }

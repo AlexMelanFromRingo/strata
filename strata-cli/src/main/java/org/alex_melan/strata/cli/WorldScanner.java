@@ -1,20 +1,19 @@
 package org.alex_melan.strata.cli;
 
 import java.io.IOException;
-import java.nio.file.FileSystemLoopException;
-import java.nio.file.FileVisitOption;
-import java.nio.file.FileVisitResult;
+import java.nio.file.DirectoryIteratorException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.nio.file.SimpleFileVisitor;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
-import java.util.stream.Stream;
+import java.util.regex.Pattern;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.anvil.RegionCoords;
 import org.alex_melan.strata.format.anvil.RegionFileNames;
@@ -61,50 +60,125 @@ final class WorldScanner {
      */
     private static final List<String> TOP_LEVEL_SKIPPED = List.of("strata", "datapacks");
 
+    /** Where versions before 26.1 keep the nether and the end. */
+    private static final List<String> LEGACY_DIMENSIONS = List.of("DIM-1", "DIM1");
+
     private WorldScanner() {}
+
+    /** What {@link #scan} found; {@code unreadable} are the folders it could not look into. */
+    record Scan(List<StorageDir> storageDirs, List<Unreadable> unreadable) {}
+
+    /**
+     * A folder that cannot be listed.
+     *
+     * @param mayHoldRegions whether a server keeps regions in such a place: under {@code dimensions}, or in one of the
+     *     old folders at the top of the world. Anywhere else ({@code lost+found}, a backup) it is somebody's own folder
+     */
+    record Unreadable(Path dir, IOException why, boolean mayHoldRegions) {}
 
     /**
      * Every folder named {@code region}, {@code entities} or {@code poi} below {@code worldRoot}, at any depth: the
      * 26.x layout ({@code dimensions/<namespace>/<dimension>/region}) as well as the old one ({@code region},
-     * {@code DIM-1/region}, ...). Sorted by path. Symbolic links are followed. A storage folder is not searched
-     * inside.
+     * {@code DIM-1/region}, ...). Sorted by path. Symbolic links are followed, and a folder that several of them lead
+     * to is found once.
+     *
+     * <p>Under {@code dimensions} the folders in such a folder are searched, too: a dimension may be named
+     * {@code ns:poi} or {@code ns:region/x} (as {@link org.alex_melan.strata.format.guard.WorldGuard} does).
      *
      * @throws NotAWorldException if {@code worldRoot} has no {@code level.dat}
+     * @throws IOException if {@code worldRoot} itself cannot be read
      */
-    static List<StorageDir> scan(Path worldRoot) throws IOException {
+    static Scan scan(Path worldRoot) throws IOException {
         if (!Files.isRegularFile(worldRoot.resolve(LEVEL_DAT))) {
             throw new NotAWorldException("not a world folder (no level.dat): " + worldRoot);
         }
-        List<StorageDir> found = new ArrayList<>();
-        Files.walkFileTree(worldRoot, EnumSet.of(FileVisitOption.FOLLOW_LINKS), Integer.MAX_VALUE,
-                new SimpleFileVisitor<>() {
-                    @Override
-                    public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
-                        if (dir.equals(worldRoot)) {
-                            return FileVisitResult.CONTINUE;
-                        }
-                        String name = String.valueOf(dir.getFileName());
-                        if (worldRoot.equals(dir.getParent()) && TOP_LEVEL_SKIPPED.contains(name)) {
-                            return FileVisitResult.SKIP_SUBTREE;
-                        }
-                        Optional<StorageType> type = StorageType.fromDirName(name);
-                        if (type.isPresent()) {
-                            found.add(new StorageDir(dir, type.get()));
-                            return FileVisitResult.SKIP_SUBTREE;
-                        }
-                        return FileVisitResult.CONTINUE;
-                    }
+        Scan scan = new Scan(new ArrayList<>(), new ArrayList<>());
+        Set<Path> seen = new HashSet<>();
+        seen.add(worldRoot.toRealPath());
+        for (Path child : foldersIn(worldRoot)) {
+            String name = String.valueOf(child.getFileName());
+            if (!TOP_LEVEL_SKIPPED.contains(name)) {
+                boolean dimensions = name.equals("dimensions");
+                boolean known = dimensions || LEGACY_DIMENSIONS.contains(name)
+                        || StorageType.fromDirName(name).isPresent();
+                search(child, dimensions, known, seen, scan);
+            }
+        }
+        scan.storageDirs().sort(Comparator.comparing(StorageDir::dir));
+        return scan;
+    }
 
-                    @Override
-                    public FileVisitResult visitFileFailed(Path file, IOException e) throws IOException {
-                        if (e instanceof FileSystemLoopException) {
-                            return FileVisitResult.CONTINUE; // a link back into the world: nothing new there
-                        }
-                        throw e;
-                    }
-                });
-        found.sort(Comparator.comparing(StorageDir::dir));
-        return found;
+    private static void search(Path dir, boolean dimensions, boolean mayHoldRegions, Set<Path> seen, Scan scan) {
+        Optional<StorageType> type = StorageType.fromDirName(String.valueOf(dir.getFileName()));
+        List<Path> folders;
+        try {
+            if (!seen.add(dir.toRealPath())) {
+                return; // a link back into the world, or a second one to the same folder
+            }
+            if (type.isPresent() && !dimensions) {
+                try (DirectoryStream<Path> readable = Files.newDirectoryStream(dir)) {
+                    scan.storageDirs().add(new StorageDir(dir, type.get()));
+                }
+                return;
+            }
+            folders = foldersIn(dir);
+        } catch (NoSuchFileException gone) {
+            return;
+        } catch (IOException e) {
+            scan.unreadable().add(new Unreadable(dir, e, mayHoldRegions));
+            return;
+        }
+        type.ifPresent(t -> scan.storageDirs().add(new StorageDir(dir, t)));
+        for (Path folder : folders) {
+            // In a storage folder only another storage folder, or the parts of a dimension's name, are of interest;
+            // what else may be there (the lost+found of a disk mounted there) is nobody's dimension if it is closed.
+            boolean known = mayHoldRegions && (type.isEmpty()
+                    || StorageType.fromDirName(String.valueOf(folder.getFileName())).isPresent());
+            search(folder, dimensions, known, seen, scan);
+        }
+    }
+
+    /** The folders in {@code dir}, sorted. Files named like region data are not asked what they are: there are many. */
+    private static List<Path> foldersIn(Path dir) throws IOException {
+        List<Path> folders = new ArrayList<>();
+        try (DirectoryStream<Path> children = Files.newDirectoryStream(dir, WorldScanner::isNoRegionData)) {
+            for (Path child : children) {
+                if (Disk.isFolder(child)) {
+                    folders.add(child);
+                }
+            }
+        } catch (DirectoryIteratorException e) {
+            throw e.getCause();
+        }
+        folders.sort(null);
+        return folders;
+    }
+
+    private static boolean isNoRegionData(Path file) {
+        String name = String.valueOf(file.getFileName());
+        return !name.endsWith(".mca") && !name.endsWith(".mcc") && !name.endsWith(".strata");
+    }
+
+    private static final Pattern TEMPORARY =
+            Pattern.compile("r\\.-?\\d+\\.-?\\d+\\.(strata(\\.compact|\\.salvage)?|export)\\.tmp");
+
+    /**
+     * What an interrupted convert, export, salvage or compaction leaves in the folder. None of it is ever read: each
+     * is renamed (or its files are moved) into place once it is complete.
+     */
+    static List<Path> temporaryFiles(StorageDir storage) throws IOException {
+        List<Path> files = new ArrayList<>();
+        try (DirectoryStream<Path> children = Files.newDirectoryStream(storage.dir(), "r.*.tmp")) {
+            for (Path child : children) {
+                if (TEMPORARY.matcher(String.valueOf(child.getFileName())).matches()) {
+                    files.add(child);
+                }
+            }
+        } catch (DirectoryIteratorException e) {
+            throw e.getCause();
+        }
+        files.sort(null);
+        return files;
     }
 
     /** The regions that have an {@code .mca} and/or a {@code .strata} file in the folder, ordered by x, then z. */
@@ -112,19 +186,19 @@ final class WorldScanner {
         record Pair(@Nullable Path mca, @Nullable Path strata) {}
         TreeMap<RegionCoords, Pair> byCoords = new TreeMap<>(
                 Comparator.comparingInt(RegionCoords::x).thenComparingInt(RegionCoords::z));
-        try (Stream<Path> children = Files.list(storage.dir())) {
-            for (Path child : (Iterable<Path>) children::iterator) {
-                if (!Files.isRegularFile(child)) {
-                    continue;
-                }
+        try (DirectoryStream<Path> children = Files.newDirectoryStream(storage.dir(), "r.*.*")) {
+            for (Path child : children) {
                 String name = String.valueOf(child.getFileName());
-                RegionFileNames.parse(name, "mca")
-                        .ifPresent(c -> byCoords.merge(c, new Pair(child, null),
-                                (old, added) -> new Pair(added.mca(), old.strata())));
-                RegionFileNames.parse(name, "strata")
-                        .ifPresent(c -> byCoords.merge(c, new Pair(null, child),
-                                (old, added) -> new Pair(old.mca(), added.strata())));
+                RegionCoords mca = RegionFileNames.parse(name, "mca").orElse(null);
+                RegionCoords strata = RegionFileNames.parse(name, "strata").orElse(null);
+                if (mca != null && Disk.isFile(child)) {
+                    byCoords.merge(mca, new Pair(child, null), (old, added) -> new Pair(added.mca(), old.strata()));
+                } else if (strata != null && Disk.isFile(child)) {
+                    byCoords.merge(strata, new Pair(null, child), (old, added) -> new Pair(old.mca(), added.strata()));
+                }
             }
+        } catch (DirectoryIteratorException e) {
+            throw e.getCause();
         }
         List<RegionFiles> regions = new ArrayList<>();
         byCoords.forEach((c, pair) -> regions.add(new RegionFiles(storage, c.x(), c.z(), pair.mca(), pair.strata())));

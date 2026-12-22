@@ -68,6 +68,10 @@ public final class DictionaryTrainer {
             throw new StrataFormatException("Dictionary training failed on " + samples.size() + " samples ("
                     + totalBytes + " bytes, dictionary size " + dictSizeBytes + "): " + e.getMessage(), e);
         }
+        return usable(trained);
+    }
+
+    static ZstdDictionary usable(byte[] trained) throws StrataFormatException {
         try {
             return ZstdDictionary.fromBytes(trained); // rejects a result without an id (id 0 means "no dictionary")
         } catch (StrataFormatException e) {

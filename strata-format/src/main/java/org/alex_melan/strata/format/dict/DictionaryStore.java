@@ -1,14 +1,13 @@
 package org.alex_melan.strata.format.dict;
 
 import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
-import static java.nio.file.StandardOpenOption.CREATE;
-import static java.nio.file.StandardOpenOption.READ;
-import static java.nio.file.StandardOpenOption.TRUNCATE_EXISTING;
+import static java.nio.file.StandardOpenOption.CREATE_NEW;
 import static java.nio.file.StandardOpenOption.WRITE;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.StringWriter;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -16,16 +15,23 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
 import java.util.EnumMap;
+import java.util.HexFormat;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Consumer;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import org.alex_melan.strata.format.FolderSync;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.codec.DictionaryResolver;
@@ -39,17 +45,24 @@ import org.jspecify.annotations.Nullable;
  * Dictionaries bundled in the jar are only templates: {@link #defaultFor} copies the one it hands out into the world
  * the first time.
  *
+ * <p>Next to every dictionary lies its SHA-256, in {@code <dictionary file>.sha256} (the format of {@code sha256sum}),
+ * written before the dictionary itself (ruling R32). A dictionary may be damaged and still load: chunks read with it
+ * would fail their checksums, and chunks written with it could never be read once the damage is repaired. So a world
+ * copy whose content is not the recorded one is damaged. If there is no readable hash, a bundled dictionary with the
+ * same id decides (ids are derived from the content, so one id with two contents means damage); without a bundled one
+ * the world copy is taken as it is.
+ *
  * <p>Which dictionary is the default for a storage type is decided by
  * {@code <world>/strata/dicts/default.properties} ({@code region=1a2b3c4d}, {@code entities=...}, {@code poi=...}) and
  * otherwise by the bundled {@code index.properties} of the same format.
  *
  * <p>Nothing here ever turns a damaged or unreadable dictionary into "no dictionary": {@link #resolve} answers empty
  * only when no file for the id exists, and reports a file it cannot load as an {@link UncheckedIOException}. The one
- * exception (controller ruling R25): a damaged world copy of a dictionary that is also bundled, under the same id, is
- * replaced by the bundled copy when resolving (the zstd frame checksum of every chunk verifies that it is the right
- * one). A store made by {@link #forWorldRestoringBundled} (the plugin's) also copies such a bundled dictionary back
- * into the world, keeping the damaged file aside, and does the same for a bundled dictionary that the world lacks, so
- * that the world is self-contained again; the read-only stores of the CLI never change the world.
+ * exception (controller ruling R25): a damaged world copy of a dictionary that is also bundled, under the same id and
+ * with the recorded hash, is replaced by the bundled copy when resolving. A store made by
+ * {@link #forWorldRestoringBundled} (the plugin's) also copies such a bundled dictionary back into the world, keeping
+ * the damaged file aside, and does the same for a bundled dictionary that the world lacks, so that the world is
+ * self-contained again; it also records a hash that is missing. The stores of the CLI only read when they resolve.
  *
  * <p>Instances are thread-safe and may be shared. Loaded dictionaries are cached by id for the lifetime of the
  * instance. Writes are serialized across all instances in the JVM; between processes the files are still only ever
@@ -63,7 +76,9 @@ public final class DictionaryStore implements DictionaryResolver {
     private static final String DEFAULTS_FILE = "default.properties";
     private static final String DICT_SUFFIX = ".zdict";
     private static final String TMP_SUFFIX = ".tmp";
+    private static final String HASH_SUFFIX = ".sha256";
     private static final Pattern HEX_ID = Pattern.compile("[0-9a-fA-F]{1,8}");
+    private static final Pattern HASH_LINE = Pattern.compile("([0-9a-f]{64})( [ *].*)?");
 
     /** Serializes every write of every store in this JVM (including the read-modify-write of default.properties). */
     private static final Object WRITE_LOCK = new Object();
@@ -72,16 +87,20 @@ public final class DictionaryStore implements DictionaryResolver {
 
     private final Path dictDir;
     private final ClassLoader resources;
-    /** Non-null: bundled dictionaries that resolve for the world are copied (back) into it; notices go here. */
-    private final @Nullable Consumer<String> restoreNotices;
+    /** Told whenever a bundled dictionary has to stand in for the world's, and what was written because of it. */
+    private final @Nullable Consumer<String> notices;
+    /** Whether bundled dictionaries that resolve for the world are copied (back) into it. */
+    private final boolean restoring;
     private final ConcurrentHashMap<Integer, ZstdDictionary> cache = new ConcurrentHashMap<>();
-    /** Names of dictionary files this instance has seen in the world with exactly the bytes it holds. */
+    /** Names and hashes of the dictionary files that this instance has seen in the world with exactly that content. */
     private final Set<String> confirmedInWorld = ConcurrentHashMap.newKeySet();
 
-    private DictionaryStore(Path dictDir, ClassLoader resources, @Nullable Consumer<String> restoreNotices) {
-        this.dictDir = dictDir;
+    private DictionaryStore(Path worldRoot, ClassLoader resources, @Nullable Consumer<String> notices,
+            boolean restoring) {
+        this.dictDir = worldRoot.resolve("strata").resolve("dicts");
         this.resources = resources;
-        this.restoreNotices = restoreNotices;
+        this.notices = notices;
+        this.restoring = restoring;
     }
 
     /** The store for the world whose {@code level.dat} is in {@code worldRoot}. Touches no files until used. */
@@ -91,7 +110,21 @@ public final class DictionaryStore implements DictionaryResolver {
 
     /** For tests: bundled dictionaries and their index are read from {@code resources} instead. */
     static DictionaryStore forWorld(Path worldRoot, ClassLoader resources) {
-        return new DictionaryStore(worldRoot.resolve("strata").resolve("dicts"), resources, null);
+        return new DictionaryStore(worldRoot, resources, null, false);
+    }
+
+    /**
+     * Like {@link #forWorld(Path)}, for a tool that checks the world: {@code notices} receives a message when
+     * {@link #resolve} has to use a bundled dictionary because the world's copy is missing or damaged. Nothing is
+     * written.
+     */
+    public static DictionaryStore forWorldReporting(Path worldRoot, Consumer<String> notices) {
+        return forWorldReporting(worldRoot, DictionaryStore.class.getClassLoader(), notices);
+    }
+
+    /** For tests: bundled dictionaries and their index are read from {@code resources} instead. */
+    static DictionaryStore forWorldReporting(Path worldRoot, ClassLoader resources, Consumer<String> notices) {
+        return new DictionaryStore(worldRoot, resources, Objects.requireNonNull(notices, "notices"), false);
     }
 
     /**
@@ -106,8 +139,7 @@ public final class DictionaryStore implements DictionaryResolver {
 
     /** For tests: bundled dictionaries and their index are read from {@code resources} instead. */
     static DictionaryStore forWorldRestoringBundled(Path worldRoot, ClassLoader resources, Consumer<String> notices) {
-        return new DictionaryStore(worldRoot.resolve("strata").resolve("dicts"), resources,
-                java.util.Objects.requireNonNull(notices, "notices"));
+        return new DictionaryStore(worldRoot, resources, Objects.requireNonNull(notices, "notices"), true);
     }
 
     /**
@@ -115,14 +147,15 @@ public final class DictionaryStore implements DictionaryResolver {
      * the world has never seen is not copied into the world by this method (see {@link #defaultFor}).
      *
      * @return the dictionary, or empty if there is no file for the id anywhere
-     * @throws UncheckedIOException if a file for the id exists but cannot be read, is not a usable zstd dictionary, or
-     *     holds a dictionary with another id than its name says; the cause is the {@link IOException} (a
-     *     {@link StrataFormatException} for damage). It is never reported as empty.
+     * @throws UncheckedIOException if a file for the id exists but cannot be read, is not a usable zstd dictionary,
+     *     has not the recorded content, or holds a dictionary with another id than its name says (and no bundled copy
+     *     can stand in); the cause is the {@link IOException} (a {@link StrataFormatException} for damage). It is never
+     *     reported as empty.
      */
     @Override
     public Optional<ZstdDictionary> resolve(int dictId) {
         try {
-            return Optional.ofNullable(lookup(dictId));
+            return Optional.ofNullable(lookup(dictId, false));
         } catch (IOException e) {
             throw new UncheckedIOException(
                     "Cannot load zstd dictionary 0x" + hex(dictId) + ": " + e.getMessage(), e);
@@ -142,12 +175,13 @@ public final class DictionaryStore implements DictionaryResolver {
      * @throws IOException if a file cannot be read or written
      */
     public Optional<ZstdDictionary> defaultFor(StorageType t) throws IOException {
-        Integer worldChoice = readDefaults(worldDefaultsFile(), "world " + DEFAULTS_FILE).get(t);
+        String what = "world " + DEFAULTS_FILE + " (" + worldDefaultsFile() + ")";
+        Integer worldChoice = parseDefaults(readProperties(worldDefaultsFile(), what), what).get(t);
         Integer id = worldChoice != null ? worldChoice : readBundledDefaults().get(t);
         if (id == null) {
             return Optional.empty();
         }
-        ZstdDictionary dict = lookup(id);
+        ZstdDictionary dict = lookup(id, true);
         if (dict == null) {
             throw new StrataFormatException("Default zstd dictionary 0x" + hex(id) + " for " + t.dirName()
                     + " is neither in " + dictDir + " nor bundled");
@@ -160,32 +194,40 @@ public final class DictionaryStore implements DictionaryResolver {
      * Stores a dictionary in the world (for example one just trained from this world's data) and optionally makes it
      * the default for {@code t}. Installing a dictionary that the world already holds, byte for byte, is a no-op.
      *
-     * @throws StrataFormatException if the world holds a file of the same name with different bytes (never
+     * @throws StrataFormatException if the world holds a dictionary with the same id and different bytes (never
      *     overwritten, chunks may refer to it), or {@code default.properties} is malformed (never rewritten)
      * @throws IOException if a file cannot be read or written
      */
     public void install(StorageType t, ZstdDictionary d, boolean makeDefault) throws IOException {
         synchronized (WRITE_LOCK) {
             // Read (and so validate) default.properties first: a malformed one stops the install before any write.
-            Map<StorageType, Integer> defaults =
-                    makeDefault ? readDefaults(worldDefaultsFile(), "world " + DEFAULTS_FILE) : null;
+            Properties defaults = null;
+            if (makeDefault) {
+                String what = "world " + DEFAULTS_FILE + " (" + worldDefaultsFile() + ")";
+                defaults = readProperties(worldDefaultsFile(), what);
+                parseDefaults(defaults, what);
+            }
             ensureInWorld(t, d);
             cache.put(d.id(), d); // the world's copy is the dictionary for this id from now on
             if (defaults != null) {
-                defaults.put(t, d.id());
-                writeDefaults(defaults);
+                defaults.setProperty(t.dirName(), hex(d.id())); // keys that are unknown here are kept
+                writeAtomically(worldDefaultsFile(), textOf(defaults));
             }
         }
     }
 
     // ---- lookup ------------------------------------------------------------------------------------------------
 
-    private @Nullable ZstdDictionary lookup(int id) throws IOException {
+    /**
+     * @param asDefault the caller puts the dictionary into the world, so that the world has no copy yet (as every new
+     *     world) is nothing to report
+     */
+    private @Nullable ZstdDictionary lookup(int id, boolean asDefault) throws IOException {
         ZstdDictionary cached = cache.get(id);
         if (cached != null) {
             return cached;
         }
-        ZstdDictionary loaded = load(id);
+        ZstdDictionary loaded = load(id, asDefault);
         if (loaded == null) {
             return null;
         }
@@ -193,14 +235,19 @@ public final class DictionaryStore implements DictionaryResolver {
         return raced != null ? raced : loaded;
     }
 
+    /** A dictionary that comes with Strata. */
+    private record Bundled(StorageType type, byte[] bytes) {}
+
+    /** A world copy that cannot be used, and why. */
+    private record Damaged(Path file, byte[] bytes, @Nullable String recordedHash, StrataFormatException why) {}
+
     /**
      * World folder first, then bundled; within each, the file name does not say which type uses the dictionary. A world
-     * copy that is damaged gives way to an intact bundled copy of the same id (R25); without one, the damage is thrown.
+     * copy that is damaged gives way to an intact bundled copy of the same id (R25), which must have the recorded hash
+     * (R32); without one, the damage is thrown.
      */
-    private @Nullable ZstdDictionary load(int id) throws IOException {
-        StrataFormatException worldDamage = null;
-        Path damagedFile = null;
-        byte[] damagedBytes = null;
+    private @Nullable ZstdDictionary load(int id, boolean asDefault) throws IOException {
+        Damaged damaged = null;
         for (StorageType type : StorageType.values()) {
             Path file = dictDir.resolve(fileName(type, id));
             byte[] bytes;
@@ -209,86 +256,150 @@ public final class DictionaryStore implements DictionaryResolver {
             } catch (NoSuchFileException absent) {
                 continue;
             }
+            String recorded = readHash(file);
             try {
-                return parse(bytes, id, file.toString());
-            } catch (StrataFormatException damaged) {
-                worldDamage = damaged;
-                damagedFile = file;
-                damagedBytes = bytes;
-                break;
-            }
-        }
-        for (StorageType type : StorageType.values()) {
-            String resource = RESOURCE_DIR + fileName(type, id);
-            byte[] bytes = readResource(resource);
-            if (bytes == null) {
-                continue;
-            }
-            ZstdDictionary bundled;
-            try {
-                bundled = parse(bytes, id, "bundled " + resource);
+                return loadWorldCopy(id, file, bytes, recorded);
             } catch (StrataFormatException e) {
-                if (worldDamage != null) {
-                    e.addSuppressed(worldDamage);
+                if (damaged == null) {
+                    damaged = new Damaged(file, bytes, recorded, e);
+                } else {
+                    damaged.why().addSuppressed(e);
                 }
-                throw e;
             }
-            restoreInWorld(type, bundled, damagedFile, damagedBytes, worldDamage);
-            return bundled;
         }
-        if (worldDamage != null) {
-            throw worldDamage;
+        Bundled bundled = bundled(id);
+        if (bundled == null || damaged != null && damaged.recordedHash() != null
+                && !damaged.recordedHash().equals(sha256(bundled.bytes()))) {
+            if (damaged != null) {
+                throw damaged.why();
+            }
+            return null;
+        }
+        ZstdDictionary dict;
+        try {
+            dict = parse(bundled.bytes(), id, "bundled " + RESOURCE_DIR + fileName(bundled.type(), id));
+        } catch (StrataFormatException e) {
+            if (damaged != null) {
+                e.addSuppressed(damaged.why());
+            }
+            throw e;
+        }
+        if (damaged != null || !asDefault) {
+            reportStandIn(bundled.type(), dict, damaged);
+        }
+        return dict;
+    }
+
+    /** The world's dictionary, if its content is the recorded one, or without a usable record the bundled one. */
+    private ZstdDictionary loadWorldCopy(int id, Path file, byte[] bytes, @Nullable String recorded)
+            throws StrataFormatException {
+        ZstdDictionary dict = parse(bytes, id, file.toString());
+        String actual = sha256(bytes);
+        if (actual.equals(recorded)) {
+            return dict;
+        }
+        Bundled bundled;
+        try {
+            bundled = bundled(id);
+        } catch (IOException e) { // the jar was replaced under a running server, for example
+            bundled = null;
+        }
+        boolean isBundled = bundled != null && Arrays.equals(bundled.bytes(), bytes);
+        if (!isBundled && (recorded != null || bundled != null)) {
+            throw new StrataFormatException("Damaged zstd dictionary file " + file + ": its content (SHA-256 " + actual
+                    + ") is not " + (recorded != null
+                            ? "the one recorded in " + hashFile(file).getFileName() + " (SHA-256 " + recorded + ")"
+                            : "that of the dictionary with this id that is bundled with Strata (SHA-256 "
+                                    + sha256(bundled.bytes()) + ")"));
+        }
+        recordHash(file, actual, recorded);
+        return dict;
+    }
+
+    private @Nullable Bundled bundled(int id) throws IOException {
+        for (StorageType type : StorageType.values()) {
+            byte[] bytes = readResource(RESOURCE_DIR + fileName(type, id));
+            if (bytes != null) {
+                return new Bundled(type, bytes);
+            }
         }
         return null;
     }
 
-    /**
-     * A store that restores (see {@link #forWorldRestoringBundled}) writes a bundled dictionary that had to be used
-     * into the world: in place of a damaged copy (renamed aside, unless it changed meanwhile), or where the world has
-     * none. Never throws: a failure is a notice, the bundled copy is still used.
-     */
-    private void restoreInWorld(StorageType type, ZstdDictionary bundled, @Nullable Path damagedFile,
-            byte @Nullable [] damagedBytes, @Nullable StrataFormatException damage) {
-        Consumer<String> notices = restoreNotices;
-        if (notices == null) {
+    /** A store that restores writes the hash of an intact dictionary that has none, or a wrong one. Never throws. */
+    private void recordHash(Path file, String hash, @Nullable String wrong) {
+        Consumer<String> log = notices;
+        if (log == null || !restoring) {
             return;
         }
-        String name = fileName(type, bundled.id());
-        Path target = dictDir.resolve(name);
+        String what = wrong == null ? "had no readable SHA-256 next to it" : "had a wrong SHA-256 next to it, although"
+                + " its content is that of the dictionary bundled with Strata";
+        try {
+            synchronized (WRITE_LOCK) {
+                writeHash(file, hash);
+            }
+            log.accept("Zstd dictionary file " + file + " " + what + "; it was written to "
+                    + hashFile(file).getFileName());
+        } catch (IOException | RuntimeException e) {
+            log.accept("Zstd dictionary file " + file + " " + what + ", and it could not be written ("
+                    + e.getMessage() + ")");
+        }
+    }
+
+    /**
+     * Reports that a bundled dictionary stands in for the world's. A store that restores (see
+     * {@link #forWorldRestoringBundled}) first writes it into the world: in place of a damaged copy (renamed aside,
+     * unless it changed meanwhile), or where the world has none. Never throws: a failure is a notice, the bundled copy
+     * is still used.
+     */
+    private void reportStandIn(StorageType type, ZstdDictionary bundled, @Nullable Damaged damaged) {
+        Consumer<String> log = notices;
+        if (log == null) {
+            return;
+        }
+        Path target = dictDir.resolve(fileName(type, bundled.id()));
+        String problem = damaged == null
+                ? "Zstd dictionary 0x" + hex(bundled.id()) + ", which chunks of this world use, is missing from "
+                        + dictDir
+                : "Zstd dictionary file " + damaged.file() + " is damaged (" + damaged.why().getMessage() + ")";
+        if (!restoring) {
+            log.accept(problem + "; chunks are decoded with the copy of dictionary 0x" + hex(bundled.id())
+                    + " bundled with Strata, but the world is not self-contained without its own");
+            return;
+        }
         try {
             Path aside = null;
             boolean written;
             synchronized (WRITE_LOCK) {
-                if (damagedFile != null) {
-                    byte[] now;
-                    try {
-                        now = Files.readAllBytes(damagedFile);
-                    } catch (NoSuchFileException gone) {
-                        now = null;
-                    }
-                    if (now != null && Arrays.equals(now, damagedBytes)) {
-                        aside = asideName(damagedFile);
-                        Files.move(damagedFile, aside, ATOMIC_MOVE);
-                        syncDirectory(damagedFile);
-                    }
+                if (damaged != null) {
+                    aside = putAside(damaged);
                 }
                 written = ensureInWorld(type, bundled);
             }
-            if (damagedFile != null) {
-                notices.accept("Zstd dictionary file " + damagedFile + " is damaged ("
-                        + (damage == null ? "unreadable" : damage.getMessage()) + "); chunks are decoded with the"
-                        + " intact copy of dictionary 0x" + hex(bundled.id()) + " bundled with Strata, which was"
-                        + " written back to " + target + (aside == null ? "" : " (the damaged file was kept as "
-                        + aside.getFileName() + ")"));
-            } else if (written) {
-                notices.accept("Zstd dictionary 0x" + hex(bundled.id()) + ", which chunks of this world use, was"
-                        + " missing from " + dictDir + "; the copy bundled with Strata was written there");
+            if (damaged != null || written) {
+                log.accept(problem + "; the copy bundled with Strata was written to " + target
+                        + (aside == null ? "" : " (the damaged file was kept as " + aside.getFileName() + ")"));
             }
         } catch (IOException | RuntimeException e) {
-            notices.accept("Could not write the bundled copy of zstd dictionary 0x" + hex(bundled.id()) + " to "
-                    + target + " (" + e.getMessage() + "); chunks are still decoded with the bundled copy, but the"
-                    + " world is not self-contained until it is there");
+            log.accept(problem + ", and the copy bundled with Strata could not be written to " + target + " ("
+                    + e.getMessage() + "); chunks are still decoded with the bundled copy, but the world is not"
+                    + " self-contained until it is there");
         }
+    }
+
+    /** Renames a damaged file, unless it is gone or has changed since it was read; null if nothing was renamed. */
+    private static @Nullable Path putAside(Damaged damaged) throws IOException {
+        try {
+            if (!Arrays.equals(Files.readAllBytes(damaged.file()), damaged.bytes())) {
+                return null;
+            }
+        } catch (NoSuchFileException gone) {
+            return null;
+        }
+        Path aside = asideName(damaged.file());
+        Files.move(damaged.file(), aside, ATOMIC_MOVE);
+        FolderSync.forceEntryOf(aside);
+        return aside;
     }
 
     /** {@code <file>.damaged}, or {@code <file>.damaged-2} and so on if that name is taken. */
@@ -332,28 +443,32 @@ public final class DictionaryStore implements DictionaryResolver {
     private Map<StorageType, Integer> readBundledDefaults() throws IOException {
         String name = RESOURCE_DIR + INDEX_FILE;
         byte[] bytes = readResource(name);
-        return bytes == null ? new EnumMap<>(StorageType.class) : parseDefaults(bytes, "bundled " + INDEX_FILE);
+        String what = "bundled " + INDEX_FILE;
+        return bytes == null ? new EnumMap<>(StorageType.class) : parseDefaults(parseProperties(bytes, what), what);
     }
 
-    /** The defaults named in a world file; empty if the file does not exist, an error if it is malformed. */
-    private static Map<StorageType, Integer> readDefaults(Path file, String what) throws IOException {
-        byte[] bytes;
+    /** The entries of a properties file; none if it does not exist, an error if it is malformed. */
+    private static Properties readProperties(Path file, String what) throws IOException {
         try {
-            bytes = Files.readAllBytes(file);
+            return parseProperties(Files.readAllBytes(file), what);
         } catch (NoSuchFileException absent) {
-            return new EnumMap<>(StorageType.class);
+            return new Properties();
         }
-        return parseDefaults(bytes, what + " (" + file + ")");
     }
 
-    /** Every storage-type key present must hold a valid id; other keys are ignored. */
-    private static Map<StorageType, Integer> parseDefaults(byte[] bytes, String what) throws StrataFormatException {
+    private static Properties parseProperties(byte[] bytes, String what) throws StrataFormatException {
         Properties properties = new Properties();
         try (InputStream in = new ByteArrayInputStream(bytes)) {
             properties.load(in);
         } catch (IOException | IllegalArgumentException e) {
             throw new StrataFormatException("Unreadable " + what + ": " + e.getMessage(), e);
         }
+        return properties;
+    }
+
+    /** Every storage-type key present must hold a valid id; other keys are ignored. */
+    private static Map<StorageType, Integer> parseDefaults(Properties properties, String what)
+            throws StrataFormatException {
         Map<StorageType, Integer> defaults = new EnumMap<>(StorageType.class);
         for (StorageType type : StorageType.values()) {
             String value = properties.getProperty(type.dirName());
@@ -370,58 +485,110 @@ public final class DictionaryStore implements DictionaryResolver {
         return defaults;
     }
 
-    /**
-     * Rewrites default.properties with the given choices. Called with the write lock held, right after the file was
-     * read, so concurrent installs cannot lose each other's entries. Entries for other keys are not preserved: the
-     * file holds nothing but the three storage types.
-     */
-    private void writeDefaults(Map<StorageType, Integer> defaults) throws IOException {
-        Map<String, String> sorted = new TreeMap<>();
-        defaults.forEach((type, id) -> sorted.put(type.dirName(), hex(id)));
-        StringBuilder text = new StringBuilder();
-        sorted.forEach((key, value) -> text.append(key).append('=').append(value).append('\n'));
-        Files.createDirectories(dictDir);
-        writeAtomically(worldDefaultsFile(), text.toString().getBytes(StandardCharsets.ISO_8859_1));
+    /** The entries as {@link Properties#store} writes them, sorted, without its comment line with the time. */
+    private static byte[] textOf(Properties properties) throws IOException {
+        StringWriter text = new StringWriter();
+        properties.store(text, null);
+        String sorted = text.toString().lines().filter(line -> !line.startsWith("#")).sorted()
+                .collect(Collectors.joining("\n", "", "\n"));
+        return sorted.getBytes(StandardCharsets.ISO_8859_1);
+    }
+
+    // ---- hashes ----------------------------------------------------------------------------------------------------
+
+    private static Path hashFile(Path dictionary) {
+        return dictionary.resolveSibling(dictionary.getFileName() + HASH_SUFFIX);
+    }
+
+    /** The recorded hash of a dictionary file; null if there is none that can be read. */
+    private static @Nullable String readHash(Path dictionary) {
+        try {
+            Matcher line = HASH_LINE.matcher(
+                    new String(Files.readAllBytes(hashFile(dictionary)), StandardCharsets.ISO_8859_1).strip());
+            return line.matches() ? line.group(1) : null;
+        } catch (IOException e) {
+            return null; // then nothing is known about the content; the checksum of every chunk still is
+        }
+    }
+
+    private static void writeHash(Path dictionary, String hash) throws IOException {
+        writeAtomically(hashFile(dictionary),
+                (hash + "  " + dictionary.getFileName() + "\n").getBytes(StandardCharsets.US_ASCII));
+    }
+
+    private static String sha256(byte[] bytes) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("every Java platform has SHA-256", e);
+        }
     }
 
     // ---- writing ---------------------------------------------------------------------------------------------------
 
     /**
-     * Makes sure the world holds {@code dict} as {@code <type>-<id>.zdict}, writing it if it is not there yet.
+     * Makes sure the world holds {@code dict} as {@code <type>-<id>.zdict} with its hash next to it, writing what is
+     * missing. The hash is written first: a crash in between leaves a hash without a dictionary, never the reverse.
      *
-     * @return whether the file was written
+     * @return whether the dictionary was written
+     * @throws StrataFormatException if the world holds another dictionary with this id, for whatever type
      */
     private boolean ensureInWorld(StorageType type, ZstdDictionary dict) throws IOException {
         String name = fileName(type, dict.id());
-        if (confirmedInWorld.contains(name)) {
+        byte[] bytes = dict.bytes();
+        String hash = sha256(bytes);
+        if (confirmedInWorld.contains(name + ' ' + hash)) {
             return false;
         }
         boolean written = false;
         synchronized (WRITE_LOCK) {
             Path target = dictDir.resolve(name);
-            byte[] bytes = dict.bytes();
-            try {
-                byte[] existing = Files.readAllBytes(target);
+            boolean present = false;
+            for (StorageType t : StorageType.values()) {
+                Path file = dictDir.resolve(fileName(t, dict.id()));
+                byte[] existing;
+                try {
+                    existing = Files.readAllBytes(file);
+                } catch (NoSuchFileException absent) {
+                    continue;
+                }
                 if (!Arrays.equals(existing, bytes)) {
-                    throw new StrataFormatException("Refusing to overwrite world dictionary " + target
+                    throw new StrataFormatException("Refusing to overwrite world dictionary " + file
                             + ": it exists with different bytes than dictionary 0x" + hex(dict.id())
                             + " (chunks may refer to it)");
                 }
-            } catch (NoSuchFileException absent) {
-                Files.createDirectories(dictDir);
+                present |= t == type;
+            }
+            if (!hash.equals(readHash(target))) {
+                createDictDir();
+                writeHash(target, hash);
+            }
+            if (!present) {
                 writeAtomically(target, bytes);
                 written = true;
             }
-            confirmedInWorld.add(name);
+            confirmedInWorld.add(name + ' ' + hash);
         }
         return written;
     }
 
-    /** Writes {@code <target>.tmp}, forces it to disk and renames it over {@code target} in one atomic step. */
+    private void createDictDir() throws IOException {
+        if (!Files.isDirectory(dictDir)) {
+            Files.createDirectories(dictDir);
+            FolderSync.forceEntryOf(dictDir);
+            FolderSync.forceEntryOf(dictDir.toAbsolutePath().getParent());
+        }
+    }
+
+    /**
+     * Writes a new temporary file of this call's own next to {@code target}, forces it to disk and renames it over
+     * {@code target} in one atomic step.
+     */
     private static void writeAtomically(Path target, byte[] bytes) throws IOException {
-        Path tmp = target.resolveSibling(target.getFileName() + TMP_SUFFIX);
+        Path tmp = target.resolveSibling(target.getFileName() + "."
+                + Long.toUnsignedString(ThreadLocalRandom.current().nextLong(), 36) + TMP_SUFFIX);
         try {
-            try (FileChannel ch = FileChannel.open(tmp, CREATE, TRUNCATE_EXISTING, WRITE)) {
+            try (FileChannel ch = FileChannel.open(tmp, CREATE_NEW, WRITE)) {
                 ByteBuffer buffer = ByteBuffer.wrap(bytes);
                 while (buffer.hasRemaining()) {
                     ch.write(buffer);
@@ -437,20 +604,7 @@ public final class DictionaryStore implements DictionaryResolver {
             }
             throw t;
         }
-        syncDirectory(target);
-    }
-
-    /** Makes the new directory entry durable. Best effort: some platforms (Windows) cannot open a directory. */
-    private static void syncDirectory(Path file) {
-        Path dir = file.toAbsolutePath().getParent();
-        if (dir == null) {
-            return;
-        }
-        try (FileChannel d = FileChannel.open(dir, READ)) {
-            d.force(true);
-        } catch (IOException | UnsupportedOperationException e) {
-            // Not supported here; the file data itself is already forced.
-        }
+        FolderSync.forceEntryOf(target);
     }
 
     private static String fileName(StorageType type, int id) {

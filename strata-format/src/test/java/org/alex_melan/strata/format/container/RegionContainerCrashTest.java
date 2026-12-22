@@ -602,7 +602,7 @@ class RegionContainerCrashTest {
     }
 
     @Test
-    void aDamagedFileHeaderTreatsTheWholeFileAsCrashDamage(@TempDir Path dir) throws IOException {
+    void aDamagedFileHeaderTreatsWhatFollowsTheLastCheckpointAsCrashDamage(@TempDir Path dir) throws IOException {
         Probe p = probe(dir, false);
         zero(p.file(), p.holeAt(), RECORD_HEADER);
         flipByte(p.file(), 25); // the header's checksum fails: which checkpoint it pointed to is unknown
@@ -792,7 +792,7 @@ class RegionContainerCrashTest {
             region.write(1, 0, filled('b', 100), 1);
 
             assertThat(fs.events()).containsExactly(
-                    "write 0 " + HEADER, "force", // once, at creation: one fsync per new region file
+                    "write 0 " + HEADER, "force", "force folder", // once, at creation of the region file
                     "write " + HEADER + " " + RECORD_HEADER, "write " + (HEADER + RECORD_HEADER) + " 100",
                     "write " + (HEADER + RECORD_HEADER + 100) + " " + RECORD_HEADER,
                     "write " + (HEADER + 2 * RECORD_HEADER + 100) + " 100");
@@ -850,13 +850,14 @@ class RegionContainerCrashTest {
     }
 
     /**
-     * Runs {@code writes} on {@code file} and leaves the file as a crash right after them would: every record written,
-     * but none of what {@code close()} adds (its checkpoint). Without a checkpoint covering them, the records are
-     * judged by the scan rules on the next open.
+     * Runs {@code writes} on {@code file} without sync and leaves the file as a crash right after them would: every
+     * record written, but none of what {@code close()} adds (its checkpoint). Without a checkpoint covering them, the
+     * records are judged by the scan rules on the next open; damage among them may be the crash's, since nothing says
+     * that they were forced ({@link ForcedAppendsTest} has the other case).
      */
     static void writeAndCrash(Path file, IoConsumer<RegionContainer> writes) throws IOException {
         Path image = file.resolveSibling(file.getFileName() + ".crash");
-        try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, NO_SYNC)) {
             writes.accept(region);
             Files.copy(file, image);
         }

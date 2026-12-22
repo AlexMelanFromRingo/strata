@@ -10,8 +10,10 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -117,6 +119,7 @@ class DictionaryStoreTest {
         Files.createDirectories(dictDir(world));
         Path file = dictDir(world).resolve(fileName("region", id));
         Files.write(file, worldBytes);
+        writeHash(file, sha256(worldBytes)); // the world says that these are the bytes its chunks were written with
         DictionaryStore store = DictionaryStore.forWorld(world, TEST_RESOURCES);
 
         assertThat(store.resolve(id).orElseThrow().bytes()).isEqualTo(worldBytes);
@@ -328,6 +331,225 @@ class DictionaryStoreTest {
         assertThat(notices).isEmpty();
     }
 
+    // ---- ruling R32: the content of every world dictionary is known by its hash ------------------------------------
+
+    /** A dictionary that zstd accepts, with the same id, but with other content: one flipped bit in its tail. */
+    private static byte[] damagedInside(byte[] dictionary) throws StrataFormatException {
+        byte[] damaged = dictionary.clone();
+        damaged[damaged.length - 100] ^= 0x10;
+        assertThat(ZstdDictionary.fromBytes(damaged).id()).isEqualTo(ZstdDictionary.fromBytes(dictionary).id());
+        return damaged;
+    }
+
+    @Test
+    void everyDictionaryWrittenIntoTheWorldHasItsHashNextToIt(@TempDir Path world) throws Exception {
+        ZstdDictionary mine = TestDicts.trained(StorageType.POI);
+        DictionaryStore store = DictionaryStore.forWorld(world, TEST_RESOURCES);
+        store.defaultFor(StorageType.CHUNK).orElseThrow();
+        store.install(StorageType.POI, mine, true);
+
+        Path region = dictDir(world).resolve(fileName("region", bundledRegionId()));
+        Path poi = dictDir(world).resolve(fileName("poi", mine.id()));
+        for (Path file : List.of(region, poi)) { // the format of sha256sum, so that "sha256sum -c" checks it
+            assertThat(hashFile(file)).hasContent(sha256(Files.readAllBytes(file)) + "  " + file.getFileName());
+        }
+    }
+
+    @Test
+    void aDictionaryDamagedInsideIsReplacedByTheBundledCopyWithTheRecordedHash(@TempDir Path world) throws Exception {
+        DictionaryStore.forWorld(world, TEST_RESOURCES).defaultFor(StorageType.CHUNK).orElseThrow();
+        int id = bundledRegionId();
+        byte[] bundled = bundledRegionBytes(id);
+        Path file = dictDir(world).resolve(fileName("region", id));
+        byte[] damaged = damagedInside(bundled);
+        Files.write(file, damaged);
+
+        assertThat(DictionaryStore.forWorld(world, TEST_RESOURCES).resolve(id).orElseThrow().bytes())
+                .isEqualTo(bundled);
+        assertThat(file).as("a read-only store changes nothing").hasBinaryContent(damaged);
+
+        List<String> notices = new ArrayList<>();
+        DictionaryStore restoring = DictionaryStore.forWorldRestoringBundled(world, TEST_RESOURCES, notices::add);
+        assertThat(restoring.resolve(id).orElseThrow().bytes()).isEqualTo(bundled);
+        assertThat(file).hasBinaryContent(bundled);
+        assertThat(dictDir(world).resolve(fileName("region", id) + ".damaged")).hasBinaryContent(damaged);
+        assertThat(notices).singleElement().asString().contains(file.toString()).contains("SHA-256");
+    }
+
+    @Test
+    void aDictionaryDamagedInsideThatIsNotBundledIsAMissingDictionary(@TempDir Path world) throws Exception {
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        DictionaryStore.forWorld(world, new FakeResources()).install(StorageType.CHUNK, dict, true);
+        byte[] raw = SampleNbt.chunkLike(5);
+        EncodedChunk encoded = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, dict);
+        Path file = dictDir(world).resolve(fileName("region", dict.id()));
+        Files.write(file, damagedInside(dict.bytes()));
+        DictionaryStore store = DictionaryStore.forWorld(world, new FakeResources());
+
+        assertThatThrownBy(() -> ChunkCodec.decode(encoded, store))
+                .isInstanceOf(MissingDictionaryException.class)
+                .hasMessageContaining(file.toString())
+                .hasMessageContaining("SHA-256");
+        assertThatThrownBy(() -> store.defaultFor(StorageType.CHUNK))
+                .as("nothing may be written with a damaged dictionary either")
+                .isInstanceOf(StrataFormatException.class);
+    }
+
+    @Test
+    void aBundledDictionaryWithAnotherContentThanTheRecordedOneIsNoReplacement(@TempDir Path world) throws Exception {
+        int id = bundledRegionId();
+        byte[] mine = damagedInside(bundledRegionBytes(id)); // the world's own content under a bundled id
+        Files.createDirectories(dictDir(world));
+        Path file = dictDir(world).resolve(fileName("region", id));
+        Files.write(file, magicAndIdThenGarbage(id, 1000));
+        writeHash(file, sha256(mine));
+        List<String> notices = new ArrayList<>();
+        DictionaryStore store = DictionaryStore.forWorldRestoringBundled(world, TEST_RESOURCES, notices::add);
+
+        assertThatThrownBy(() -> store.resolve(id))
+                .isInstanceOf(UncheckedIOException.class).hasCauseInstanceOf(StrataFormatException.class);
+        assertThat(notices).isEmpty();
+        assertThat(file).hasBinaryContent(magicAndIdThenGarbage(id, 1000));
+    }
+
+    @Test
+    void withoutARecordedHashTheBundledCopyDecidesWhatIsDamaged(@TempDir Path world) throws Exception {
+        // the id is derived from the content when a dictionary is trained: one id with two contents means damage
+        int id = bundledRegionId();
+        byte[] bundled = bundledRegionBytes(id);
+        Files.createDirectories(dictDir(world));
+        Path file = dictDir(world).resolve(fileName("region", id));
+        Files.write(file, damagedInside(bundled));
+
+        for (String hash : new String[] {null, "", "not a hash", "12ab  " + file.getFileName()}) {
+            if (hash != null) {
+                Files.writeString(hashFile(file), hash);
+            }
+            assertThat(DictionaryStore.forWorld(world, TEST_RESOURCES).resolve(id).orElseThrow().bytes())
+                    .as("hash file: %s", hash).isEqualTo(bundled);
+        }
+    }
+
+    @Test
+    void aMissingOrWrongHashOfAnIntactDictionaryIsRecordedAgain(@TempDir Path world) throws Exception {
+        ZstdDictionary mine = TestDicts.trained(StorageType.POI);
+        int id = bundledRegionId();
+        DictionaryStore writer = DictionaryStore.forWorld(world, TEST_RESOURCES);
+        writer.defaultFor(StorageType.CHUNK).orElseThrow();
+        writer.install(StorageType.POI, mine, false);
+        Path region = dictDir(world).resolve(fileName("region", id));
+        Path poi = dictDir(world).resolve(fileName("poi", mine.id()));
+        writeHash(region, "0".repeat(64)); // wrong, but the dictionary is the bundled one, byte for byte
+        Files.delete(hashFile(poi));
+
+        DictionaryStore readOnly = DictionaryStore.forWorld(world, TEST_RESOURCES);
+        assertThat(readOnly.resolve(id)).isPresent();
+        assertThat(readOnly.resolve(mine.id())).isPresent();
+        assertThat(hashFile(poi)).as("a read-only store changes nothing").doesNotExist();
+
+        List<String> notices = new ArrayList<>();
+        DictionaryStore store = DictionaryStore.forWorldRestoringBundled(world, TEST_RESOURCES, notices::add);
+        assertThat(store.resolve(id)).isPresent();
+        assertThat(store.resolve(mine.id())).isPresent();
+
+        for (Path file : List.of(region, poi)) {
+            assertThat(hashFile(file)).hasContent(sha256(Files.readAllBytes(file)) + "  " + file.getFileName());
+        }
+        assertThat(notices).hasSize(2).allSatisfy(n -> assertThat(n).contains("SHA-256"));
+    }
+
+    /** What {@code strata-cli verify} needs: a world that depends on the jar is not self-contained. */
+    /** Every new world starts without a dictionary: that is no loss to warn about. */
+    @Test
+    void theFirstDefaultDictionaryOfAWorldIsNotReportedAsMissing(@TempDir Path dir) throws Exception {
+        for (boolean restoring : new boolean[] {false, true}) {
+            Path world = dir.resolve("restoring-" + restoring);
+            List<String> notices = new ArrayList<>();
+            DictionaryStore store = restoring
+                    ? DictionaryStore.forWorldRestoringBundled(world, TEST_RESOURCES, notices::add)
+                    : DictionaryStore.forWorldReporting(world, TEST_RESOURCES, notices::add);
+
+            ZstdDictionary dictionary = store.defaultFor(StorageType.CHUNK).orElseThrow();
+
+            assertThat(notices).isEmpty();
+            assertThat(DictionaryStore.forWorld(world, new FakeResources()).resolve(dictionary.id())).isPresent();
+        }
+    }
+
+    @Test
+    void aReportingStoreSaysThatItUsesABundledDictionaryAndChangesNothing(@TempDir Path world) throws Exception {
+        List<String> notices = new ArrayList<>();
+        DictionaryStore store = DictionaryStore.forWorldReporting(world, TEST_RESOURCES, notices::add);
+
+        assertThat(store.resolve(bundledRegionId())).isPresent();
+        assertThat(store.resolve(bundledRegionId())).isPresent();
+
+        assertThat(notices).singleElement().asString()
+                .contains("%08x".formatted(bundledRegionId())).contains("missing");
+        assertThat(dictDir(world)).doesNotExist();
+    }
+
+    @Test
+    void anotherDictionaryWithAKnownIdIsRefusedInEveryOrder(@TempDir Path world) throws Exception {
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        ZstdDictionary other = ZstdDictionary.fromBytes(damagedInside(dict.bytes()));
+        DictionaryStore store = DictionaryStore.forWorld(world, new FakeResources());
+        store.install(StorageType.CHUNK, dict, false);
+
+        for (StorageType type : List.of(StorageType.CHUNK, StorageType.POI)) { // chunks name the id, not the file
+            assertThatThrownBy(() -> store.install(type, other, true))
+                    .as("%s", type)
+                    .isInstanceOf(StrataFormatException.class)
+                    .hasMessageContaining(fileName("region", dict.id()));
+        }
+
+        assertThat(store.resolve(dict.id()).orElseThrow().bytes()).isEqualTo(dict.bytes());
+        assertThat(dictFiles(world)).containsExactly(fileName("region", dict.id()));
+        store.install(StorageType.POI, dict, true); // the same dictionary for another type is no problem
+        assertThat(defaults(world)).containsOnlyKeys("poi");
+    }
+
+    // ---- files that other processes and people leave behind -------------------------------------------------------
+
+    @Test
+    void temporaryFilesOfAnotherWriterAreNeitherReadNorTouched(@TempDir Path world) throws Exception {
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        Files.createDirectories(dictDir(world));
+        String stale = fileName("region", dict.id()) + ".tmp";
+        Files.writeString(dictDir(world).resolve(stale), "half a dictionary");
+        Files.writeString(dictDir(world).resolve("default.properties.tmp"), "region=zzzz");
+        DictionaryStore store = DictionaryStore.forWorld(world, new FakeResources());
+        assertThat(store.resolve(dict.id())).isEmpty();
+
+        store.install(StorageType.CHUNK, dict, true);
+
+        assertThat(dictDir(world).resolve(stale)).hasContent("half a dictionary");
+        assertThat(dictDir(world).resolve("default.properties.tmp")).hasContent("region=zzzz");
+        assertThat(dictFiles(world)).hasSize(4);
+        assertThat(DictionaryStore.forWorld(world, new FakeResources()).defaultFor(StorageType.CHUNK)).isPresent();
+    }
+
+    @Test
+    void unknownKeysOfTheDefaultsSurviveAnInstall(@TempDir Path world) throws Exception {
+        writeDefaults(world, "# a comment\nfuture-storage=1234abcd\nodd\\ key=with \\u00e9\n");
+        ZstdDictionary poi = TestDicts.trained(StorageType.POI);
+
+        DictionaryStore.forWorld(world, new FakeResources()).install(StorageType.POI, poi, true);
+
+        assertThat(defaults(world)).containsOnly(Map.entry("future-storage", "1234abcd"),
+                Map.entry("odd key", "with \u00e9"), Map.entry("poi", "%08x".formatted(poi.id())));
+    }
+
+    @Test
+    void anIndexOfNothingButCommentsNamesNoDefault(@TempDir Path world) throws Exception {
+        FakeResources bundled = new FakeResources().with("index.properties", "# nothing is bundled yet\n\n! or here\n");
+        writeDefaults(world, "#region=0000abcd\n");
+
+        for (StorageType type : StorageType.values()) {
+            assertThat(DictionaryStore.forWorld(world, bundled).defaultFor(type)).isEmpty();
+        }
+    }
+
     @Test
     void emptyWorldDictionaryFileIsReportedNotMissing(@TempDir Path world) throws Exception {
         Files.createDirectories(dictDir(world));
@@ -464,7 +686,7 @@ class DictionaryStoreTest {
                 .hasMessageContaining(Integer.toHexString(dict.id()));
     }
 
-    // ---- threads -----------------------------------------------------------------------------------------------------
+    // ---- threads ---------------------------------------------------------------------------------------------------
 
     @Test
     void resolveCachesAndSharesOneInstancePerId(@TempDir Path world) throws Exception {
@@ -508,7 +730,7 @@ class DictionaryStoreTest {
         }
     }
 
-    // ---- helpers -----------------------------------------------------------------------------------------------------
+    // ---- helpers ---------------------------------------------------------------------------------------------------
 
     private static Path dictDir(Path world) {
         return world.resolve("strata").resolve("dicts");
@@ -518,11 +740,23 @@ class DictionaryStoreTest {
         return "%s-%08x.zdict".formatted(dirName, id);
     }
 
-    /** Names of the files in the world's dictionary folder. */
+    /** Names of the files in the world's dictionary folder, without the hash files next to the dictionaries. */
     private static List<String> dictFiles(Path world) throws IOException {
         try (Stream<Path> files = Files.list(dictDir(world))) {
-            return files.map(p -> p.getFileName().toString()).sorted().toList();
+            return files.map(p -> p.getFileName().toString()).filter(n -> !n.endsWith(".sha256")).sorted().toList();
         }
+    }
+
+    private static Path hashFile(Path dictionary) {
+        return dictionary.resolveSibling(dictionary.getFileName() + ".sha256");
+    }
+
+    private static void writeHash(Path dictionary, String hash) throws IOException {
+        Files.writeString(hashFile(dictionary), hash + "  " + dictionary.getFileName() + "\n");
+    }
+
+    private static String sha256(byte[] bytes) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
     }
 
     /** The world's {@code default.properties} as a map. */
