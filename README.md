@@ -60,7 +60,10 @@ Strata — плагин для Paper, который хранит миры Minec
 удаляется. Перевести мир целиком сразу можно офлайн: `strata-cli convert` (см. [CLI](#cli-strata-cli)).
 
 Сборка из исходников: `./gradlew build` → `strata-plugin/build/libs/strata-0.1.0-SNAPSHOT.jar` (плагин) и
-`strata-cli/build/libs/strata-cli-0.1.0-SNAPSHOT.jar` (CLI).
+`strata-cli/build/libs/strata-cli-0.1.0-SNAPSHOT.jar` (CLI). Gradle сверяет каждый скачанный файл (плагины сборки,
+Paper, библиотеки) с SHA-256 из `gradle/verification-metadata.xml` и без совпадения не собирает. После смены версии
+зависимости допишите новые суммы и проверьте их в diff: `./gradlew --write-verification-metadata sha256 build -x test`
+с пустым `GRADLE_USER_HOME` (файлы, которые уже лежат в кэше Gradle, он дописывает не все).
 
 ## Режимы
 

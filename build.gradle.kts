@@ -52,6 +52,8 @@ subprojects {
         }
         // zstd-jni loads its native library via System.loadLibrary
         jvmArgs("--enable-native-access=ALL-UNNAMED")
+        // AssertJ brings Byte Buddy, which uses sun.misc.Unsafe; JDK 24+ warns about that on every run
+        jvmArgs("--sun-misc-unsafe-memory-access=allow")
 
         // Opt-in integration tests that read a real world: -Dstrata.it.world=<world directory> on the Gradle
         // command line. Without it (or empty) they are disabled. The world is not a task input, so such a run is
