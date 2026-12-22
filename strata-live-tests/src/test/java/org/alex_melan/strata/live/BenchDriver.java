@@ -291,7 +291,7 @@ public final class BenchDriver {
                 server.jvmArgs(extraJvmArgs.split("\\s+"));
             }
             // Paper as shipped: without -DPaper.enable-sync-chunk-writes=true it ignores sync-chunk-writes, so
-            // neither Paper nor Strata forces each write to disk (README, "sync-chunk-writes")
+            // neither Paper nor Strata forces each write to disk (docs/guide.md, "Power loss")
             server.paperSyncChunkWrites(false).start(true);
             server.awaitStarted(START);
             PaperServer.sleep(5_000); // let the startup settle
