@@ -205,6 +205,60 @@ class StrataBootstrapTest {
         }
     }
 
+    // ---- ruling R18: a world another server holds -----------------------------------------------------------------
+
+    @Test
+    void aWorldAnotherServerHoldsIsLeftExactlyAsItIs(@TempDir Path scratch) throws Exception {
+        Path lockFile = Files.write(world.resolve("session.lock"), new byte[3]);
+        byte[] levelDat = Files.readAllBytes(world.resolve("level.dat"));
+        byte[] record = Files.readAllBytes(world.resolve("strata/guard.properties"));
+
+        StrataBootstrap.Handover handover;
+        try (OtherProcessLock running = OtherProcessLock.hold(lockFile, scratch)) {
+            handover = bootstrap(TESTED_BUILD, "nogui");
+        }
+
+        // neither disarmed nor rewritten: a stale copy must never replace the running server's level.dat
+        assertThat(world.resolve("level.dat")).hasBinaryContent(levelDat);
+        assertThat(world.resolve("strata/guard.properties")).hasBinaryContent(record);
+        assertThat(handover.disarmedRoot()).isNull();
+        assertThat(hooks).isEmpty();
+        assertThat(log.warnings()).anySatisfy(m -> assertThat(m).contains("in use by another process"));
+        assertThat(log.severe()).isEmpty(); // Paper refuses on its own lock, and says so
+    }
+
+    @Test
+    void aLockHeldInThisJvmCountsAsInUseToo() throws IOException {
+        Path lockFile = Files.write(world.resolve("session.lock"), new byte[3]);
+        byte[] levelDat = Files.readAllBytes(world.resolve("level.dat"));
+        try (java.nio.channels.FileChannel holder = java.nio.channels.FileChannel.open(lockFile,
+                java.nio.file.StandardOpenOption.WRITE);
+                java.nio.channels.FileLock held = holder.lock()) {
+
+            StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD, "nogui");
+
+            assertThat(handover.disarmedRoot()).isNull();
+            assertThat(held.isValid()).isTrue();
+        }
+        assertThat(world.resolve("level.dat")).hasBinaryContent(levelDat);
+        assertThat(log.warnings()).anySatisfy(m -> assertThat(m).contains("in use"));
+    }
+
+    @Test
+    void aFreeSessionLockIsReleasedBeforePaperTakesIt() throws IOException {
+        Path lockFile = Files.write(world.resolve("session.lock"), new byte[3]); // left by the last run
+
+        StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD, "nogui");
+
+        assertThat(handover.disarmedRoot()).isNotNull();
+        assertThat(WorldGuard.isArmed(world)).isFalse();
+        try (java.nio.channels.FileChannel paper = java.nio.channels.FileChannel.open(lockFile,
+                java.nio.file.StandardOpenOption.WRITE);
+                java.nio.channels.FileLock taken = paper.tryLock()) {
+            assertThat(taken).as("Paper's DirectoryLock.create gets the lock").isNotNull();
+        }
+    }
+
     @Test
     void aMissingRecordOfTheOriginalKeepsTheGuard() throws IOException {
         Files.delete(world.resolve("strata/guard.properties"));

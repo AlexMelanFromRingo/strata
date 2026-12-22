@@ -791,9 +791,17 @@ class LiveScenariosTest {
     }
 
     /**
-     * L11 (the bootstrap-only path): the bootstrapper lifts the guard, then Paper gives up before any plugin is enabled
-     * (another process holds the world's {@code session.lock}). The exit hook, running after Paper closed the plugin
-     * class loaders, must arm the world again, at once (no server was created), without a class loading failure.
+     * L11 (the bootstrap-only path) and ruling R18.
+     *
+     * <ol>
+     *   <li>R18: another process holds the world's {@code session.lock} (here the test itself). The bootstrapper must
+     *       leave {@code level.dat} exactly as it is (sha256), warn that the world is in use, and let Paper refuse on
+     *       its own lock.
+     *   <li>L11: the bootstrapper lifts the guard, then Paper gives up before it takes {@code session.lock} and before
+     *       any plugin is enabled (the EULA is not accepted). The exit hook, running after Paper closed the plugin
+     *       class loaders, must arm the world again, at once (no server was created), without a class loading
+     *       failure.
+     * </ol>
      */
     @Order(12)
     @ParameterizedTest(name = "{0}")
@@ -802,28 +810,89 @@ class LiveScenariosTest {
         try (PaperServer server = fromSnapshot(paper, "exit-hook", AFTER_PREGEN)) {
             Path world = server.world();
             Map<String, String> hashes = Live.strataHashes(world);
+            String levelDat = PaperServer.sha256(world.resolve("level.dat"));
             try (java.nio.channels.FileChannel lock = java.nio.channels.FileChannel.open(world.resolve("session.lock"),
                     java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE);
                     java.nio.channels.FileLock held = lock.lock()) {
                 server.start(true);
-                long t0 = System.nanoTime();
                 int code = server.awaitExit(EXIT);
-                double seconds = (System.nanoTime() - t0) / 1e9;
                 List<String> lines = server.lines();
-                Live.note(paper.version(), "exitHook", "session.lock held elsewhere: exit " + code + " after "
-                        + String.format(Locale.ROOT, "%.1f s", seconds) + "; "
-                        + Live.first(lines, LIFTED.pattern()).map(l -> "bootstrap lifted the guard")
-                        .orElse("not lifted")
-                        + "; " + Live.first(lines, "(?i)lock").orElse("(no lock line)"));
-                assertThat(Live.grep(lines, LIFTED.pattern())).hasSize(1);
+                Live.note(paper.version(), "exitHook", "R18, session.lock held by another process: exit " + code
+                        + "; " + Live.first(lines, "in use by another process").orElse("(no in-use warning)") + "; "
+                        + Live.first(lines, "(?i)already locked").orElse("(no Paper lock line)"));
+                assertThat(Live.grep(lines, "in use by another process")).hasSize(1);
+                assertThat(Live.grep(lines, LIFTED.pattern())).isEmpty();
                 assertThat(Live.grep(lines, PaperServer.DONE.pattern())).isEmpty();
                 assertThat(Live.grep(lines, "Enabling Strata")).isEmpty();
-                assertThat(Live.grep(lines, "Strata waited|did not see the server stop")).isEmpty();
             }
+            assertThat(PaperServer.sha256(world.resolve("level.dat"))).as("level.dat untouched").isEqualTo(levelDat);
+            assertThat(WorldGuard.isArmed(world)).isTrue();
+
+            Files.writeString(server.dir().resolve("eula.txt"), "eula=false\n"); // Paper returns before the lock
+            server.start(true);
+            long t0 = System.nanoTime();
+            int code = server.awaitExit(EXIT);
+            double seconds = (System.nanoTime() - t0) / 1e9;
+            List<String> lines = server.lines();
+            Live.note(paper.version(), "exitHook", "EULA not accepted: exit " + code + " after "
+                    + String.format(Locale.ROOT, "%.1f s", seconds) + "; "
+                    + Live.first(lines, LIFTED.pattern()).map(l -> "bootstrap lifted the guard").orElse("not lifted")
+                    + "; " + Live.first(lines, "(?i)EULA").orElse("(no EULA line)"));
+            assertThat(Live.grep(lines, LIFTED.pattern())).hasSize(1);
+            assertThat(Live.grep(lines, PaperServer.DONE.pattern())).isEmpty();
+            assertThat(Live.grep(lines, "Enabling Strata")).isEmpty();
+            assertThat(Live.grep(lines, "Strata waited|did not see the server stop")).isEmpty();
             assertThat(WorldGuard.isArmed(world)).as("armed by the exit hook").isTrue();
             assertThat(Live.strataHashes(world)).isEqualTo(hashes);
             assertThat(Live.anvilFiles(world)).isEmpty();
             assertNoForbiddenLines(server, List.of());
+        }
+    }
+
+    /**
+     * Ruling R18 with two real servers: server A runs the world; server B is started on the same world folder
+     * ({@code --universe} pointing at A's folder). B's bootstrapper must leave the world exactly as it is (it is A's),
+     * B must not start, and A's {@code level.dat} must stay armed and byte for byte the same.
+     */
+    @Order(12)
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("versions")
+    void aSecondServerLeavesAHeldWorldAlone(Paper paper) throws Exception {
+        String scenario = "secondServer";
+        try (PaperServer a = fromSnapshot(paper, "two-servers-a", AFTER_PREGEN);
+                PaperServer b = paper.prepare(Live.fresh(paper.root().resolve("two-servers-b")))) {
+            Path world = a.world();
+            a.start(true);
+            a.awaitStarted(START);
+            awaitArmed(world, Duration.ofSeconds(10));
+            String levelDat = PaperServer.sha256(world.resolve("level.dat"));
+            String levelDatOld = PaperServer.sha256(world.resolve("level.dat_old"));
+            String record = PaperServer.sha256(world.resolve("strata/guard.properties"));
+            Map<String, String> hashes = Live.strataHashes(world);
+
+            b.serverArgs("nogui", "--universe", a.dir().toString());
+            b.start(true);
+            int code = b.awaitExit(EXIT);
+            List<String> lines = b.lines();
+            Live.note(paper.version(), scenario, "server B on A's world: exit " + code + "; "
+                    + Live.first(lines, "in use by another process").orElse("(no in-use warning)") + "; "
+                    + Live.first(lines, "(?i)already locked").orElse("(no Paper lock line)"));
+            assertThat(Live.grep(lines, "in use by another process")).hasSize(1);
+            assertThat(Live.grep(lines, LIFTED.pattern())).isEmpty();
+            assertThat(Live.grep(lines, PaperServer.DONE.pattern())).isEmpty();
+            assertThat(Live.grep(lines, "Enabling Strata")).isEmpty();
+
+            assertThat(PaperServer.sha256(world.resolve("level.dat"))).as("A's level.dat").isEqualTo(levelDat);
+            assertThat(PaperServer.sha256(world.resolve("level.dat_old"))).isEqualTo(levelDatOld);
+            assertThat(PaperServer.sha256(world.resolve("strata/guard.properties"))).isEqualTo(record);
+            assertThat(WorldGuard.isArmed(world)).isTrue();
+            assertThat(a.isRunning()).isTrue();
+
+            assertThat(a.stop()).isZero();
+            assertThat(WorldGuard.isArmed(world)).isTrue();
+            assertThat(Live.strataHashes(world).keySet()).containsAll(hashes.keySet());
+            assertThat(Live.anvilFiles(world)).isEmpty();
+            assertNoForbiddenLines(a, List.of());
         }
     }
 

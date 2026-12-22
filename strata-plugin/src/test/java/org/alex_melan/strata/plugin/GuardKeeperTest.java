@@ -180,6 +180,41 @@ class GuardKeeperTest {
     }
 
     @Test
+    void atExitWithoutAServerAWorldAnotherServerHoldsIsLeftAlone(@TempDir Path scratch) throws Exception {
+        // R18: this JVM never held the world (Paper stopped before taking session.lock), and meanwhile another
+        // server opened it: arming now would replace that server's level.dat with a stale copy
+        serverCreated.set(false);
+        ExitGuard bootstrapOnly = exitGuard(Duration.ofSeconds(30));
+        bootstrapOnly.add(world);
+        Path lockFile = Files.write(world.resolve("session.lock"), new byte[3]);
+        byte[] levelDat = Files.readAllBytes(world.resolve("level.dat"));
+
+        try (OtherProcessLock running = OtherProcessLock.hold(lockFile, scratch)) {
+            bootstrapOnly.run();
+        }
+
+        assertThat(world.resolve("level.dat")).hasBinaryContent(levelDat);
+        assertThat(log.warnings()).anySatisfy(m -> assertThat(m).contains("in use by another process"));
+    }
+
+    @Test
+    void atExitWithoutAServerAWorldWithAFreeLockIsArmedAndTheLockReleased() throws IOException {
+        serverCreated.set(false);
+        ExitGuard bootstrapOnly = exitGuard(Duration.ofSeconds(30));
+        bootstrapOnly.add(world);
+        Path lockFile = Files.write(world.resolve("session.lock"), new byte[3]);
+
+        bootstrapOnly.run();
+
+        assertThat(WorldGuard.isArmed(world)).isTrue();
+        try (java.nio.channels.FileChannel next = java.nio.channels.FileChannel.open(lockFile,
+                java.nio.file.StandardOpenOption.WRITE);
+                java.nio.channels.FileLock taken = next.tryLock()) {
+            assertThat(taken).isNotNull();
+        }
+    }
+
+    @Test
     void atExitTheGuardWaitsForTheServersFinalSave() throws Exception {
         keeper.protect(world);
         keeper.activate();

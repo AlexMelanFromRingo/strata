@@ -39,8 +39,9 @@ import org.jspecify.annotations.Nullable;
  * arms at once. Whatever happened, every world is armed in the end. A {@code kill -9} runs no hook: see
  * {@link GuardKeeper}.
  *
- * <p>It never probes {@code session.lock}: on Linux, closing any channel of that file in the server's JVM would
- * release the server's own lock on it.
+ * <p>When a server was created, it never probes {@code session.lock}: on Linux, closing any channel of that file in the
+ * server's JVM would release the server's own lock on it. When none was created, this JVM may never have held the
+ * world, and a world another server holds by then is left alone ({@link SessionLock}, ruling R18).
  */
 final class ExitGuard {
 
@@ -105,14 +106,39 @@ final class ExitGuard {
 
     /** The hook: waits for the server's last save (bounded), then arms every world. */
     void run() {
+        boolean created;
         try {
-            if (serverCreated.getAsBoolean()) {
+            created = serverCreated.getAsBoolean();
+            if (created) {
                 awaitFinalSave();
             }
         } catch (RuntimeException | LinkageError e) {
             log.warning("Strata could not wait for the server's final save (" + e + "); protecting the worlds now");
+            created = true;
         }
         for (Path root : roots) {
+            if (created) {
+                // This server opened these worlds and held their session.lock: no probe, which on Linux would release
+                // a lock the server may still hold (see SessionLock).
+                GuardKeeper.armSaved(root, log);
+            } else {
+                armUnlessHeldElsewhere(root);
+            }
+        }
+    }
+
+    /**
+     * No server was created, so this JVM may never have held the world (Paper stopped before it took
+     * {@code session.lock}) while another server has opened it since: such a world is left alone (ruling R18). Held
+     * by this JVM (Paper took the lock, then stopped) or free, it is armed while the lock is held.
+     */
+    private void armUnlessHeldElsewhere(Path root) {
+        try (SessionLock lock = SessionLock.probe(root)) {
+            if (lock.state() == SessionLock.State.HELD_ELSEWHERE || lock.state() == SessionLock.State.UNKNOWN) {
+                log.warning("World " + root + " is in use by another process (" + lock.describe() + "); Strata leaves"
+                        + " its level.dat as it is");
+                return;
+            }
             GuardKeeper.armSaved(root, log);
         }
     }

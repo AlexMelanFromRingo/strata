@@ -33,6 +33,8 @@ import org.jspecify.annotations.Nullable;
  *   <tr><th>Situation</th><th>Guard</th></tr>
  *   <tr><td>the command line cannot be read</td><td>left as it is (an armed world is refused)</td></tr>
  *   <tr><td>no {@code level.dat} (a new world)</td><td>nothing to do</td></tr>
+ *   <tr><td>another server holds the world ({@code session.lock}), or the lock cannot be checked</td><td>left exactly
+ *       as it is, warning (R18)</td></tr>
  *   <tr><td>{@code level.dat} cannot be read</td><td>left as it is (Paper reports the damage)</td></tr>
  *   <tr><td>not armed</td><td>nothing to do</td></tr>
  *   <tr><td>armed, but no Strata data in the world</td><td>lifted for good (a stale guard)</td></tr>
@@ -48,6 +50,10 @@ import org.jspecify.annotations.Nullable;
  * ({@link GuardKeeper}) once the server has started, and in any case when the JVM exits ({@link ExitGuard}), also when
  * the plugin never ran. The bootstrapper reads {@code config.yml} itself (the plugin is not loaded yet). Whether a
  * folder holds Strata data is never answered "no" because of an error: only a missing folder holds none.
+ *
+ * <p>A world another server holds ({@link SessionLock}: its {@code session.lock} is locked, or cannot be checked) is
+ * left exactly as it is, armed or not, with a warning: Paper then refuses it on its own lock (ruling R18). Otherwise
+ * the bootstrapper holds that lock while it reads and writes {@code level.dat}, and releases it before Paper takes it.
  *
  * <p><b>Known limits (accepted, ruling T12-a).</b> From here until the server has started, {@code level.dat} is
  * unarmed on disk: a {@code kill -9} or power loss then leaves the world openable without Strata (see
@@ -124,6 +130,22 @@ public final class StrataBootstrap implements PluginBootstrap {
         if (!GuardKeeper.saved(root)) {
             return new Handover(exitGuard, launch, null); // a new world: nothing is protected
         }
+        // R18: never touch the level.dat of a world another server holds. The probe keeps session.lock while the
+        // guard is decided and written, and releases it before returning: Paper takes it right after the bootstrappers.
+        try (SessionLock lock = SessionLock.probe(root)) {
+            if (lock.inUse()) {
+                log.warning(world + " is in use by another process (" + lock.describe() + "). Strata leaves its"
+                        + " level.dat exactly as it is; this server will refuse to open the world (Paper's own"
+                        + " session.lock)");
+                return new Handover(exitGuard, launch, null);
+            }
+            return guardFreeWorld(launch, root, world, configFile, gate, log, exitGuard);
+        }
+    }
+
+    /** {@link #guardMainWorld} for a world no other server holds, while this JVM holds its {@code session.lock}. */
+    private static Handover guardFreeWorld(ServerLaunch launch, Path root, String world, Path configFile,
+            Function<Compatibility, PaperVersionGate.Decision> gate, GuardLog log, ExitGuard exitGuard) {
         boolean armed;
         try {
             armed = WorldGuard.isArmed(root);
