@@ -111,6 +111,7 @@ final class WorldInitListener implements Listener {
             }
             return false;
         }
+        keeper.serve(root);
         keeper.protect(root); // a world Strata runs in holds Strata data from its first save on
         log.info("Strata (" + config.mode() + ") installed in world '" + name + "'");
         return true;

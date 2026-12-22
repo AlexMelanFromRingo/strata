@@ -44,7 +44,7 @@ class GuardKeeperTest {
         world = Files.createDirectories(server.resolve("world")).toAbsolutePath().normalize();
         StrataBootstrapTest.writeLevelDat(world);
         exit = exitGuard(Duration.ofSeconds(4));
-        keeper = new GuardKeeper(log, exit, serverThread::add, () -> java.util.Optional.of(world));
+        keeper = new GuardKeeper(log, exit, serverThread::add, () -> java.util.Optional.of(world), null);
     }
 
     private ExitGuard exitGuard(Duration timeout) {
@@ -71,6 +71,31 @@ class GuardKeeperTest {
         keeper.activate();
 
         assertThat(WorldGuard.isArmed(world)).isTrue();
+    }
+
+    @Test
+    void withTheAgentAWorldIsArmedAtOnceAndPaperKeepsItArmed() throws IOException {
+        LevelDatHooks hooks = FakeLevelDat.hooks(log); // Paper reads an armed level.dat: nothing to wait for
+        keeper = new GuardKeeper(log, exit, serverThread::add, () -> java.util.Optional.of(world), hooks);
+
+        keeper.serve(world);
+        keeper.protect(world);
+
+        assertThat(WorldGuard.isArmed(world)).isTrue();
+        assertThat(keeper.serverStarted()).as("still the startup: a problem halts the server (R15)").isFalse();
+        assertThat(FakeLevelDat.written(hooks, world, "main")).isEqualTo("strata");
+        assertThat(FakeLevelDat.read(hooks, world, "strata")).isEqualTo("main");
+    }
+
+    @Test
+    void withTheAgentAWorldStrataOnlyProtectsStaysClosed() throws IOException {
+        LevelDatHooks hooks = FakeLevelDat.hooks(log);
+        keeper = new GuardKeeper(log, exit, serverThread::add, () -> java.util.Optional.of(world), hooks);
+
+        keeper.protect(world); // e.g. mode OFF: the world holds Strata data and Strata does not run
+
+        assertThat(WorldGuard.isArmed(world)).isTrue();
+        assertThat(FakeLevelDat.read(hooks, world, "strata")).isEqualTo("strata");
     }
 
     @Test
@@ -348,7 +373,7 @@ class GuardKeeperTest {
     void atExitTheWaitEndsAfterTheTimeout() throws IOException {
         exit = exitGuard(Duration.ofMillis(300));
         keeper.close();
-        keeper = new GuardKeeper(log, exit, serverThread::add, () -> java.util.Optional.of(world));
+        keeper = new GuardKeeper(log, exit, serverThread::add, () -> java.util.Optional.of(world), null);
         keeper.protect(world);
         keeper.activate();
         paperSave(world, 6); // and the plugin is never disabled

@@ -107,7 +107,7 @@ class PluginGlueTest {
     private GuardKeeper keeper() {
         StrataBootstrapTest.RecordingLog guardLog = new StrataBootstrapTest.RecordingLog();
         ExitGuard exit = new ExitGuard(guardLog, () -> false, java.time.Duration.ofSeconds(1), hook -> {});
-        return new GuardKeeper(guardLog, exit, Runnable::run, java.util.Optional::empty);
+        return new GuardKeeper(guardLog, exit, Runnable::run, java.util.Optional::empty, null);
     }
 
     private WorldInitListener listener(StrataConfig cfg, StrataBackend backend, GuardKeeper keeper) {

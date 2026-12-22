@@ -21,6 +21,8 @@ dependencies {
 
     // strata-format brings zstd-jni transitively (api); it is shaded in as-is, without relocation
     implementation(project(":strata-format"))
+    // Mode B: the plugin jar is also the jar of the Java agent (Premain-Class below)
+    implementation(project(":strata-agent"))
 
     // Unit tests run without a server: they touch Bukkit API types (configuration, World as a proxy) and read Anvil
     // lz4 data (R3), both of which Paper provides at runtime only.
@@ -52,4 +54,7 @@ tasks.shadowJar {
     archiveClassifier = ""
     // Replaces the default (runtimeClasspath only): keep it and add the adapter jars
     configurations = listOf(project.configurations.runtimeClasspath.get(), adapters)
+    manifest {
+        attributes("Premain-Class" to "org.alex_melan.strata.agent.StrataAgent")
+    }
 }

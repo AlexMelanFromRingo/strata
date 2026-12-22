@@ -15,6 +15,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.chunk.storage.RegionFileStorage;
 import net.minecraft.world.level.chunk.storage.RegionFileVersion;
 import org.alex_melan.strata.format.StorageType;
+import org.alex_melan.strata.plugin.AgentMode;
 import org.alex_melan.strata.plugin.PaperAdapter;
 import org.alex_melan.strata.plugin.StrataBackend;
 import org.alex_melan.strata.plugin.WorldBackend;
@@ -23,10 +24,13 @@ import org.bukkit.craftbukkit.CraftWorld;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Strata for Paper 26.1.2, mode A (no JVM flag): in each of a world's three region storages (chunks, entities, poi:
+ * Strata for Paper 26.1.2: in each of a world's three region storages (chunks, entities, poi:
  * {@code MoonriseRegionFileIO.getControllerFor(level, type).getCache()}) the region cache is replaced, through
  * reflection, by a {@link StrataRegionCache}, whose region files ({@link StrataRegionFile}) delegate all I/O to
  * Strata's {@code RegionBridge}. Paper's own code paths (Moonrise's chunk I/O and the legacy ones) stay as they are.
+ *
+ * <p>The field is final. In mode A the reflection overrides that, which a JVM may warn about or refuse (JEP 500); in
+ * mode B the Strata agent has taken {@code final} off it while Paper's class was loaded ({@link AgentMode}).
  *
  * <p>The private members this needs are resolved once, when the adapter is created (so a Paper build without them
  * fails at startup, naming the member); see {@link StrataRegionFileVersion} for {@code RegionFileVersion}'s.
@@ -64,7 +68,7 @@ public final class Adapter implements PaperAdapter {
     Adapter(FieldWriter writer) {
         this.writer = writer;
         this.regionCache = field("regionCache", Long2ObjectLinkedOpenHashMap.class);
-        if (!Modifier.isFinal(regionCache.getModifiers())) {
+        if (!Modifier.isFinal(regionCache.getModifiers()) && !AgentMode.regionCacheIsReplaceable()) {
             throw new IllegalStateException(STORAGE + ".regionCache is expected to be final in Paper 26.1.2; this is"
                     + " another build: update Strata");
         }
@@ -245,12 +249,13 @@ public final class Adapter implements PaperAdapter {
             writer.set(regionCache, storage, cache);
         } catch (IllegalAccessException | RuntimeException e) {
             throw new IllegalStateException("This JVM refuses to replace the final field " + STORAGE
-                    + ".regionCache (" + e + "). Strata's mode A cannot run here; it needs mode B (the Strata"
-                    + " javaagent)", e);
+                    + ".regionCache (" + e + "). Strata's mode A cannot run here; start the server with the Strata"
+                    + " agent (mode B): java -javaagent:plugins/<the Strata jar> -jar paper.jar", e);
         }
         if (get(regionCache, storage) != cache) {
             throw new IllegalStateException("Replacing " + STORAGE + ".regionCache had no effect; Strata's mode A"
-                    + " cannot run on this JVM, it needs mode B (the Strata javaagent)");
+                    + " cannot run on this JVM; start the server with the Strata agent (mode B):"
+                    + " java -javaagent:plugins/<the Strata jar> -jar paper.jar");
         }
     }
 

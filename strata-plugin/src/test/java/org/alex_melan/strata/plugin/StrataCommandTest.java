@@ -34,7 +34,8 @@ class StrataCommandTest {
     private StrataCommand command(boolean debug) {
         CapturedLog log = new CapturedLog();
         StrataBackend backend = new StrataBackend(TestSupport.config(Mode.LAZY), log.logger(), new FakeShutdown());
-        return new StrataCommand(fake(Plugin.class), backend, log.logger(), debug);
+        return new StrataCommand(fake(Plugin.class), backend, log.logger(), debug,
+                () -> "Paper integration: mode A");
     }
 
     private String reply(StrataCommand command, String... args) {
@@ -70,7 +71,8 @@ class StrataCommandTest {
         StrataCommand command = command(false);
 
         assertThat(reply(command)).startsWith("Usage: /strata status");
-        assertThat(reply(command, "status")).isEqualTo("Strata is not active in any world");
+        assertThat(reply(command, "status"))
+                .isEqualTo("Paper integration: mode A\nStrata is not active in any world");
         assertThat(reply(command, "export", "world")).startsWith("Usage: /strata export");
         assertThat(reply(command, "export", "world", "region", "a", "b")).contains("whole numbers");
         assertThat(reply(command, "export", "world", "maps", "0", "0")).contains("region, entities or poi");

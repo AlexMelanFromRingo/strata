@@ -124,18 +124,19 @@ public final class StrataPlugin extends JavaPlugin {
         prepareForShutdown(adapterClass, log);
 
         GuardKeeper guard = startKeeper(log);
-        if (handover != null && handover.disarmedRoot() != null) {
-            guard.protect(handover.disarmedRoot());
+        if (handover != null && handover.openedRoot() != null) {
+            guard.protect(handover.openedRoot());
         }
         StrataBackend backend = new StrataBackend(config, log, shutdown);
         getServer().getPluginManager().registerEvents(
                 new WorldInitListener(config, adapter, backend, stopper(log, shutdown), log, guard), this);
         getServer().getPluginManager().registerEvents(new ChunkGenerationListener(backend), this);
-        StrataCommand command = new StrataCommand(this, backend, log, StrataCommand.debugEnabled(getConfig()));
+        StrataCommand command = new StrataCommand(this, backend, log, StrataCommand.debugEnabled(getConfig()),
+                () -> AgentMode.describe(hooks()));
         getLifecycleManager().registerEventHandler(LifecycleEvents.COMMANDS, event -> event.registrar()
                 .register("strata", "Strata world storage: status, export, verify", List.of(), command));
         log.info("Strata " + getPluginMeta().getVersion() + " enabled: mode " + config.mode() + ", zstd level "
-                + config.zstdLevel() + ", worlds " + config.worlds());
+                + config.zstdLevel() + ", worlds " + config.worlds() + ". " + AgentMode.describe(hooks()));
     }
 
     @Override
@@ -194,6 +195,11 @@ public final class StrataPlugin extends JavaPlugin {
         Runtime.getRuntime().halt(1);
     }
 
+    /** Mode B's part of the world guard, which the bootstrapper installed; null in mode A. */
+    private @Nullable LevelDatHooks hooks() {
+        return handover != null ? handover.hooks() : null;
+    }
+
     /** The world guard's keeper of this plugin, created on the first call. */
     private GuardKeeper startKeeper(Logger log) {
         GuardKeeper guard = keeper;
@@ -203,7 +209,7 @@ public final class StrataPlugin extends JavaPlugin {
         GuardLog guardLog = GuardLog.of(log);
         ExitGuard exitGuard = handover != null ? handover.exitGuard() : ExitGuard.forThisJvm(guardLog);
         guard = new GuardKeeper(guardLog, exitGuard, task -> getServer().getScheduler().runTask(this, task),
-                this::mainWorldRoot);
+                this::mainWorldRoot, hooks());
         keeper = guard;
         if (enabledIntoRunningServer) {
             guard.activate(); // ServerLoadEvent (STARTUP) has fired already: the worlds are loaded, arm from now on
@@ -240,8 +246,8 @@ public final class StrataPlugin extends JavaPlugin {
     private List<Path> worldsToProtect() {
         List<Path> roots = new java.util.ArrayList<>(worldsWithStrataData(Bukkit.getWorldContainer().toPath(),
                 worldTheServerOpens().orElse(null), GuardLog.of(getLogger())));
-        if (handover != null && handover.disarmedRoot() != null && !roots.contains(handover.disarmedRoot())) {
-            roots.add(handover.disarmedRoot());
+        if (handover != null && handover.openedRoot() != null && !roots.contains(handover.openedRoot())) {
+            roots.add(handover.openedRoot());
         }
         return roots;
     }

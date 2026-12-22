@@ -131,6 +131,9 @@ final class ExitGuard {
     private void armUnlessHeldElsewhere(Path root) {
         try (SessionLock lock = SessionLock.probe(root)) {
             if (lock.state() == SessionLock.State.HELD_ELSEWHERE || lock.state() == SessionLock.State.UNKNOWN) {
+                if (GuardKeeper.levelDatIsArmed(root)) {
+                    return; // mode B, or that process has armed it: nothing is left to do
+                }
                 log.warning("World " + root + " " + lock.describeUse() + ", so Strata"
                         + " leaves its level.dat as it is. Strata lifted this world's protection against servers"
                         + " without Strata for this run, so the world is now unprotected: once that process has let it"
