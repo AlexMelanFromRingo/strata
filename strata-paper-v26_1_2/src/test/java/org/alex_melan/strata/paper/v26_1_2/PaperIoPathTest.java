@@ -708,6 +708,49 @@ class PaperIoPathTest {
         }
     }
 
+    // --- P-C1: closing the evicted region must not fail the lookup of another region -------------------------------
+
+    @Test
+    void aFailedCloseOfTheEvictedRegionIsLoggedAndTheRequestedRegionStillOpens() throws IOException {
+        CompoundTag tag = sampleChunkTag(0, 0);
+        moonriseWrite(storage, 0, 0, tag); // region (0, 0): the least recently used one from here on
+        RegionBridge bridge = world.world.acquire(StorageType.CHUNK, dir, 0, 0, false);
+        world.world.release(bridge);
+        world.world.release(bridge); // the region file's own reference too: its close() will now fail
+        for (int i = 1; i < 256; i++) {
+            storage.moonrise$getRegionFileIfExists(i * 32, 0);
+        }
+        assertThat(storage.regionCache.size()).isEqualTo(256);
+
+        RegionFile requested;
+        try (PaperLog log = PaperLog.capture(StrataRegionCache.class)) {
+            requested = storage.moonrise$getRegionFileIfExists(256 * 32, 0); // evicts region (0, 0)
+
+            assertThat(log.messages()).anySatisfy(m -> assertThat(m).startsWith("ERROR").contains("r.0.0.strata"));
+        }
+        assertThat(requested).isNotNull();
+        assertThat(requested.getPath().getFileName().toString()).isEqualTo("r.256.0.strata");
+        moonriseWrite(storage, 256 * 32, 0, sampleChunkTag(256 * 32, 0));
+        assertThat(moonriseRead(storage, 256 * 32, 0)).isEqualTo(sampleChunkTag(256 * 32, 0));
+        assertThat(moonriseRead(storage, 0, 0)).as("the evicted region's data").isEqualTo(tag);
+    }
+
+    @Test
+    void anUncheckedFailureToAcquireTheBridgeIsAnIOException() throws IOException {
+        // The same file is open as another storage type: the world backend refuses (IllegalArgumentException)
+        RegionBridge other = world.world.acquire(StorageType.POI, dir, 5, 0, false);
+        try {
+            assertThatThrownBy(() -> storage.moonrise$getRegionFileIfExists(5 * 32, 0))
+                    .isInstanceOf(IOException.class)
+                    .hasCauseInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> moonriseWrite(storage, 5 * 32, 0, sampleChunkTag(5 * 32, 0)))
+                    .as("a save fails as an I/O error, which Paper keeps and retries")
+                    .isInstanceOf(IOException.class);
+        } finally {
+            world.world.release(other);
+        }
+    }
+
     @Test
     void storageCloseClosesEveryRegion() throws IOException {
         for (int i = 0; i < 5; i++) {

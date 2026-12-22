@@ -96,7 +96,13 @@ final class StrataRegionFile extends RegionFile {
     static StrataRegionFile open(RegionStorageInfo info, Path folder, boolean sync, RegionFileVersion version,
             WorldBackend world, StorageType type, int regionX, int regionZ) throws IOException {
         Path stub = prepareStub(folder);
-        RegionBridge bridge = world.acquire(type, folder, regionX, regionZ, sync);
+        RegionBridge bridge;
+        try {
+            bridge = world.acquire(type, folder, regionX, regionZ, sync);
+        } catch (RuntimeException e) { // Paper keeps and retries a save only when it fails with an IOException
+            throw new IOException("opening region (" + regionX + ", " + regionZ + ") of " + folder + " failed: " + e,
+                    e);
+        }
         try {
             return new StrataRegionFile(info, stub, folder, version, sync, world, type, bridge);
         } catch (Throwable t) {
@@ -104,6 +110,10 @@ final class StrataRegionFile extends RegionFile {
                 world.release(bridge);
             } catch (IOException | RuntimeException e) {
                 t.addSuppressed(e);
+            }
+            if (t instanceof RuntimeException e) {
+                throw new IOException("opening region (" + regionX + ", " + regionZ + ") of " + folder + " failed: "
+                        + e, e);
             }
             throw t;
         }
