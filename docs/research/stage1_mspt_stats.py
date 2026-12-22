@@ -15,6 +15,12 @@ the whole pregen (the same work in every run, so this is the cost per chunk), an
 pregen faster finishes in fewer ticks and so packs more chunks into each: its per-tick metrics rise although busy_s
 does not. With a rated pregen (debug pregen ... rate <n>) every run gets the same work per tick.
 
+busy_short_s (fix round 1): busy_s without the ticks of >= 100 ms. A few seconds into a pregen Paper reports an
+occasional 0.3-0.6 s tick in about a third of the runs, with and without Strata, during which the server thread mostly
+waits (JFR); it adds +-10 % noise to busy_s and mspt_mean. runs.tsv files written since fix round 1 count those ticks
+(long_ticks, long_ticks_ms); for older ones they are reconstructed from mspt_max, which is exact as long as a run has at
+most one tick over 100 ms (true of every per-tick file kept from those series).
+
 usage: python3 stage1_mspt_stats.py <bench_stats dir> <runs.tsv> [<runs.tsv> ...]
 """
 from __future__ import annotations
@@ -28,7 +34,8 @@ import numpy as np
 sys.path.insert(0, sys.argv[1])
 from bench_stats import evaluate  # noqa: E402
 
-METRICS = ["pregen_s", "mspt_mean", "mspt_p50", "mspt_p95", "mspt_p99", "busy_s", "ticks"]
+METRICS = ["pregen_s", "mspt_mean", "mspt_p50", "mspt_p95", "mspt_p99", "busy_s", "busy_short_s", "ticks"]
+LONG_TICK_MS = 100.0
 
 
 def load(path):
@@ -36,6 +43,11 @@ def load(path):
     with open(path, newline="") as f:
         for row in csv.DictReader(f, delimiter="\t"):
             row["busy_s"] = float(row["mspt_mean"]) * int(row["ticks"]) / 1000
+            if row.get("long_ticks_ms") not in (None, ""):
+                long_ms = float(row["long_ticks_ms"])
+            else:
+                long_ms = float(row["mspt_max"]) if float(row["mspt_max"]) >= LONG_TICK_MS else 0.0
+            row["busy_short_s"] = row["busy_s"] - long_ms / 1000
             pairs[int(row["pair"])][row["variant"]] = row
     return pairs
 
