@@ -21,3 +21,6 @@ corpus/
 
 # Subagent-driven development workspace
 .superpowers/
+
+# Git worktrees of parallel work
+.worktrees/
