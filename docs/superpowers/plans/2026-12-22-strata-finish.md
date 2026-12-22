@@ -10,7 +10,7 @@ recompression, and publish the project on GitHub.
 P (strata-plugin, adapters, live tests, then the new strata-agent), D (new package `format.codec.dense`) — merged into
 `main` one after another, then integration (recompressor, CLI, docs, measurements) on top.
 
-**Spec:** `docs/superpowers/specs/2026-12-17-strata-design.md`. **Open items:** `docs/superpowers/stage1-open-items.md`.
+**Spec:** `docs/superpowers/specs/2026-12-17-strata-design.md`. **Open items:** `docs/superpowers/open-items.md`.
 
 ## Global constraints
 
@@ -20,7 +20,7 @@ P (strata-plugin, adapters, live tests, then the new strata-agent), D (new packa
 - The on-disk format is **unreleased**: change it freely where an item needs it; no migration of development files.
 - Paper regenerates a chunk on ANY read exception, and an unchecked exception on write drops the save. An error is never
   turned into "no data". Nothing is deleted before the replacement is proven and forced to disk.
-- Never write below `/home/young-developer/Java/26.1_code/world`. Third-party maps (`corpus/built`) are for local
+- Never write below `~/Java/26.1_code/world`. Third-party maps (`corpus/built`) are for local
   measurement only: never committed, never used to train anything that ships.
 - No Mojang code or decompiled sources in the repository.
 - Commits: one topic each, tests in the same commit, message ends with the two attribution lines.
