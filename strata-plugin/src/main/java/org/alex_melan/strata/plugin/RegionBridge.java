@@ -131,8 +131,9 @@ public final class RegionBridge {
     /** Lazy mode: the .mca exists but its header cannot be read. */
     private @Nullable IOException mcaOpenFailure;
     /**
-     * Slots the .mca has, in any mode (for writing and keeping tombstones); null if unknown (unreadable header): every
-     * delete writes a tombstone and compaction keeps every tombstone.
+     * Slots the .mca had when it was opened, in any mode (for writing and keeping tombstones); null if unknown
+     * (unreadable header): every delete writes a tombstone and compaction keeps every tombstone. While there is a
+     * {@link #mcaReader}, ask that: it may find more chunks than a damaged header lists.
      */
     private boolean @Nullable [] mcaPresent;
     /**
@@ -450,17 +451,16 @@ public final class RegionBridge {
 
     /**
      * Whether a delete must write a tombstone: the current record is a chunk (readable or corrupted), or there is no
-     * record and the {@code .mca} has the chunk according to {@link #mcaPresent} (computed when the region was opened, in
-     * every mode; unknown counts as present). An existing tombstone already hides any {@code .mca} copy, and compaction
-     * keeps it while the {@code .mca} has the chunk.
+     * record and the {@code .mca} has the chunk (in every mode; unknown counts as present). An existing tombstone
+     * already hides any {@code .mca} copy, and compaction keeps it while the {@code .mca} is there.
      */
     private boolean needsTombstone(int localX, int localZ, int index) {
         Optional<ChunkEntry> current = container.entry(localX, localZ);
         if (current.isPresent()) {
             return !current.get().tombstone();
         }
-        boolean[] present = mcaPresent;
-        return present == null || present[index];
+        AnvilRegionReader reader = mcaReader;
+        return reader != null ? reader.has(localX, localZ) : mcaPresent == null || mcaPresent[index];
     }
 
     /** Writes a checkpoint and forces completed writes to disk. */
@@ -519,17 +519,17 @@ public final class RegionBridge {
     }
 
     /**
-     * Compacts the container if it asks for it. A tombstone is kept while the .mca has the chunk (it hides that copy),
-     * and while a {@code c.<x>.<z>.mcc} file of the chunk lies next to the region (it is what makes such a leftover dead
-     * data for strata-cli, ruling R17-c: a crash between the deletion of the .mca and of its .mcc files, or a tombstone
-     * that convert carried over).
+     * Compacts the container if it asks for it. A tombstone is kept while there is an .mca, whose copy of the chunk it
+     * may hide (also one that a damaged header does not list), and while a {@code c.<x>.<z>.mcc} file of the chunk lies
+     * next to the region (it is what makes such a leftover dead data for strata-cli, ruling R17-c: a crash between the
+     * deletion of the .mca and of its .mcc files, or a tombstone that convert carried over).
      */
     private void compactIfDue() {
         try {
             if (!container.needsCompaction()) {
                 return;
             }
-            boolean[] keep = mcaPresent == null ? null : mcaPresent.clone();
+            boolean[] keep = mcaPresent == null || mcaReader != null ? null : mcaPresent.clone();
             if (keep != null) {
                 for (int index : mccSlots()) { // one folder listing per compaction
                     keep[index] = true;
@@ -612,6 +612,12 @@ public final class RegionBridge {
                     ctx.quarantine().mcaReadFailed(mca, index, whereMca(index), e, false);
                     return;
                 }
+            }
+            if (!Arrays.equals(mcaChunks, reader.presentIndexes().toArray())) {
+                // Reading showed that the header is wrong; nothing above has looked at the chunks it did not list
+                ctx.warnOnce("header " + mca, mca + " holds other chunks than its header lists (a damaged header); it"
+                        + " is kept");
+                return;
             }
             container.flush(); // the records that replace it are on disk before the original goes
             mcaReader = null;

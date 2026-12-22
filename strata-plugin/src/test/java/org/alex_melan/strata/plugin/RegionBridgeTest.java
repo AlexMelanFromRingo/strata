@@ -15,6 +15,8 @@ import static org.alex_melan.strata.plugin.TestSupport.undecodableZstdChunk;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -25,9 +27,13 @@ import java.util.List;
 import java.util.logging.Level;
 import java.util.stream.Stream;
 import org.alex_melan.strata.format.StorageType;
+import org.alex_melan.strata.format.anvil.AnvilRegionReader;
 import org.alex_melan.strata.format.anvil.AnvilRegionWriter;
 import org.alex_melan.strata.format.container.ChunkEntry;
 import org.alex_melan.strata.format.container.RegionContainer;
+import org.alex_melan.strata.format.nbt.CompoundTag;
+import org.alex_melan.strata.format.nbt.NbtIo;
+import org.alex_melan.strata.format.nbt.NumericTags.IntTag;
 import org.alex_melan.strata.plugin.TestSupport.CapturedLog;
 import org.alex_melan.strata.plugin.TestSupport.FakeShutdown;
 import org.junit.jupiter.api.AfterEach;
@@ -701,6 +707,39 @@ class RegionBridgeTest {
     }
 
     @Test
+    void anMcaWhoseHeaderProvesDamagedWhileItIsReadIsKept() throws IOException {
+        writeMcaWithDamagedHeader();
+        RegionBridge bridge = open(Mode.LAZY);
+        bridge.writeEnvelope(3, 0, rawEnvelope(payload(1, 100)));
+        bridge.writeEnvelope(4, 0, rawEnvelope(payload(2, 100))); // now Strata has all that the header lists
+
+        backend.release(bridge);
+
+        assertThat(mcaFile()).exists(); // it is the only copy of (5, 0)
+        assertThat(log.messages(Level.WARNING)).anyMatch(m -> m.contains("header") && m.contains("is kept"));
+        assertThat(open(Mode.LAZY).openRead(4, 0)).isNotNull();
+    }
+
+    @Test
+    void aDeletedChunkThatADamagedMcaHeaderDidNotListStaysDeleted() throws IOException {
+        writeMcaWithDamagedHeader();
+        backend(config(Mode.LAZY, CorruptChunkPolicy.QUARANTINE, 0.0, 1)); // compact on any garbage
+        RegionBridge bridge = open(Mode.LAZY);
+        assertThat(bridge.openRead(4, 0)).isNotNull(); // here the reader notices the damage and finds (5, 0)
+        assertThat(bridge.has(5, 0)).isTrue();
+        bridge.delete(5, 0);
+        backend.release(bridge);
+
+        bridge = open(Mode.LAZY); // the header is believed again until a chunk is read
+        bridge.writeEnvelope(7, 7, rawEnvelope(payload(1, 300)));
+        bridge.writeEnvelope(7, 7, rawEnvelope(payload(2, 300))); // garbage: compaction
+        assertThat(bridge.openRead(4, 0)).isNotNull();
+
+        assertThat(bridge.has(5, 0)).isFalse();
+        assertThat(bridge.openRead(5, 0)).isNull();
+    }
+
+    @Test
     void corruptedStrataRecordNeverCoversTheMca() throws IOException {
         writeMca();
         RegionBridge bridge = open(Mode.LAZY);
@@ -850,6 +889,39 @@ class RegionBridgeTest {
         backend.release(second);
         backend.release(third);
         assertThat(backend.openRegions()).isZero();
+    }
+
+    /**
+     * An r.0.0.mca with the chunks (3, 0), (4, 0) and (5, 0) whose header lists only two: the slot of (4, 0) leads to
+     * the data of (5, 0), and that of (5, 0) is empty. Skips the test if {@link AnvilRegionReader} takes the header's
+     * word for it; one that locates the chunks itself (ruling R24) notices when it reads (4, 0), not before.
+     */
+    private void writeMcaWithDamagedHeader() throws IOException {
+        AnvilRegionWriter writer = AnvilRegionWriter.create(mcaFile());
+        try {
+            for (int x = 3; x <= 5; x++) {
+                CompoundTag chunk = new CompoundTag();
+                chunk.put("DataVersion", new IntTag(4600));
+                chunk.put("xPos", new IntTag(x));
+                chunk.put("zPos", new IntTag(0));
+                ByteArrayOutputStream nbt = new ByteArrayOutputStream();
+                NbtIo.writeNamedRoot(new DataOutputStream(nbt), "", chunk);
+                writer.write(x, 0, nbt.toByteArray(), 100);
+            }
+            writer.close();
+        } catch (Throwable t) {
+            writer.abort();
+            throw t;
+        }
+        byte[] file = Files.readAllBytes(mcaFile());
+        System.arraycopy(file, 5 * 4, file, 4 * 4, 4);
+        java.util.Arrays.fill(file, 5 * 4, 6 * 4, (byte) 0);
+        Files.write(mcaFile(), file);
+        try (AnvilRegionReader reader = AnvilRegionReader.open(mcaFile())) {
+            assertThat(reader.presentIndexes()).containsExactly(3, 4);
+            reader.readRaw(4, 0);
+            org.junit.jupiter.api.Assumptions.assumeTrue(reader.has(5, 0), "the reader trusts the header");
+        }
     }
 
     /** Sets the compression type byte of a chunk in r.0.0.mca to an unknown value. */
