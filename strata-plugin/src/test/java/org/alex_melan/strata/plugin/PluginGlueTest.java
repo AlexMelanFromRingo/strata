@@ -47,6 +47,9 @@ class PluginGlueTest {
             if (world.getName().equals("boom")) {
                 throw new IllegalStateException("region storage already in use");
             }
+            if (world.getName().equals("half")) {
+                throw new PartialInstallException("some are Strata's", new StackOverflowError());
+            }
             INSTALLED.add(world.getName());
         }
     }
@@ -63,10 +66,14 @@ class PluginGlueTest {
     }
 
     private World world(String name) {
+        return world(name, tmp.resolve(name));
+    }
+
+    private static World world(String name, Path folder) {
         return (World) Proxy.newProxyInstance(World.class.getClassLoader(), new Class<?>[] {World.class},
                 (proxy, method, args) -> switch (method.getName()) {
                     case "getName" -> name;
-                    case "getWorldPath" -> tmp.resolve(name);
+                    case "getWorldPath" -> folder;
                     case "toString" -> "World[" + name + "]";
                     case "hashCode" -> name.hashCode();
                     case "equals" -> proxy == args[0];
@@ -100,7 +107,7 @@ class PluginGlueTest {
     private GuardKeeper keeper() {
         StrataBootstrapTest.RecordingLog guardLog = new StrataBootstrapTest.RecordingLog();
         ExitGuard exit = new ExitGuard(guardLog, () -> false, java.time.Duration.ofSeconds(1), hook -> {});
-        return new GuardKeeper(guardLog, exit, Runnable::run, java.util.Optional::empty);
+        return new GuardKeeper(guardLog, exit, Runnable::run, java.util.Optional::empty, null);
     }
 
     private WorldInitListener listener(StrataConfig cfg, StrataBackend backend, GuardKeeper keeper) {
@@ -176,6 +183,23 @@ class PluginGlueTest {
     }
 
     @Test
+    void aHalfInstalledWorldStopsTheServerEvenWithoutStrataData() throws IOException {
+        // Some of its storages would write .strata files from now on, the others .mca files
+        Files.createDirectories(tmp.resolve("half").resolve("region"));
+        StrataBootstrapTest.writeLevelDat(tmp.resolve("half"));
+        StrataConfig cfg = config(Mode.LAZY);
+        StrataBackend backend = new StrataBackend(cfg, log.logger(), shutdown, () -> NOW);
+        GuardKeeper keeper = keeper();
+
+        listener(cfg, backend, keeper).handle(world("half"));
+
+        assertThat(halt.reasons).singleElement().satisfies(r -> assertThat(r).contains("half")
+                .contains("partly installed"));
+        assertThat(org.alex_melan.strata.format.guard.WorldGuard.isArmed(tmp.resolve("half"))).isTrue();
+        keeper.close();
+    }
+
+    @Test
     void aFailureAfterStartupStopsTheServerGracefully() throws IOException {
         StrataConfig cfg = config(Mode.LAZY);
         StrataBackend backend = new StrataBackend(cfg, log.logger(), shutdown, () -> NOW);
@@ -225,7 +249,8 @@ class PluginGlueTest {
 
             // never "no data" by error: it gets Strata and the server stops, as for an excluded world with data
             assertThat(RecordingAdapter.INSTALLED).containsExactly("arena");
-            assertThat(shutdown.reasons).singleElement().satisfies(r -> assertThat(r).contains("arena"));
+            assertThat(shutdown.reasons).singleElement().satisfies(r -> assertThat(r).contains("arena")
+                    .contains("may hold Strata data").doesNotContain("' holds Strata data"));
             assertThat(log.messages(java.util.logging.Level.WARNING)).anySatisfy(m -> assertThat(m)
                     .contains(tmp.resolve("arena").toString()).contains("assumes it does"));
         } finally {
@@ -316,6 +341,31 @@ class PluginGlueTest {
         }
     }
 
+    @Test
+    void aWorldContainerThatCannotBeListedMayHoldStrataData() throws IOException {
+        Path container = Files.createDirectories(tmp.resolve("server"));
+        try {
+            org.junit.jupiter.api.Assumptions.assumeTrue(lockOut(container), "permissions do not apply here");
+
+            // which world the server opens is not known, and the worlds cannot be seen: never "no data" (T9/T12)
+            assertThat(StrataPlugin.worldsWithStrataData(container, null, guardLog))
+                    .containsExactly(container.toAbsolutePath().normalize());
+            assertThat(guardLog.warnings()).anySatisfy(m -> assertThat(m).contains(container.toString())
+                    .contains("assumes"));
+        } finally {
+            unlock(container);
+        }
+    }
+
+    @Test
+    void aWorldWithOnlyTheOldLevelDatIsOpenedByTheServerToo() throws IOException {
+        Path world = worldWithStrataData("world");
+        Files.move(world.resolve("level.dat"), world.resolve("level.dat_old")); // Paper falls back to it
+
+        assertThat(StrataPlugin.worldsWithStrataData(tmp, world, guardLog)).containsExactly(world);
+        assertThat(StrataPlugin.worldsWithStrataData(tmp, null, guardLog)).containsExactly(world);
+    }
+
     // ---- ruling R27: only the worlds the server opens, only the paths Strata writes ---------------------------------
 
     @Test
@@ -387,6 +437,26 @@ class PluginGlueTest {
         assertThat(RecordingAdapter.INSTALLED).containsExactly("world");
         assertThat(shutdown.reasons).isEmpty(); // no "not listed" stop: the bootstrapper agreed too
         assertThat(halt.reasons).isEmpty();
+        keeper.close();
+    }
+
+    @Test
+    void aWorldIsSelectedByEveryNameTheBootstrapperKnowsItBy() throws IOException {
+        // the bootstrapper sees only folders; both must agree on "is it listed", or the server stops for nothing
+        RecordingAdapter.INSTALLED.clear();
+        StrataConfig cfg = new StrataConfig(Mode.LAZY, 3, true, 256, 0.25, 262_144,
+                List.of("My World", "baz", "main_nether"), Compatibility.FINGERPRINT, CorruptChunkPolicy.QUARANTINE);
+        StrataBackend backend = new StrataBackend(cfg, log.logger(), shutdown, () -> NOW);
+        GuardKeeper keeper = keeper();
+        WorldInitListener listener = listener(cfg, backend, keeper);
+        StrataBootstrapTest.writeLevelDat(Files.createDirectories(tmp.resolve("main")));
+        for (String[] w : new String[][] {{"my world", "minecraft/my_world"}, {"custom", "foo/bar/baz"},
+                {"worlds/main_nether", "minecraft/the_nether"}, {"other", "minecraft/other"}}) {
+            Path folder = tmp.resolve("main/dimensions").resolve(w[1]);
+            listener.handle(world(w[0], folder));
+        }
+
+        assertThat(RecordingAdapter.INSTALLED).containsExactly("my world", "custom", "worlds/main_nether");
         keeper.close();
     }
 

@@ -475,9 +475,9 @@ Strata сжимает сами данные лучше deflate-6.
 - 20 пар, порядок внутри пары чередуется (чётные пары: сначала без Strata, нечётные — сначала со Strata).
   Каждый прогон проверяется: сервер вышел с кодом 0, в логе нет запрещённых строк харнесса (ошибки чтения
   чанков, «chunk data will be lost», `Exception in thread` и т. п.), `.strata` есть только в прогонах со Strata.
-- Статистика — `~/Java/26.1_code/scripts/bench_stats.py` (`evaluate`): парный Wilcoxon, bootstrap-CI медианы
-  отношения, практический порог 3 %, минимум 20 пар. Скрипт `docs/research/stage1_mspt_stats.py` вызывает его в
-  обе стороны: «Strata быстрее?» — `evaluate(без, со)`, «Strata медленнее?» — `evaluate(со, без)`. Отношение =
+- Статистика — методика `bench_stats` проекта isocore (`evaluate`, перенесена в
+  `docs/research/stage1_mspt_stats.py`): парный Wilcoxon, bootstrap-CI медианы отношения, практический порог 3 %,
+  минимум 20 пар. Скрипт вызывает её в обе стороны: «Strata быстрее?» — `evaluate(без, со)`, «Strata медленнее?» — `evaluate(со, без)`. Отношение =
   без Strata / со Strata (> 1 — Strata быстрее).
 - Самопроверка (vanilla против vanilla): юнит-тесты `bench_stats` (`tests/test_bench_stats.py`, ALL PASS), а
   также отдельная серия A/A на том же харнессе — 20 пар, оба прогона без Strata. Она не должна находить разницу.
@@ -712,6 +712,21 @@ Paper 26.3.
   Paper — раз в 5 минут, плюс `save-all`). На медленных дисках (сетевые ФС хостингов) fsync может быть дольше; это
   стоит перепроверить там, если появятся жалобы на тики сохранения.
 
+**overlayfs (дополнение, 2026-12-22).** Отдельная программа (не сервер) 300 раз повторяет запись `level.dat` так, как
+её делает Paper (временный файл и два переименования), ждёт уведомления `WatchService` и вызывает
+`WorldGuard.arm`. Overlay смонтирован в пространстве имён пользователя (`unshare -Urm`) поверх того же ext4. Машина
+в это время была занята другими сборками (load average ~20), поэтому сравнивать можно только строки между собой, а
+не с 13,7 мс выше.
+
+| Файловая система | `arm`, p50 | p99 | Максимум | Уведомление, p50 | Пропущено |
+|---|---:|---:|---:|---:|---:|
+| ext4, до overlay | 26,9 мс | 150 мс | 229 мс | 0,04 мс | 0 из 300 |
+| overlay, `level.dat` из нижнего слоя | 30,0 мс | 136 мс | 273 мс | 0,05 мс | 0 из 300 |
+| overlay, мир создан в верхнем слое | 32,1 мс | 109 мс | 118 мс | 0,04 мс | 0 из 300 |
+| ext4, после overlay | 33,1 мс | 92 мс | 149 мс | 0,04 мс | 0 из 300 |
+
+Разница между overlay и ext4 меньше разницы между двумя прогонами на ext4. Сетевые ФС не проверены.
+
 ## Где лежат данные
 
 Всё — в `run/t14/` (не в git):
@@ -751,7 +766,7 @@ java --enable-native-access=ALL-UNNAMED -Xmx10g -cp strata-cli.jar docs/research
 java --enable-native-access=ALL-UNNAMED -Xmx12g -cp strata-cli.jar docs/research/Stage1Bench.java sizes 8 <dicts> <мир>
 # MSPT: 20 пар, радиус 48, Paper 26.3; статистика
 ./gradlew :strata-live-tests:bench --args="mspt 26.3 20 48 $PWD/run/t14/mspt"
-python3 docs/research/stage1_mspt_stats.py ~/Java/26.1_code/scripts run/t14/mspt/runs.tsv
+python3 docs/research/stage1_mspt_stats.py run/t14/mspt/runs.tsv
 # R19: та же серия с одинаковой работой на тик; профиль JFR пары прогонов
 ./gradlew :strata-live-tests:bench -Dstrata.bench.pregenRate=3 --args="mspt 26.3 20 32 $PWD/run/t14/r19/rate3-r32"
 ./gradlew :strata-live-tests:bench "-Dstrata.bench.serverJvmArgs=-XX:StartFlightRecording=filename=flight.jfr,settings=<jfc>,dumponexit=true" \

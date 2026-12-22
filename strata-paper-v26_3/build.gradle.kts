@@ -9,6 +9,17 @@ plugins {
 evaluationDependsOn(":strata-plugin")
 val pluginMain = project(":strata-plugin").the<SourceSetContainer>()["main"]
 
+// The jar of the Java agent (mode B), as -javaagent takes it
+val agentJar = configurations.create("agentJar") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+}
+
+// Mode B's tests on Paper's real classes are the same for every version
+sourceSets.test {
+    java.srcDir(project(":strata-agent").file("src/paperTest/java"))
+}
+
 dependencies {
     paperweight.paperDevBundle("26.3.build.277-stable")
 
@@ -21,6 +32,29 @@ dependencies {
     testImplementation(pluginMain.output)
     testImplementation(project(":strata-format"))
     testImplementation("at.yawk.lz4:lz4-java:1.10.1")
+    testImplementation(project(":strata-agent"))
+    agentJar(project(":strata-agent")) { isTransitive = false }
+}
+
+/** {@code -javaagent:<the jar>}, with the jar as an input of the task. */
+class JavaAgent(@get:Classpath val jar: FileCollection) : CommandLineArgumentProvider {
+    override fun asArguments() = listOf("-javaagent:${jar.singleFile.absolutePath}")
+}
+
+// Every test of this module again, with the agent (mode B), and those that need it
+val agentTest = tasks.register<Test>("agentTest") {
+    group = "verification"
+    description = "Runs this module's tests in a JVM with the Strata agent (mode B)."
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = sourceSets.test.get().runtimeClasspath
+    jvmArgumentProviders.add(JavaAgent(agentJar))
+    shouldRunAfter(tasks.test)
+}
+tasks.test {
+    useJUnitPlatform { excludeTags("agent") }
+}
+tasks.check {
+    dependsOn(agentTest)
 }
 
 tasks.withType<Test>().configureEach {

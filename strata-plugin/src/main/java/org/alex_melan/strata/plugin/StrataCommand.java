@@ -11,6 +11,7 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import org.alex_melan.strata.format.StorageType;
@@ -42,12 +43,15 @@ final class StrataCommand implements BasicCommand {
     private final Logger log;
     /** {@code debug: true} in {@code config.yml}: {@code /strata debug ...} exists. */
     private final boolean debug;
+    /** The line about the integration into Paper ({@link AgentMode#describe}). */
+    private final Supplier<String> integration;
 
-    StrataCommand(Plugin plugin, StrataBackend backend, Logger log, boolean debug) {
+    StrataCommand(Plugin plugin, StrataBackend backend, Logger log, boolean debug, Supplier<String> integration) {
         this.plugin = Objects.requireNonNull(plugin, "plugin");
         this.backend = Objects.requireNonNull(backend, "backend");
         this.log = Objects.requireNonNull(log, "log");
         this.debug = debug;
+        this.integration = Objects.requireNonNull(integration, "integration");
     }
 
     /** Whether {@code config.yml} switches the developer commands on: only a literal {@code debug: true} does. */
@@ -65,7 +69,10 @@ final class StrataCommand implements BasicCommand {
         CommandSender sender = source.getSender();
         String sub = args.length == 0 ? "" : args[0].toLowerCase(Locale.ROOT);
         switch (sub) {
-            case "status" -> statusLines(backend.worlds()).forEach(sender::sendPlainMessage);
+            case "status" -> {
+                sender.sendPlainMessage(integration.get());
+                statusLines(backend.worlds()).forEach(sender::sendPlainMessage);
+            }
             case "export" -> export(sender, args);
             case "verify" -> verify(sender, args);
             case "debug" -> {
@@ -299,7 +306,7 @@ final class StrataCommand implements BasicCommand {
         });
     }
 
-    /** {@code /strata status}: one block per world (spec 6.10). */
+    /** {@code /strata status} after its first line: one block per world (spec 6.10). */
     static List<String> statusLines(List<WorldBackend> worlds) {
         List<String> lines = new ArrayList<>();
         if (worlds.isEmpty()) {

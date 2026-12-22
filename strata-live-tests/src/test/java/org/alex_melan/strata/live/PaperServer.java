@@ -83,6 +83,8 @@ public final class PaperServer implements AutoCloseable {
     private String strataConfig = BASE_CONFIG;
     private @Nullable List<String> launchOverride;
     private boolean paperSyncChunkWrites = true;
+    private Path javaExecutable = Live.JAVA;
+    private Path plugin = Live.PLUGIN_JAR;
 
     private @Nullable Process process;
     private @Nullable Thread pump;
@@ -151,6 +153,19 @@ public final class PaperServer implements AutoCloseable {
         Path d = dir.toAbsolutePath().normalize();
         Path r = run.toAbsolutePath().normalize();
         return d.startsWith(r) || d.startsWith(r.resolveSibling("corpus"));
+    }
+
+    /**
+     * Whether the harness may delete {@code dir}: what lies in the folders of {@code run} ({@code live/<...>},
+     * {@code t14/<...>}), but not those folders themselves and nothing in {@code run/cache} (the Paper jars, shared by
+     * every checkout), or in the sibling {@code corpus}.
+     */
+    static boolean mayDelete(Path dir, Path run) {
+        Path d = dir.toAbsolutePath().normalize();
+        Path r = run.toAbsolutePath().normalize();
+        Path corpus = r.resolveSibling("corpus");
+        return d.startsWith(r) && d.getNameCount() >= r.getNameCount() + 2 && !d.startsWith(r.resolve("cache"))
+                || d.startsWith(corpus) && !d.equals(corpus);
     }
 
     /**
@@ -238,6 +253,18 @@ public final class PaperServer implements AutoCloseable {
         return this;
     }
 
+    /** The Strata jar of the next starts, instead of the one that was built. */
+    PaperServer plugin(Path jar) {
+        plugin = jar;
+        return this;
+    }
+
+    /** The {@code java} of the next starts, instead of the one that runs the tests. */
+    PaperServer java(Path executable) {
+        javaExecutable = executable;
+        return this;
+    }
+
     /**
      * Whether to start the JVM with {@code -DPaper.enable-sync-chunk-writes=true} (the default here). Paper 26.1.2 and
      * 26.3 ignore {@code sync-chunk-writes=true} in {@code server.properties} without it
@@ -279,7 +306,7 @@ public final class PaperServer implements AutoCloseable {
         Path pluginJar = dir.resolve("plugins/strata.jar");
         if (withPlugin) {
             Files.createDirectories(pluginJar.getParent());
-            Files.copy(Live.PLUGIN_JAR, pluginJar, StandardCopyOption.REPLACE_EXISTING);
+            Files.copy(plugin, pluginJar, StandardCopyOption.REPLACE_EXISTING);
             Path config = dir.resolve("plugins/Strata/config.yml");
             Files.createDirectories(config.getParent());
             Files.writeString(config, strataConfig);
@@ -309,7 +336,7 @@ public final class PaperServer implements AutoCloseable {
     /** The normal command line: java, heap, Paperclip's shared folder, plain console, the jar, the server options. */
     List<String> command() {
         List<String> command = new ArrayList<>();
-        command.add(Live.JAVA.toString());
+        command.add(javaExecutable.toString());
         command.add("-Xms1G");
         command.add("-Xmx2G");
         command.add("-DbundlerRepoDir=" + cacheDir);
@@ -322,6 +349,16 @@ public final class PaperServer implements AutoCloseable {
         command.add("-jar");
         command.add(paperclip.toString());
         command.addAll(serverArgs);
+        return command;
+    }
+
+    /** {@link #command()}, but started through a main class in {@code classes} instead of {@code -jar}. */
+    List<String> commandThroughMainClass(Path classes, String mainClass) {
+        List<String> command = command();
+        int jar = command.indexOf("-jar");
+        command.set(jar, "-cp");
+        command.set(jar + 1, classes + java.io.File.pathSeparator + paperclip);
+        command.add(jar + 2, mainClass);
         return command;
     }
 
@@ -555,6 +592,25 @@ public final class PaperServer implements AutoCloseable {
             }
         }
         return patched;
+    }
+
+    /**
+     * The vanilla server jar that Paperclip downloaded into its cache, checked against the sha256 that this build's
+     * Paperclip jar (itself checked) names for it ({@code META-INF/download-context}: {@code <sha256> <url> <file>}).
+     */
+    public Path vanillaJar() throws IOException {
+        patchedJar(); // Paperclip downloads the vanilla jar when it patches
+        String[] context;
+        try (java.util.jar.JarFile jar = new java.util.jar.JarFile(paperclip.toFile());
+                InputStream in = jar.getInputStream(jar.getEntry("META-INF/download-context"))) {
+            context = new String(in.readAllBytes(), StandardCharsets.UTF_8).trim().split("\\s+");
+        }
+        Path vanilla = cacheDir.resolve("cache").resolve(context[2]);
+        String actual = sha256(vanilla);
+        if (!actual.equalsIgnoreCase(context[0])) {
+            throw new IOException(vanilla + " has sha256 " + actual + ", but Paperclip expects " + context[0]);
+        }
+        return vanilla;
     }
 
     private static int freePort() throws IOException {

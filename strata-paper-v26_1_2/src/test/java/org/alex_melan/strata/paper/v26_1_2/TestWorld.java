@@ -1,8 +1,10 @@
 package org.alex_melan.strata.paper.v26_1_2;
 
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -19,6 +21,7 @@ import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtIo;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.chunk.storage.RegionFile;
 import net.minecraft.world.level.chunk.storage.RegionFileStorage;
 import net.minecraft.world.level.chunk.storage.RegionStorageInfo;
 import org.alex_melan.strata.plugin.Compatibility;
@@ -79,6 +82,17 @@ final class TestWorld {
     RegionFileStorage storage(String folder, String type, boolean sync) {
         RegionStorageInfo info = new RegionStorageInfo("test", Level.OVERWORLD, type);
         return new RegionFileStorage(info, root.resolve(folder), sync) {};
+    }
+
+    /** Replaces {@code RegionFileStorage.regionCache}, as another plugin could. */
+    static void setRegionCache(RegionFileStorage storage, Long2ObjectLinkedOpenHashMap<RegionFile> cache) {
+        try {
+            Field f = RegionFileStorage.class.getDeclaredField("regionCache");
+            f.setAccessible(true);
+            f.set(storage, cache);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
     }
 
     /** Chunk NBT as the server would save it (enough of it for the storage layer, which does not parse it). */

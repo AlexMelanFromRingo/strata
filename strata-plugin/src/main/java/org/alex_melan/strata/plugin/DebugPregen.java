@@ -111,9 +111,9 @@ final class DebugPregen {
      * true once every chunk has completed.
      */
     boolean tick() {
-        int started = 0;
-        while (inFlight.get() < IN_FLIGHT && next < total && (perTick == 0 || started < perTick)) {
-            started++;
+        int thisTick = 0;
+        while (inFlight.get() < IN_FLIGHT && next < total && (perTick == 0 || thisTick < perTick)) {
+            thisTick++;
             int x = (int) (next % side) - radius;
             int z = (int) (next / side) - radius;
             next++;

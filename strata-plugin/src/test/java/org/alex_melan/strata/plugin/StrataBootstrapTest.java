@@ -28,6 +28,8 @@ class StrataBootstrapTest {
     private final RecordingLog log = new RecordingLog();
     private final List<Thread> hooks = new ArrayList<>();
     private ExitGuard exit;
+    /** Mode B; null: mode A. */
+    private LevelDatHooks agent;
 
     private static final Function<Compatibility, PaperVersionGate.Decision> TESTED_BUILD =
             mode -> new PaperVersionGate.Decision(true, "org.alex_melan.strata.paper.v26_3.Adapter",
@@ -51,7 +53,7 @@ class StrataBootstrapTest {
     private StrataBootstrap.Handover bootstrap(Function<Compatibility, PaperVersionGate.Decision> gate,
             String... args) {
         return StrataBootstrap.guardMainWorld(() -> ServerLaunch.resolve(List.of(args), server), config, gate, log,
-                exit);
+                exit, agent);
     }
 
     @Test
@@ -59,7 +61,7 @@ class StrataBootstrapTest {
         StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD, "nogui");
 
         assertThat(WorldGuard.isArmed(world)).isFalse(); // Paper reads level.dat right after the bootstrappers
-        assertThat(handover.disarmedRoot()).isEqualTo(world.toAbsolutePath().normalize());
+        assertThat(handover.openedRoot()).isEqualTo(world.toAbsolutePath().normalize());
         assertThat(handover.launch()).isNotNull();
         assertThat(exit.roots()).containsExactly(world.toAbsolutePath().normalize()); // armed again at exit at least
         assertThat(hooks).hasSize(1);
@@ -133,10 +135,10 @@ class StrataBootstrapTest {
     void theGuardStaysWhenTheServerCommandLineIsUnknown() throws IOException {
         StrataBootstrap.Handover handover = StrataBootstrap.guardMainWorld(() -> {
             throw new ServerLaunch.UnknownLaunchException("the command line of this Java process cannot be read");
-        }, config, TESTED_BUILD, log, exit);
+        }, config, TESTED_BUILD, log, exit, null);
 
         assertThat(WorldGuard.isArmed(world)).isTrue();
-        assertThat(handover.disarmedRoot()).isNull();
+        assertThat(handover.openedRoot()).isNull();
         assertThat(log.severe()).anySatisfy(m -> assertThat(m).contains("cannot be read"));
     }
 
@@ -148,7 +150,7 @@ class StrataBootstrapTest {
         StrataBootstrap.Handover handover = bootstrap(UNTESTED_BUILD, "--forceUpgrade");
 
         assertThat(WorldGuard.isArmed(world)).isFalse();
-        assertThat(handover.disarmedRoot()).isNull(); // nothing to protect again: the world holds no Strata data
+        assertThat(handover.openedRoot()).isNull(); // nothing to protect again: the world holds no Strata data
         assertThat(exit.roots()).isEmpty();
         assertThat(log.text()).contains("no Strata data");
     }
@@ -156,21 +158,36 @@ class StrataBootstrapTest {
     @Test
     void aWorldThatIsNotProtectedIsLeftAlone() throws IOException {
         WorldGuard.disarm(world);
+        Files.delete(world.resolve("dimensions/minecraft/overworld/region/r.0.0.strata"));
         byte[] before = Files.readAllBytes(world.resolve("level.dat"));
 
         StrataBootstrap.Handover handover = bootstrap(UNTESTED_BUILD);
 
         assertThat(world.resolve("level.dat")).hasBinaryContent(before);
-        assertThat(handover.disarmedRoot()).isNull();
+        assertThat(handover.openedRoot()).isNull();
         assertThat(handover.launch()).isNotNull();
         assertThat(hooks).isEmpty();
+    }
+
+    @Test
+    void anUnprotectedWorldWithStrataDataCountsAsOpenedWhateverTheSettings() throws IOException {
+        WorldGuard.disarm(world); // killed in one of mode A's windows: Paper will open it, so the plugin must run
+        byte[] before = Files.readAllBytes(world.resolve("level.dat"));
+
+        for (var gate : List.of(TESTED_BUILD, UNTESTED_BUILD)) {
+            assertThat(bootstrap(gate).openedRoot()).isEqualTo(world.toAbsolutePath().normalize());
+            assertThat(world.resolve("level.dat")).hasBinaryContent(before);
+        }
+
+        assertThat(exit.roots()).containsExactly(world.toAbsolutePath().normalize());
+        assertThat(log.severe()).as("the plugin reports the reason when it halts the server").isEmpty();
     }
 
     @Test
     void aNewWorldIsNothingToDo() throws IOException {
         StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD, "--world", "fresh");
 
-        assertThat(handover.disarmedRoot()).isNull();
+        assertThat(handover.openedRoot()).isNull();
         assertThat(server.resolve("fresh")).doesNotExist();
         assertThat(log.severe()).isEmpty();
     }
@@ -182,7 +199,7 @@ class StrataBootstrapTest {
         StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD);
 
         assertThat(world.resolve("level.dat")).hasBinaryContent(new byte[] {1, 2, 3});
-        assertThat(handover.disarmedRoot()).isNull();
+        assertThat(handover.openedRoot()).isNull();
         assertThat(log.severe()).anySatisfy(m -> assertThat(m).contains("level.dat"));
     }
 
@@ -234,19 +251,42 @@ class StrataBootstrapTest {
     }
 
     @Test
-    void dimensionFoldersAreFoundWithoutWalkingIntoStorageFolders() throws IOException {
-        Path dimensions = world.resolve("dimensions");
-        Files.createDirectories(dimensions.resolve("foo/bar/baz/poi"));
-        Path inside = Files.createDirectories(dimensions.resolve("minecraft/overworld/region/sub/region"));
-        Path locked = inside.getParent();
-        try {
-            org.junit.jupiter.api.Assumptions.assumeTrue(PluginGlueTest.lockOut(locked), "permissions do not apply");
+    void aDimensionNamedLikeAStorageFolderMustBeListedToo() throws IOException {
+        // R37: ns:poi, whose region files are in dimensions/ns/poi/region
+        Path data = Files.createDirectories(world.resolve("dimensions/ns/poi/region")).resolve("r.0.0.strata");
+        Files.write(data, new byte[16]);
+        Files.writeString(config, "worlds: [world]\n");
 
-            assertThat(StrataBootstrap.dimensionFolders(dimensions)).containsExactly(
-                    dimensions.resolve("foo/bar/baz"), dimensions.resolve("minecraft/overworld"));
-        } finally {
-            PluginGlueTest.unlock(locked);
-        }
+        StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD);
+
+        assertThat(log.severe()).anySatisfy(m -> assertThat(m).contains("'poi'"));
+        assertStaysArmed(handover, "'worlds'");
+    }
+
+    @Test
+    void aDimensionBehindABrokenLinkIsNotAReasonToDropTheGuard() throws IOException {
+        // the disk with the nether is not mounted: "no Strata data" would be a guess, and the guard would go for good
+        Files.delete(world.resolve("dimensions/minecraft/overworld/region/r.0.0.strata"));
+        Files.createSymbolicLink(world.resolve("dimensions/minecraft/the_nether"), server.resolve("not-mounted"));
+        Files.writeString(config, "mode: OFF\n");
+
+        StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD);
+
+        assertThat(log.warnings()).anySatisfy(m -> assertThat(m).contains("the_nether").contains("leads nowhere"));
+        assertStaysArmed(handover, "'mode' is OFF");
+    }
+
+    @Test
+    void aWorldOfAPluginMayBeListedByItsBukkitName() throws IOException {
+        // Bukkit.createWorld("My World") has the key minecraft:my_world, so the folder is my_world
+        Files.delete(world.resolve("dimensions/minecraft/overworld/region/r.0.0.strata"));
+        Files.createDirectories(world.resolve("dimensions/minecraft/my_world/region"));
+        Files.write(world.resolve("dimensions/minecraft/my_world/region/r.0.0.strata"), new byte[16]);
+
+        Files.writeString(config, "worlds: [world, My World]\n");
+        bootstrap(TESTED_BUILD);
+
+        assertThat(WorldGuard.isArmed(world)).isFalse();
     }
 
     @Test
@@ -281,7 +321,7 @@ class StrataBootstrapTest {
         // neither disarmed nor rewritten: a stale copy must never replace the running server's level.dat
         assertThat(world.resolve("level.dat")).hasBinaryContent(levelDat);
         assertThat(world.resolve("strata/guard.properties")).hasBinaryContent(record);
-        assertThat(handover.disarmedRoot()).isNull();
+        assertThat(handover.openedRoot()).isNull();
         assertThat(hooks).isEmpty();
         assertThat(log.warnings()).anySatisfy(m -> assertThat(m).contains("in use by another process"));
         assertThat(log.severe()).isEmpty(); // Paper refuses on its own lock, and says so
@@ -297,11 +337,12 @@ class StrataBootstrapTest {
 
             StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD, "nogui");
 
-            assertThat(handover.disarmedRoot()).isNull();
+            assertThat(handover.openedRoot()).isNull();
             assertThat(held.isValid()).isTrue();
         }
         assertThat(world.resolve("level.dat")).hasBinaryContent(levelDat);
-        assertThat(log.warnings()).anySatisfy(m -> assertThat(m).contains("in use"));
+        assertThat(log.warnings()).anySatisfy(m -> assertThat(m).contains("already open in this Java process")
+                .doesNotContain("another process"));
     }
 
     @Test
@@ -310,13 +351,44 @@ class StrataBootstrapTest {
 
         StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD, "nogui");
 
-        assertThat(handover.disarmedRoot()).isNotNull();
+        assertThat(handover.openedRoot()).isNotNull();
         assertThat(WorldGuard.isArmed(world)).isFalse();
         try (java.nio.channels.FileChannel paper = java.nio.channels.FileChannel.open(lockFile,
                 java.nio.file.StandardOpenOption.WRITE);
                 java.nio.channels.FileLock taken = paper.tryLock()) {
             assertThat(taken).as("Paper's DirectoryLock.create gets the lock").isNotNull();
         }
+    }
+
+    @Test
+    void theWorldIsLockedAgainstOtherServersWhileTheGuardIsLifted() throws IOException {
+        Path lockFile = Files.write(world.resolve("session.lock"), new byte[3]);
+        List<Boolean> lockedWhileDeciding = new ArrayList<>();
+
+        bootstrap(mode -> {
+            // the gate is asked between the decision to look at the world and the write of level.dat
+            try (SessionLock probe = SessionLock.probe(world)) {
+                lockedWhileDeciding.add(probe.state() == SessionLock.State.HELD_IN_THIS_JVM);
+            }
+            return TESTED_BUILD.apply(mode);
+        });
+
+        assertThat(lockedWhileDeciding).containsExactly(true);
+        assertThat(WorldGuard.isArmed(world)).isFalse();
+    }
+
+    @Test
+    void aDamagedOldLevelDatDoesNotStopTheServer() throws IOException {
+        // Paper reads level.dat, which is fine, and its next save replaces level.dat_old
+        Files.write(world.resolve("level.dat_old"), new byte[] {1, 2, 3});
+
+        StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD);
+
+        assertThat(WorldGuard.isArmed(world)).isFalse();
+        assertThat(handover.openedRoot()).isEqualTo(world.toAbsolutePath().normalize());
+        assertThat(world.resolve("level.dat_old")).hasBinaryContent(new byte[] {1, 2, 3});
+        assertThat(log.severe()).isEmpty();
+        assertThat(log.warnings()).anySatisfy(m -> assertThat(m).contains("level.dat_old"));
     }
 
     @Test
@@ -328,11 +400,86 @@ class StrataBootstrapTest {
 
     private void assertStaysArmed(StrataBootstrap.Handover handover, String reason) throws IOException {
         assertThat(WorldGuard.isArmed(world)).as(reason).isTrue();
-        assertThat(handover.disarmedRoot()).isNull();
+        assertThat(handover.openedRoot()).isNull();
         assertThat(hooks).isEmpty();
         assertThat(log.severe()).as(reason).anySatisfy(m -> assertThat(m).contains(reason)
                 .contains("incompatible version"));
         log.clear();
+    }
+
+    // ---- mode B: the level.dat on disk stays armed ---------------------------------------------------------------
+
+    @Test
+    void withTheAgentTheWorldIsOpenedWithoutLiftingTheGuardOnDisk() throws IOException {
+        agent = FakeLevelDat.hooks(log);
+        byte[] before = Files.readAllBytes(world.resolve("level.dat"));
+
+        StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD, "nogui");
+
+        assertThat(world.resolve("level.dat")).hasBinaryContent(before);
+        assertThat(WorldGuard.isArmed(world)).isTrue();
+        assertThat(FakeLevelDat.read(agent, world, "strata")).as("what Paper reads").isEqualTo("main");
+        assertThat(FakeLevelDat.written(agent, world, "main")).as("what Paper writes").isEqualTo("strata");
+        assertThat(handover.openedRoot()).isEqualTo(world.toAbsolutePath().normalize());
+        assertThat(handover.hooks()).isSameAs(agent);
+        assertThat(exit.roots()).containsExactly(world.toAbsolutePath().normalize());
+        assertThat(log.text()).contains("stays protected against servers without Strata all the time");
+    }
+
+    @Test
+    void withTheAgentAnUnarmedWorldWithStrataDataIsArmedBeforePaperReadsIt() throws IOException {
+        WorldGuard.disarm(world); // mode A was killed during its startup
+        agent = FakeLevelDat.hooks(log);
+
+        StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD, "nogui");
+
+        assertThat(WorldGuard.isArmed(world)).isTrue();
+        assertThat(FakeLevelDat.read(agent, world, "strata")).isEqualTo("main");
+        assertThat(handover.openedRoot()).isNotNull();
+    }
+
+    @Test
+    void withTheAgentARefusedWorldStaysClosedForThisServerToo() throws IOException {
+        agent = FakeLevelDat.hooks(log);
+        Files.writeString(config, "mode: OFF\n");
+
+        assertStaysArmed(bootstrap(TESTED_BUILD), "'mode' is OFF");
+
+        assertThat(FakeLevelDat.read(agent, world, "strata")).isEqualTo("strata");
+    }
+
+    @Test
+    void withTheAgentAWorldWhoseOriginalSeriesIsUnknownStaysClosed() throws IOException {
+        agent = FakeLevelDat.hooks(log);
+        Files.delete(world.resolve(WorldGuard.RECORD));
+
+        assertStaysArmed(bootstrap(TESTED_BUILD), "guard.properties");
+
+        assertThat(FakeLevelDat.read(agent, world, "strata")).isEqualTo("strata");
+    }
+
+    @Test
+    void withTheAgentADamagedLevelDatOldKeepsNobodyOut() throws IOException {
+        agent = FakeLevelDat.hooks(log);
+        Files.write(world.resolve("level.dat_old"), new byte[] {1, 2, 3});
+
+        assertThat(bootstrap(TESTED_BUILD).openedRoot()).isNotNull();
+
+        assertThat(log.warnings()).singleElement().asString().contains("level.dat_old");
+        assertThat(log.severe()).isEmpty();
+    }
+
+    @Test
+    void withTheAgentAWorldWithoutStrataDataIsNotTouched() throws IOException {
+        agent = FakeLevelDat.hooks(log);
+        Files.delete(world.resolve("dimensions/minecraft/overworld/region/r.0.0.strata"));
+
+        assertThat(bootstrap(TESTED_BUILD).openedRoot()).isNull();
+        assertThat(WorldGuard.isArmed(world)).as("a stale guard is removed, as in mode A").isFalse();
+
+        assertThat(bootstrap(TESTED_BUILD).openedRoot()).isNull();
+        assertThat(WorldGuard.isArmed(world)).isFalse();
+        assertThat(FakeLevelDat.written(agent, world, "main")).isEqualTo("main");
     }
 
     static void writeLevelDat(Path world) throws IOException {

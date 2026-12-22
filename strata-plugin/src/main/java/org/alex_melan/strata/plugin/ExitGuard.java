@@ -36,8 +36,8 @@ import org.jspecify.annotations.Nullable;
  * longer the file it was at that moment (Paper replaces it by a rename); without a keeper (the bootstrapper lifted the
  * guard, but the plugin never ran), until the file changes from what it was when the hook started. If no server was
  * created at all (Paper stopped before it, e.g. because the world was refused), nothing will be written and the hook
- * arms at once. Whatever happened, every world is armed in the end. A {@code kill -9} runs no hook: see
- * {@link GuardKeeper}.
+ * arms at once. Whatever happened, the hook then arms every world it may write to (see below; a world that
+ * cannot be armed is logged). A {@code kill -9} runs no hook: see {@link GuardKeeper}.
  *
  * <p>Before it arms a world, the hook always probes its {@code session.lock} ({@link SessionLock}, ruling R18): when it
  * runs, this JVM may no longer hold the world (after {@code /stop}, {@code stopServer} closes the world storage, which
@@ -101,23 +101,25 @@ final class ExitGuard {
         keeperAttached.set(true);
     }
 
+    /** Whether the plugin's {@link GuardKeeper} runs, that is, whether the plugin was enabled for the worlds. */
+    boolean keeperAttached() {
+        return keeperAttached.get();
+    }
+
     /** The plugin was disabled: the next write of {@code root}'s {@code level.dat} is the server's last. */
     void expectFinalSave(Path root) {
         Path main = root.toAbsolutePath().normalize();
         finalSave = new FinalSave(main, identity(main));
     }
 
-    /** The hook: waits for the server's last save (bounded), then arms every world. */
+    /** The hook: waits for the server's last save (bounded), then arms the worlds. */
     void run() {
-        boolean created;
         try {
-            created = serverCreated.getAsBoolean();
-            if (created) {
+            if (serverCreated.getAsBoolean()) {
                 awaitFinalSave();
             }
         } catch (RuntimeException | LinkageError e) {
             log.warning("Strata could not wait for the server's final save (" + e + "); protecting the worlds now");
-            created = true;
         }
         for (Path root : roots) {
             armUnlessHeldElsewhere(root);
@@ -134,7 +136,10 @@ final class ExitGuard {
     private void armUnlessHeldElsewhere(Path root) {
         try (SessionLock lock = SessionLock.probe(root)) {
             if (lock.state() == SessionLock.State.HELD_ELSEWHERE || lock.state() == SessionLock.State.UNKNOWN) {
-                log.warning("World " + root + " is in use by another process (" + lock.describe() + "), so Strata"
+                if (GuardKeeper.levelDatIsArmed(root)) {
+                    return; // mode B, or that process has armed it: nothing is left to do
+                }
+                log.warning("World " + root + " " + lock.describeUse() + ", so Strata"
                         + " leaves its level.dat as it is. Strata lifted this world's protection against servers"
                         + " without Strata for this run, so the world is now unprotected: once that process has let it"
                         + " go, protect it again (start the server with Strata and stop it, or run 'strata-cli"

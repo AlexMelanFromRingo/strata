@@ -85,9 +85,22 @@ public record StrataConfig(
                 onCorrupt);
     }
 
-    /** Whether Strata is installed into the world with this name; names are compared without case, everywhere. */
+    /**
+     * Whether Strata is installed into the world with this name. Names are compared as Bukkit compares them when it
+     * turns the name of a world into its key: without case, a space being the same as {@code _}.
+     */
     public boolean appliesTo(String worldName) {
-        return worlds.stream().anyMatch(w -> w.equals("*") || w.equalsIgnoreCase(worldName));
+        String name = comparable(worldName);
+        return worlds.stream().anyMatch(w -> w.equals("*") || comparable(w).equals(name));
+    }
+
+    /** Whether Strata is installed into the world that goes by these names ({@link WorldNames}). */
+    boolean appliesToAny(List<String> names) {
+        return names.stream().anyMatch(this::appliesTo);
+    }
+
+    private static String comparable(String worldName) {
+        return worldName.toLowerCase(Locale.ROOT).replace(' ', '_');
     }
 
     /** The keys {@link #from} reads, with those of the {@code compaction} section; {@code debug} is the command's. */

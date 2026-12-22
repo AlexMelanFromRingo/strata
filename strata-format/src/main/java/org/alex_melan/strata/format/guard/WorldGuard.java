@@ -151,19 +151,25 @@ public final class WorldGuard {
         if (series.armed()) {
             return;
         }
-        Original original = series.original();
+        record(worldRoot, series.original(), primary);
+        series.setTo(ARMED_SERIES);
+        NbtIo.writeGzipAtomic(file, root);
+    }
+
+    /**
+     * Writes the record if it is missing or damaged, or if it differs from the value of the file Minecraft reads first
+     * ({@code primary}), which defines the original; {@code level.dat_old} only fills in a missing record.
+     */
+    private static void record(Path worldRoot, Original original, boolean primary) throws IOException {
         Optional<Original> recorded;
         try {
             recorded = readRecord(worldRoot);
         } catch (StrataFormatException damaged) {
             recorded = Optional.empty(); // replaced by the value an unarmed file still shows
         }
-        // The file Minecraft reads first defines the original; level.dat_old only fills in a missing record.
         if (recorded.isEmpty() || primary && !recorded.get().equals(original)) {
             writeRecord(worldRoot, original);
         }
-        series.setTo(ARMED_SERIES);
-        NbtIo.writeGzipAtomic(file, root);
     }
 
     /**
@@ -199,6 +205,76 @@ public final class WorldGuard {
                 armed.get(i).restore(original);
                 NbtIo.writeGzipAtomic(files.get(i), roots.get(i));
             }
+        }
+    }
+
+    /**
+     * Disarms the world for the server that is about to read it (the plugin's bootstrapper): like {@link #disarm},
+     * except that a problem with {@code level.dat_old} alone does not keep the server out. The server does not read
+     * that file as long as {@code level.dat} is readable, and its next save replaces it.
+     *
+     * @return the problem with {@code level.dat_old}, if there is one; {@code level.dat} is disarmed all the same
+     * @throws IOException as {@link #disarm}, for the file the server reads first; nothing is changed then
+     */
+    public static Optional<IOException> disarmForServer(Path worldRoot) throws IOException {
+        synchronized (LOCK) {
+            Path file = levelFiles(worldRoot).getFirst();
+            CompoundTag root = NbtIo.readGzip(file);
+            Series series = Series.of(root, file);
+            Optional<Original> original = readRecord(worldRoot);
+            if (series.armed() && original.isPresent()) {
+                series.restore(original.get());
+                NbtIo.writeGzipAtomic(file, root);
+                series = Series.of(root, file);
+            }
+            try {
+                disarm(worldRoot); // level.dat_old; both files if there is no record, which is an error
+                return Optional.empty();
+            } catch (IOException e) {
+                if (series.armed()) {
+                    throw e;
+                }
+                return Optional.of(e);
+            }
+        }
+    }
+
+    // ---- for a server that itself writes level.dat armed (the plugin's mode B) ------------------------------------
+
+    /**
+     * The series the server reads in the {@code level.dat} of an armed world once it is disarmed: the recorded value,
+     * or {@code "main"} if the record says that the file had none (Minecraft reads such a file so).
+     *
+     * @throws StrataFormatException if there is no record, or it is damaged; the value is never guessed
+     */
+    public static String originalSeries(Path worldRoot) throws IOException {
+        Original original = readRecord(worldRoot).orElseThrow(() -> new StrataFormatException(
+                worldRoot.resolve(RECORD) + ", which holds the original Data.Version.Series of an armed level.dat, is"
+                        + " missing"));
+        return original.series() != null ? original.series() : "main";
+    }
+
+    /**
+     * Records {@code series} as the original value, unless it is recorded already: before a {@code level.dat} is
+     * written that is armed from the start instead of naming {@code series}.
+     */
+    public static void recordOriginal(Path worldRoot, String series) throws IOException {
+        if (ARMED_SERIES.equals(series)) {
+            throw new IllegalArgumentException("\"" + ARMED_SERIES + "\" is never an original value");
+        }
+        synchronized (LOCK) {
+            record(worldRoot, new Original(series, false), true);
+        }
+    }
+
+    /**
+     * Arms one {@code level.dat} outside the world folder that is about to replace the world's own (Minecraft upgrades
+     * a world in a copy of its folder): like {@link #arm}, with the record in {@code worldRoot}, whose files move
+     * along.
+     */
+    public static void armReplacement(Path worldRoot, Path levelDat) throws IOException {
+        synchronized (LOCK) {
+            armFile(worldRoot, levelDat, true);
         }
     }
 

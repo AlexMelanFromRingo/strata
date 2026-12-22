@@ -5,22 +5,27 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionDataController.ReadData;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.net.URISyntaxException;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystem;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.TreeMap;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import java.util.stream.Stream;
@@ -42,8 +47,9 @@ import org.junit.jupiter.api.io.TempDir;
  * Paper closes the plugin's class loader before the final save, so every adapter class that region I/O can need must
  * already be loaded by then. The plugin's {@code ClassPreloader} loads every class of the plugin jar under the adapter's
  * package (derived from the adapter class name, as {@code StrataPlugin} does). These tests prove that this covers the
- * adapter completely: the adapter is loaded from a jar by its own loader, preloaded, the loader is closed (and its
- * parent refuses adapter classes), and then everything Paper does with a region storage still works.
+ * adapter completely: the adapter's classes (read from wherever the test loaded them, a directory or a jar) are put in a
+ * jar loaded by its own loader, preloaded, the loader is closed (and its parent refuses adapter classes), and then
+ * everything Paper does with a region storage still works.
  */
 class AdapterClassPreloadTest {
 
@@ -59,16 +65,17 @@ class AdapterClassPreloadTest {
     void adapterIsTheOneThePluginLoadsFor26_1_2() {
         PaperVersionGate.Decision decision = PaperVersionGate.decide("26.1.2", OptionalInt.of(74),
                 Compatibility.FINGERPRINT, false, Optional::empty, Map.of());
+        assertThat(decision.allowed()).isTrue();
         assertThat(decision.adapterClass()).isEqualTo(Adapter.class.getName());
     }
 
     @Test
-    void adapterUsesNoLambdas() throws IOException {
+    void adapterUsesNoLambdas() throws Exception {
         // A lambda's class is spun at its first use; keep adapter code to classes that exist in the jar.
-        for (Path file : adapterClassFiles()) {
-            String constants = new String(Files.readAllBytes(file), StandardCharsets.ISO_8859_1);
-            assertThat(constants).as(file.getFileName().toString()).doesNotContain("java/lang/invoke/LambdaMetafactory");
-        }
+        Map<String, byte[]> classes = adapterClassFiles();
+        assertThat(classes).isNotEmpty();
+        classes.forEach((name, bytes) -> assertThat(new String(bytes, StandardCharsets.ISO_8859_1)).as(name)
+                .doesNotContain("java/lang/invoke/LambdaMetafactory"));
     }
 
     @Test
@@ -125,7 +132,7 @@ class AdapterClassPreloadTest {
         assertThat(storage.moonrise$readData(3, -7).result()).isEqualTo(ReadData.ReadResult.NO_DATA);
         storage.flush();
 
-        RegionFile region = storage.getRegionFile(new ChunkPos(3, -7));
+        RegionFile region = storage.moonrise$getRegionFileIfExists(3, -7);
         assertThat(region.getClass().getClassLoader()).isSameAs(adapterLoader);
         // The stream wrappers are proxies of Paper's private StreamWrapper: their class lives in Paper's loader
         // (created at install), their handler is an adapter class (in the jar, so preloaded).
@@ -137,12 +144,19 @@ class AdapterClassPreloadTest {
             assertThat(Proxy.getInvocationHandler(w).getClass().getClassLoader()).isSameAs(adapterLoader);
             assertThat(w.toString()).contains("Strata");
         }
-        OutputStream sink = new java.io.ByteArrayOutputStream();
-        assertThat(version.wrap(sink)).isNotSameAs(sink);
+        // The output wrapper's failure path: an overflowing chunk buffer (simulated) fails the save with an IOException
+        OutputStream overflowing = version.wrap(new ByteArrayOutputStream() {
+            @Override
+            public void write(byte[] b, int off, int len) {
+                throw new RegionFileStorage.RegionFileSizeException("Region file too large");
+            }
+        });
+        overflowing.write(TestWorld.nbtBytes(tag));
+        assertThatThrownBy(overflowing::close).isInstanceOf(IOException.class);
 
         // Error paths: a buffer Strata did not encode, then a region file used after it was closed
-        java.nio.ByteBuffer foreign = java.nio.ByteBuffer.allocate(8).putInt(4).put((byte) 2).flip();
-        Method write = region.getClass().getDeclaredMethod("write", ChunkPos.class, java.nio.ByteBuffer.class);
+        ByteBuffer foreign = ByteBuffer.allocate(8).putInt(4).put((byte) 2).flip();
+        Method write = region.getClass().getDeclaredMethod("write", ChunkPos.class, ByteBuffer.class);
         write.setAccessible(true);
         assertThatThrownBy(() -> invoke(write, region, new ChunkPos(3, -7), foreign)).isInstanceOf(IOException.class);
         synchronized (storage) {
@@ -152,7 +166,10 @@ class AdapterClassPreloadTest {
         // After close, reads go through a temporary reference to the bridge; writes are refused
         assertThat(region.getChunkDataInputStream(new ChunkPos(3, -7))).isNull(); // deleted above
         assertThat(region.hasChunk(new ChunkPos(3, -7))).isFalse();
-        assertThatThrownBy(region::flush).isInstanceOf(IOException.class).hasMessageContaining("region closed");
+        assertThat(region.doesChunkExist(new ChunkPos(3, -7))).isFalse();
+        region.flush();
+        assertThatThrownBy(() -> region.clear(new ChunkPos(3, -7))).isInstanceOf(IOException.class)
+                .hasMessageContaining("region closed");
 
         storage.close();
         assertThat(world.world.openRegions()).isZero();
@@ -180,38 +197,44 @@ class AdapterClassPreloadTest {
         return (Integer) preload.invoke(null, jar, loader, packages);
     }
 
-    private static Path adapterClassesDir() throws Exception {
-        return Path.of(Adapter.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+    /**
+     * The adapter's compiled classes (entry name to bytes), read from where this test loaded {@link Adapter} from:
+     * Gradle's classes directory, or a jar if the build puts one on the test classpath instead.
+     */
+    private static Map<String, byte[]> adapterClassFiles() throws IOException, URISyntaxException {
+        Path location = Path.of(Adapter.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        String pkg = Adapter.class.getPackageName().replace('.', '/') + "/";
+        if (Files.isDirectory(location)) {
+            return classFiles(location, pkg);
+        }
+        try (FileSystem jar = FileSystems.newFileSystem(location)) {
+            return classFiles(jar.getPath("/"), pkg);
+        }
     }
 
-    private static List<Path> adapterClassFiles() throws IOException {
-        Path base;
-        try {
-            base = adapterClassesDir();
-        } catch (Exception e) {
-            throw new IOException(e);
+    private static Map<String, byte[]> classFiles(Path base, String pkg) throws IOException {
+        Map<String, byte[]> classes = new TreeMap<>();
+        try (Stream<Path> files = Files.walk(base.resolve(pkg))) {
+            for (Path file : files.filter(p -> p.toString().endsWith(".class")).toList()) {
+                String name = base.relativize(file).toString().replace('\\', '/');
+                classes.put(name, Files.readAllBytes(file));
+            }
         }
-        Path pkg = base.resolve(Adapter.class.getPackageName().replace('.', '/'));
-        try (Stream<Path> files = Files.walk(pkg)) {
-            return files.filter(p -> p.toString().endsWith(".class")).sorted().toList();
-        }
+        return classes;
     }
 
     /** A jar like the plugin's shadow jar, as far as the adapter is concerned: its compiled classes. */
     private static List<String> writeJar(Path jar, String adapterPackage) throws Exception {
-        Path base = adapterClassesDir();
-        List<String> names = new ArrayList<>();
+        Map<String, byte[]> classes = adapterClassFiles();
         try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(jar))) {
-            for (Path file : adapterClassFiles()) {
-                String name = base.relativize(file).toString().replace('\\', '/');
-                assertThat(name).startsWith(adapterPackage);
-                out.putNextEntry(new JarEntry(name));
-                out.write(Files.readAllBytes(file));
+            for (Map.Entry<String, byte[]> entry : classes.entrySet()) {
+                assertThat(entry.getKey()).startsWith(adapterPackage);
+                out.putNextEntry(new JarEntry(entry.getKey()));
+                out.write(entry.getValue());
                 out.closeEntry();
-                names.add(name);
             }
         }
-        return names;
+        return List.copyOf(classes.keySet());
     }
 
     /** Delegates to the test's loader but refuses the adapter's package, so that only the jar can define it. */

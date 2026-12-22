@@ -1,10 +1,10 @@
 """Stage-1 MSPT benchmark statistics (Task 14).
 
 Reads the runs.tsv written by BenchDriver (strata-live-tests, `bench --args="mspt ..."`), pairs the two runs of each
-pair and evaluates them with the isocore methodology (~/Java/26.1_code/scripts/bench_stats.py: paired Wilcoxon,
-bootstrap CI of the median ratio, 3 % practical floor, at least 20 pairs).
+pair and evaluates them with the isocore methodology (evaluate() below, taken over from that project's
+scripts/bench_stats.py: paired Wilcoxon, bootstrap CI of the median ratio, 3 % practical floor, at least 20 pairs).
 
-bench_stats answers "is B faster than A"; a storage layer must not be slower, so every metric is evaluated both ways:
+evaluate() answers "is B faster than A"; a storage layer must not be slower, so every metric is evaluated both ways:
   faster: evaluate(vanilla, strata)  -> passes if Strata is significantly and practically faster
   slower: evaluate(strata, vanilla)  -> passes if vanilla is significantly and practically faster (a regression)
 ratio = vanilla / strata (> 1: Strata faster). For an A/A series (aa) the two slots are vanilla-a and vanilla-b;
@@ -21,7 +21,7 @@ waits (JFR); it adds +-10 % noise to busy_s and mspt_mean. runs.tsv files writte
 (long_ticks, long_ticks_ms); for older ones they are reconstructed from mspt_max, which is exact as long as a run has at
 most one tick over 100 ms (true of every per-tick file kept from those series).
 
-usage: python3 stage1_mspt_stats.py <bench_stats dir> <runs.tsv> [<runs.tsv> ...]
+usage: python3 stage1_mspt_stats.py <runs.tsv> [<runs.tsv> ...]   (needs numpy and scipy)
 """
 from __future__ import annotations
 
@@ -30,12 +30,31 @@ import sys
 from collections import defaultdict
 
 import numpy as np
+from scipy.stats import wilcoxon
 
-sys.path.insert(0, sys.argv[1])
-from bench_stats import evaluate  # noqa: E402
+ALPHA = 0.05
+PRACTICAL_FLOOR = 0.03
+MIN_PAIRS = 20
 
 METRICS = ["pregen_s", "mspt_mean", "mspt_p50", "mspt_p95", "mspt_p99", "busy_s", "busy_short_s", "ticks"]
 LONG_TICK_MS = 100.0
+
+
+def evaluate(a, b):
+    """Is b faster than a? Paired times, lower is faster; ratio = a / b. Passes if the paired Wilcoxon test is
+    significant, the bootstrap CI of the median ratio lies above 1, and the median ratio is at least 1.03."""
+    if len(a) < MIN_PAIRS:
+        return {"reason": f"need >={MIN_PAIRS} pairs, got {len(a)}"}
+    if np.any(b <= 0):
+        raise ValueError("times must be > 0")
+    ratios = a / b
+    median = float(np.median(ratios))
+    p = 1.0 if np.allclose(a - b, 0) else float(wilcoxon(a, b).pvalue)
+    picks = np.random.default_rng(0).integers(0, len(ratios), size=(10000, len(ratios)))
+    medians = np.median(ratios[picks], axis=1)
+    low, high = float(np.quantile(medians, ALPHA / 2)), float(np.quantile(medians, 1 - ALPHA / 2))
+    passes = p < ALPHA and low > 1.0 and median >= 1.0 + PRACTICAL_FLOOR
+    return {"passes": passes, "median_ratio": median, "p_value": p, "ci_low": low, "ci_high": high}
 
 
 def load(path):
@@ -53,7 +72,7 @@ def load(path):
 
 
 def main():
-    for path in sys.argv[2:]:
+    for path in sys.argv[1:]:
         pairs = load(path)
         variants = sorted({v for p in pairs.values() for v in p})
         a, b = ("vanilla", "strata") if {"vanilla", "strata"} <= set(variants) else (variants[0], variants[1])

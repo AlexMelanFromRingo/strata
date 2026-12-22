@@ -26,6 +26,9 @@ import org.bukkit.event.world.WorldInitEvent;
  * listed in {@code worlds} but holds Strata data would open without Strata and have its chunks generated anew: Strata
  * is installed in it anyway, so that its chunks are read and not regenerated, and the server is stopped with the
  * reason.
+ *
+ * <p>If installing fails half-way and cannot be undone ({@link PaperAdapter.PartialInstallException}), the server is
+ * stopped whatever the world holds.
  */
 final class WorldInitListener implements Listener {
 
@@ -53,22 +56,25 @@ final class WorldInitListener implements Listener {
 
     void handle(World world) {
         String name = world.getName();
-        boolean strataData = GuardKeeper.holdsStrataData(world.getWorldPath(), GuardLog.of(log));
-        if (!config.appliesTo(name)) {
+        Path folder = world.getWorldPath();
+        GuardKeeper.StrataData data = GuardKeeper.strataData(folder, GuardLog.of(log));
+        boolean strataData = data != GuardKeeper.StrataData.NONE;
+        // The bootstrapper knows only the folder, so its names count here too: both must agree on what is listed.
+        if (!config.appliesTo(name) && !config.appliesToAny(WorldNames.of(StrataBackend.worldRootOf(folder), folder))) {
             if (!strataData) {
                 log.info("World '" + name + "' is not listed in 'worlds'; Strata leaves it alone");
                 return;
             }
-            if (install(world, true)) {
+            if (install(world, data)) {
                 // Strata serves the world's chunks, so nothing is at risk while the server goes on to stop.
-                stop.stopGracefully("World '" + name + "' holds Strata data but is not listed in 'worlds' in"
+                stop.stopGracefully("World '" + name + "' " + data.verb() + " Strata data but is not listed in 'worlds' in"
                         + " plugins/Strata/config.yml; without Strata its chunks would be generated anew. Strata was"
                         + " installed in it anyway until the server has stopped. List the world in 'worlds', or"
                         + " convert it back with 'strata-cli export'");
             }
             return;
         }
-        install(world, strataData);
+        install(world, data);
     }
 
     /**
@@ -76,7 +82,8 @@ final class WorldInitListener implements Listener {
      *
      * @return whether Strata is installed
      */
-    private boolean install(World world, boolean strataData) {
+    private boolean install(World world, GuardKeeper.StrataData data) {
+        boolean strataData = data != GuardKeeper.StrataData.NONE;
         String name = world.getName();
         Path root = StrataBackend.worldRootOf(world.getWorldPath());
         if (strataData) {
@@ -88,9 +95,14 @@ final class WorldInitListener implements Listener {
         } catch (Throwable t) {
             log.log(Level.SEVERE, "Could not install Strata in world '" + name + "'", t);
             String why = Quarantine.message(t);
-            if (strataData) {
-                stop.stop("Strata could not be installed in world '" + name + "' (" + why + "), which holds Strata"
-                        + " data and must not run without Strata. Check the log above; if the Paper build is new,"
+            if (t instanceof PaperAdapter.PartialInstallException) {
+                keeper.protect(root); // some of its storages write .strata files from now on
+                stop.stop("Strata was only partly installed in world '" + name + "' (" + why + "). The world must not"
+                        + " go on like this: its chunks would be split between Strata's files and Paper's. Check the"
+                        + " log above");
+            } else if (strataData) {
+                stop.stop("Strata could not be installed in world '" + name + "' (" + why + "), which " + data.verb()
+                        + " Strata data and must not run without Strata. Check the log above; if the Paper build is new,"
                         + " update Strata");
             } else {
                 log.severe("Strata is not active in world '" + name + "' (" + why + "). The world holds no Strata"
@@ -99,6 +111,7 @@ final class WorldInitListener implements Listener {
             }
             return false;
         }
+        keeper.serve(root);
         keeper.protect(root); // a world Strata runs in holds Strata data from its first save on
         log.info("Strata (" + config.mode() + ") installed in world '" + name + "'");
         return true;

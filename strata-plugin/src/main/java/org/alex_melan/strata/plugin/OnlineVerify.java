@@ -8,7 +8,6 @@ import java.util.List;
 import java.util.Optional;
 import java.util.stream.Stream;
 import org.alex_melan.strata.format.StorageType;
-import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.anvil.RegionCoords;
 import org.alex_melan.strata.format.anvil.RegionFileNames;
 import org.alex_melan.strata.format.codec.ChunkCodec;
@@ -36,16 +35,8 @@ final class OnlineVerify {
     private OnlineVerify() {}
 
     static Report verify(WorldBackend world) throws IOException {
-        List<Path> files;
         Path root = world.root();
-        Path own = root.resolve("strata");
-        try (Stream<Path> walk = Files.walk(root)) {
-            files = walk.filter(p -> !p.startsWith(own))
-                    .filter(p -> p.getFileName().toString().endsWith(".strata"))
-                    .filter(Files::isRegularFile)
-                    .sorted()
-                    .toList();
-        }
+        List<Path> files = regionFiles(root);
         int regions = 0;
         long chunks = 0;
         long corrupt = 0;
@@ -80,45 +71,77 @@ final class OnlineVerify {
         return new Report(regions, chunks, corrupt, List.copyOf(problems));
     }
 
-    private static final class Counts {
+    /**
+     * The {@code .strata} files of the storage folders the server reads: of the world folder and {@code DIM-1},
+     * {@code DIM1} (the old layout) and of every dimension, those behind symbolic links included.
+     */
+    private static List<Path> regionFiles(Path root) throws IOException {
+        DimensionFolders.requireNoBrokenLink(root);
+        List<Path> dimensions = new ArrayList<>(List.of(root, root.resolve("DIM-1"), root.resolve("DIM1")));
+        dimensions.addAll(DimensionFolders.find(root.resolve("dimensions")));
+        List<Path> files = new ArrayList<>();
+        for (Path dimension : dimensions) {
+            for (StorageType type : StorageType.values()) {
+                Path folder = dimension.resolve(type.dirName());
+                if (Files.isDirectory(folder)) {
+                    try (Stream<Path> children = Files.list(folder)) {
+                        children.filter(p -> p.getFileName().toString().endsWith(".strata") && Files.isRegularFile(p))
+                                .forEach(files::add);
+                    }
+                }
+            }
+        }
+        files.sort(null);
+        return files;
+    }
+
+    static final class Counts {
         long ok;
         long bad;
     }
 
-    private static Counts throughServer(RegionBridge bridge, String label, List<String> problems) {
+    /** Reads one chunk of a region. */
+    @FunctionalInterface
+    interface ChunkCheck {
+        void read(int index) throws IOException;
+    }
+
+    /** Checks every slot of {@code indexes}: damage, or a disk that fails, at one chunk does not spare the others. */
+    static Counts check(int[] indexes, String label, List<String> problems, ChunkCheck chunk) {
         Counts counts = new Counts();
-        for (int index : bridge.strataIndexes()) {
+        for (int index : indexes) {
             try {
-                if (bridge.read(index % 32, index / 32) != null) {
-                    counts.ok++;
-                }
+                chunk.read(index);
+                counts.ok++;
             } catch (IOException e) {
                 counts.bad++;
-                problems.add(label + " chunk (" + index % 32 + ", " + index / 32 + "): " + Quarantine.message(e));
+                problems.add(chunkName(label, index) + ": " + Quarantine.message(e));
             }
         }
         return counts;
     }
 
+    private static String chunkName(String label, int index) {
+        return label + " chunk (" + index % 32 + ", " + index / 32 + ")";
+    }
+
+    private static Counts throughServer(RegionBridge bridge, String label, List<String> problems) {
+        return check(bridge.strataIndexes(), label, problems, index -> bridge.read(index % 32, index / 32));
+    }
+
     private static Counts readOnly(WorldBackend world, Path file, RegionCoords region, String label,
             List<String> problems) throws IOException {
-        Counts counts = new Counts();
+        Path known = ContainerRegistry.folder(file.getParent()).resolve(file.getFileName()); // as the server knows it
         try (RegionContainer container = RegionContainer.openReadOnly(file, region.x(), region.z())) {
-            for (int index : container.presentIndexes().toArray()) {
-                int x = index % 32;
-                int z = index / 32;
-                ChunkEntry entry = container.entry(x, z).orElseThrow();
+            return check(container.presentIndexes().toArray(), label, problems, index -> {
+                ChunkEntry entry = container.entry(index % 32, index / 32).orElseThrow();
                 try {
-                    ChunkCodec.decode(container.read(x, z), world.dictionaries());
-                    counts.ok++;
-                } catch (StrataFormatException e) {
-                    counts.bad++;
-                    String where = label + " chunk (" + x + ", " + z + ")";
-                    problems.add(where + ": " + Quarantine.message(e));
-                    world.quarantine().readFailed(file, index, entry, where, e, false);
+                    ChunkCodec.decode(container.read(index % 32, index / 32), world.dictionaries());
+                } catch (IOException e) {
+                    world.quarantine().readFailed(known, index, entry, chunkName(label, index), e, false);
+                    throw e;
                 }
-            }
+            });
         }
-        return counts;
     }
 }

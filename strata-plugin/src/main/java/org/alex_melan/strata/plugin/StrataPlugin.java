@@ -124,18 +124,19 @@ public final class StrataPlugin extends JavaPlugin {
         prepareForShutdown(adapterClass, log);
 
         GuardKeeper guard = startKeeper(log);
-        if (handover != null && handover.disarmedRoot() != null) {
-            guard.protect(handover.disarmedRoot());
+        if (handover != null && handover.openedRoot() != null) {
+            guard.protect(handover.openedRoot());
         }
         StrataBackend backend = new StrataBackend(config, log, shutdown);
         getServer().getPluginManager().registerEvents(
                 new WorldInitListener(config, adapter, backend, stopper(log, shutdown), log, guard), this);
         getServer().getPluginManager().registerEvents(new ChunkGenerationListener(backend), this);
-        StrataCommand command = new StrataCommand(this, backend, log, StrataCommand.debugEnabled(getConfig()));
+        StrataCommand command = new StrataCommand(this, backend, log, StrataCommand.debugEnabled(getConfig()),
+                () -> AgentMode.describe(hooks()));
         getLifecycleManager().registerEventHandler(LifecycleEvents.COMMANDS, event -> event.registrar()
                 .register("strata", "Strata world storage: status, export, verify", List.of(), command));
         log.info("Strata " + getPluginMeta().getVersion() + " enabled: mode " + config.mode() + ", zstd level "
-                + config.zstdLevel() + ", worlds " + config.worlds());
+                + config.zstdLevel() + ", worlds " + config.worlds() + ". " + AgentMode.describe(hooks()));
     }
 
     @Override
@@ -169,29 +170,12 @@ public final class StrataPlugin extends JavaPlugin {
     private StrataStop stopper(Logger log, ServerShutdown shutdown) {
         GuardKeeper guard = startKeeper(log);
         return new StrataStop(StrataStop.serverStarted(enabledIntoRunningServer, guard), guard, shutdown,
-                reason -> halt(log, reason));
+                reason -> ServerHalt.now(GuardLog.of(log), reason));
     }
 
-    /** The real {@link ServerHalt}: log, flush what can be flushed, halt with exit code 1. */
-    private static void halt(Logger log, String reason) {
-        log.severe(reason);
-        for (Logger l = log; l != null; l = l.getParent()) {
-            for (java.util.logging.Handler handler : l.getHandlers()) {
-                try {
-                    handler.flush();
-                } catch (RuntimeException e) {
-                    // best effort
-                }
-            }
-        }
-        System.out.flush();
-        System.err.flush();
-        try {
-            org.apache.logging.log4j.LogManager.shutdown(); // Paper's logs go through log4j: drain its appenders
-        } catch (Throwable t) {
-            // best effort: the halt must happen anyway
-        }
-        Runtime.getRuntime().halt(1);
+    /** Mode B's part of the world guard, which the bootstrapper installed; null in mode A. */
+    private @Nullable LevelDatHooks hooks() {
+        return handover != null ? handover.hooks() : null;
     }
 
     /** The world guard's keeper of this plugin, created on the first call. */
@@ -203,7 +187,7 @@ public final class StrataPlugin extends JavaPlugin {
         GuardLog guardLog = GuardLog.of(log);
         ExitGuard exitGuard = handover != null ? handover.exitGuard() : ExitGuard.forThisJvm(guardLog);
         guard = new GuardKeeper(guardLog, exitGuard, task -> getServer().getScheduler().runTask(this, task),
-                this::mainWorldRoot);
+                this::mainWorldRoot, hooks());
         keeper = guard;
         if (enabledIntoRunningServer) {
             guard.activate(); // ServerLoadEvent (STARTUP) has fired already: the worlds are loaded, arm from now on
@@ -240,8 +224,8 @@ public final class StrataPlugin extends JavaPlugin {
     private List<Path> worldsToProtect() {
         List<Path> roots = new java.util.ArrayList<>(worldsWithStrataData(Bukkit.getWorldContainer().toPath(),
                 worldTheServerOpens().orElse(null), GuardLog.of(getLogger())));
-        if (handover != null && handover.disarmedRoot() != null && !roots.contains(handover.disarmedRoot())) {
-            roots.add(handover.disarmedRoot());
+        if (handover != null && handover.openedRoot() != null && !roots.contains(handover.openedRoot())) {
+            roots.add(handover.openedRoot());
         }
         return roots;
     }
@@ -331,19 +315,23 @@ public final class StrataPlugin extends JavaPlugin {
     /**
      * The worlds the server opens that hold {@code .strata} files (ruling R27): the world it opens first,
      * {@code mainWorld}, which in Paper 26.x holds every world as a dimension; if that is not known, every folder with
-     * {@code level.dat} directly in the container. Only the storage folders a server with Strata writes are looked at
-     * ({@link GuardKeeper#holdsStrataData}); a world whose storage folders cannot be read counts as holding them, and
-     * is logged.
+     * {@code level.dat} (or {@code level.dat_old}, which Paper falls back to) directly in the container. Only the
+     * storage folders a server with Strata writes are looked at ({@link GuardKeeper#holdsStrataData}); a world whose
+     * storage folders cannot be read counts as holding them, and is logged. If not even the container can be read, it
+     * stands for the worlds that may be in it.
      */
     static List<Path> worldsWithStrataData(Path container, @Nullable Path mainWorld, GuardLog log) {
         List<Path> worlds;
         if (mainWorld != null) {
-            worlds = Files.isRegularFile(mainWorld.resolve("level.dat")) ? List.of(mainWorld) : List.of();
+            worlds = GuardKeeper.saved(mainWorld) ? List.of(mainWorld) : List.of();
         } else {
             try (Stream<Path> children = Files.list(container)) {
-                worlds = children.filter(p -> Files.isRegularFile(p.resolve("level.dat"))).sorted().toList();
-            } catch (IOException e) {
-                return List.of();
+                worlds = children.filter(GuardKeeper::saved).sorted().toList();
+            } catch (java.nio.file.NoSuchFileException e) {
+                return List.of(); // no container, no worlds
+            } catch (IOException | java.io.UncheckedIOException e) {
+                log.warning(GuardKeeper.cannotScan(container, e)); // one of them may be opened, and may hold data
+                return List.of(container.toAbsolutePath().normalize());
             }
         }
         List<Path> holding = new java.util.ArrayList<>();

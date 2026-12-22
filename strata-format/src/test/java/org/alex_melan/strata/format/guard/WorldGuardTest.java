@@ -383,10 +383,19 @@ class WorldGuardTest {
         for (int i = 0; i < 50; i++) {
             Files.write(region.resolve("r." + i + ".0.tmpfile"), new byte[1]);
         }
-        Files.write(region.resolve("r.99.0.strata"), new byte[1]);
+        // The order of the listing is the file system's: the region file is looked for from several names, so that in
+        // at least one listing it comes after the files that vanish.
         boolean[] deleted = {false};
+        for (int name = 100; name < 164 && !deleted[0]; name++) {
+            Path data = Files.write(region.resolve("r." + name + ".0.strata"), new byte[1]);
+            assertThat(vanishingDuringTheScan(w, region, deleted)).as(data.toString()).isTrue();
+            Files.delete(data);
+        }
+        assertThat(deleted[0]).as("files vanished before the scan met the region file").isTrue();
+    }
 
-        boolean found = WorldGuard.hasStrataData(w, file -> {
+    private static boolean vanishingDuringTheScan(Path w, Path region, boolean[] deleted) throws IOException {
+        return WorldGuard.hasStrataData(w, file -> {
             if (!deleted[0] && file.getFileName().toString().endsWith(".tmpfile")) {
                 deleted[0] = true;
                 try (Stream<Path> files = Files.list(region)) {
@@ -398,8 +407,6 @@ class WorldGuardTest {
                 }
             }
         });
-
-        assertThat(found).isTrue();
     }
 
     @Test

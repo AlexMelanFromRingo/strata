@@ -31,11 +31,16 @@ import org.jspecify.annotations.Nullable;
 /**
  * Keeps the worlds Strata runs in armed ({@link WorldGuard}, spec 6.6) while the server runs and when it stops.
  *
- * <p>The bootstrapper lifts the guard of the main world so that Paper opens it; Paper itself then writes
- * {@code level.dat} with its own series (unarmed) every time it saves: {@code MinecraftServer.saveGlobalData}, on the
- * server thread, through {@code level<random>.dat} and two renames ({@code level.dat} becomes {@code level.dat_old},
- * the new file becomes {@code level.dat}; Paper 26.1.2 and 26.3). The keeper arms each protected world again after
- * every such write, so that a server without Strata that is started after a crash still refuses it:
+ * <p><b>With the Strata agent</b> (mode B, {@link LevelDatHooks}) Paper itself writes the {@code level.dat} of a
+ * protected world armed; the keeper arms a world as soon as it is protected, and its checks normally find nothing to
+ * do.
+ *
+ * <p><b>Without it</b> (mode A) the bootstrapper lifts the guard of the main world on disk so that Paper opens it;
+ * Paper itself then writes {@code level.dat} with its own series (unarmed) every time it saves:
+ * {@code MinecraftServer.saveGlobalData}, on the server thread, through {@code level<random>.dat} and two renames
+ * ({@code level.dat} becomes {@code level.dat_old}, the new file becomes {@code level.dat}; Paper 26.1.2 and 26.3).
+ * The keeper arms each protected world again after every such write, so that a server without Strata that is started
+ * after a crash still refuses it:
  *
  * <ul>
  *   <li>at the end of the startup ({@code ServerLoadEvent}), not before: Paper migrates the dimensions of the main
@@ -55,16 +60,15 @@ import org.jspecify.annotations.Nullable;
  * exactly once more (the final save comes after the plugins are disabled); the watcher then arms on its own thread
  * as soon as that write is complete, and the {@link ExitGuard} arms once more when the JVM exits.
  *
- * <p><b>Known limits (accepted, ruling T12-a).</b> {@code level.dat} is unarmed on disk (a server without Strata
- * would open the world) in three windows: the whole startup, from the bootstrapper until {@code ServerLoadEvent}
+ * <p><b>Known limits of mode A (accepted, ruling T12-a).</b> {@code level.dat} is unarmed on disk (a server without
+ * Strata would open the world) in three windows: the whole startup, from the bootstrapper until {@code ServerLoadEvent}
  * (seconds to tens of seconds; arming earlier would make Paper's own dimension migration fail); the milliseconds
  * between each save and the check after it; the milliseconds between the final save and the watcher's re-arm. A
- * {@code kill -9} or a power loss in one of them leaves the world unarmed until Strata runs again. Closing them would
- * need Paper itself to write the armed series (reflection on the server's version), deferred to stage 1b. And when the
- * bootstrapper has lifted the guard but the plugin is then never created or fails to load outside {@code onEnable}'s
- * own error handling (so neither this keeper nor {@link StrataStop} runs), the worlds run without Strata until the
- * server stops; the {@link ExitGuard} arms them again when the JVM exits, after waiting up to 30 s for the server's
- * last save.
+ * {@code kill -9} or a power loss in one of them leaves the world unarmed until Strata runs again. Mode B has none of
+ * them, because there Paper writes the armed series itself.
+ *
+ * <p>If the bootstrapper has lifted the guard but the plugin then never comes to life, so that neither this keeper nor
+ * {@link StrataStop} runs, {@link PluginWatch} halts the server before it uses the worlds.
  */
 final class GuardKeeper implements Listener {
 
@@ -75,6 +79,7 @@ final class GuardKeeper implements Listener {
     private final ExitGuard exitGuard;
     private final Executor serverThread;
     private final Supplier<Optional<Path>> mainWorld;
+    private final @Nullable LevelDatHooks hooks;
     private final Set<Path> roots = ConcurrentHashMap.newKeySet();
     /** The last failure reported per world, so that a lasting problem is logged once, not every 5 seconds. */
     private final Map<Path, String> failures = new ConcurrentHashMap<>();
@@ -88,19 +93,27 @@ final class GuardKeeper implements Listener {
     /**
      * @param serverThread runs a task on the server thread (the Bukkit scheduler)
      * @param mainWorld the world folder of the server's first world, whose {@code level.dat} the server writes
+     * @param hooks mode B: Paper itself writes the protected worlds' {@code level.dat} armed; null in mode A
      */
-    GuardKeeper(GuardLog log, ExitGuard exitGuard, Executor serverThread, Supplier<Optional<Path>> mainWorld) {
+    GuardKeeper(GuardLog log, ExitGuard exitGuard, Executor serverThread, Supplier<Optional<Path>> mainWorld,
+            @Nullable LevelDatHooks hooks) {
         this.log = Objects.requireNonNull(log, "log");
         this.exitGuard = Objects.requireNonNull(exitGuard, "exitGuard");
         this.serverThread = Objects.requireNonNull(serverThread, "serverThread");
         this.mainWorld = Objects.requireNonNull(mainWorld, "mainWorld");
+        this.hooks = hooks;
         exitGuard.attachKeeper();
     }
 
-    /** Keeps {@code root} (a world folder) armed from now on: at once if the server has started, else then. */
+    /**
+     * Keeps {@code root} (a world folder) armed from now on: at once in mode B or if the server has started, else then.
+     */
     void protect(Path root) {
         Path world = root.toAbsolutePath().normalize();
         exitGuard.add(world);
+        if (hooks != null) {
+            hooks.guard(world);
+        }
         if (!roots.add(world)) {
             return;
         }
@@ -109,9 +122,27 @@ final class GuardKeeper implements Listener {
                 register(watcher, world);
             }
         }
-        if (active || disabled) {
+        if (mayArm()) {
             arm(world);
         }
+    }
+
+    /**
+     * Strata runs in this world: in mode B the server may read its armed {@code level.dat} (Paper does so again
+     * while it migrates the dimensions).
+     */
+    void serve(Path root) {
+        if (hooks != null) {
+            hooks.open(root);
+        }
+    }
+
+    /**
+     * Whether {@code level.dat} may be armed: in mode A not before the server has started, because Paper may still
+     * migrate the dimensions, and that reads the file.
+     */
+    private boolean mayArm() {
+        return active || disabled || hooks != null;
     }
 
     /** The worlds kept armed. */
@@ -156,8 +187,8 @@ final class GuardKeeper implements Listener {
 
     /** Arms every protected world that the server has saved and that is not armed (server thread). */
     void checkAll() {
-        if (!active && !disabled) {
-            return; // Paper may still migrate the dimensions, which reads level.dat
+        if (!mayArm()) {
+            return;
         }
         for (Path root : roots) {
             arm(root);
@@ -220,7 +251,14 @@ final class GuardKeeper implements Listener {
             return Optional.empty();
         } catch (IOException | RuntimeException e) {
             String failure = e.getMessage() != null ? e.getMessage() : e.toString();
-            if (!failure.equals(alreadyReported)) {
+            if (failure.equals(alreadyReported)) {
+                return Optional.of(failure);
+            }
+            if (levelDatIsArmed(root)) {
+                log.warning("World " + root + ": level.dat is protected against servers without Strata, but"
+                        + " level.dat_old, the copy a server falls back to, is not: " + failure + ". The server's next"
+                        + " save replaces it");
+            } else {
                 log.severe("World " + root + " is not protected against servers without Strata: " + failure
                         + ". A server without Strata would generate new terrain where its chunks are; do not start one"
                         + " on this world until the problem is fixed");
@@ -229,21 +267,59 @@ final class GuardKeeper implements Listener {
         }
     }
 
+    static boolean levelDatIsArmed(Path root) {
+        try {
+            return WorldGuard.isArmed(root);
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** Whether a folder holds Strata data. */
+    enum StrataData {
+        /** It holds none. */
+        NONE,
+        /** It does. */
+        FOUND,
+        /** It cannot be told; everything that decides anything takes it as "it does". */
+        ASSUMED;
+
+        /** For messages: "holds", or "may hold". */
+        String verb() {
+            return this == ASSUMED ? "may hold" : "holds";
+        }
+    }
+
     /**
      * Whether {@code folder} (a world or one of its dimension folders) holds Strata data ({@link WorldGuard#hasStrataData}:
      * only the storage folders a server with Strata writes count, ruling R27). Only a folder that does not exist holds
-     * none; any other failure of the scan of those paths (an unreadable storage folder...) is logged and taken to mean
-     * that it does, so that a world is never opened without Strata because its data could not be seen. Folders of the
-     * world folder that Strata never writes ({@code lost+found}, {@code .snapshots}, backups) are not looked at; below
-     * {@code dimensions/} any unreadable folder counts as "may hold data".
+     * none; any other failure of the scan of those paths (an unreadable storage folder, a link to a disk that is not
+     * mounted...) is logged and taken to mean that it does, so that a world is never opened without Strata because its
+     * data could not be seen. Folders of the world folder that Strata never writes ({@code lost+found},
+     * {@code .snapshots}, backups) are not looked at; below {@code dimensions/} any unreadable folder counts as "may
+     * hold data".
      */
+    static StrataData strataData(Path folder, GuardLog log) {
+        return scan(folder, log, f -> {
+            if (WorldGuard.hasStrataData(f)) {
+                return true;
+            }
+            DimensionFolders.requireNoBrokenLink(f); // the scan takes a link that leads nowhere for a missing folder
+            return false;
+        });
+    }
+
+    /** {@link #strataData} as a decision: found, or not known to be absent. */
     static boolean holdsStrataData(Path folder, GuardLog log) {
-        return holdsStrataData(folder, log, WorldGuard::hasStrataData);
+        return strataData(folder, log) != StrataData.NONE;
     }
 
     /** Like {@link #holdsStrataData(Path, GuardLog)} for one storage folder ({@code region}, {@code entities}...). */
     static boolean storageHoldsStrataData(Path storageFolder, GuardLog log) {
-        return holdsStrataData(storageFolder, log, WorldGuard::storageFolderHoldsStrataData);
+        return scan(storageFolder, log, f -> {
+            DimensionFolders.requireReachable(f);
+            return WorldGuard.storageFolderHoldsStrataData(f);
+        }) != StrataData.NONE;
     }
 
     @FunctionalInterface
@@ -251,24 +327,22 @@ final class GuardKeeper implements Listener {
         boolean holdsStrataData(Path folder) throws IOException;
     }
 
-    private static boolean holdsStrataData(Path folder, GuardLog log, Scan scan) {
+    private static StrataData scan(Path folder, GuardLog log, Scan scan) {
         try {
-            return scan.holdsStrataData(folder);
-        } catch (java.nio.file.NoSuchFileException e) {
-            if (Files.notExists(folder)) {
-                return false; // the folder itself is missing (a world that is being created)
+            return scan.holdsStrataData(folder) ? StrataData.FOUND : StrataData.NONE;
+        } catch (IOException | RuntimeException e) {
+            if (e instanceof java.nio.file.NoSuchFileException && Files.notExists(folder)
+                    && !Files.isSymbolicLink(folder)) {
+                return StrataData.NONE; // the folder itself is missing (a world that is being created)
             }
             log.warning(cannotScan(folder, e));
-            return true;
-        } catch (IOException | RuntimeException e) {
-            log.warning(cannotScan(folder, e));
-            return true;
+            return StrataData.ASSUMED;
         }
     }
 
-    private static String cannotScan(Path folder, Exception e) {
-        return "Strata cannot tell whether " + folder + " holds Strata data (" + e + "), so it assumes it does: the"
-                + " world is not opened without Strata";
+    static String cannotScan(Path folder, Exception e) {
+        return "Strata cannot tell whether " + folder + " holds Strata data (" + e + "), so it assumes it does: its"
+                + " worlds are not opened without Strata";
     }
 
     /** Whether the server has saved the world: it has {@code level.dat} or {@code level.dat_old}. */
