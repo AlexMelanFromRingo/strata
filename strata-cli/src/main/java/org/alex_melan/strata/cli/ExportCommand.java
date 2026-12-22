@@ -100,6 +100,12 @@ final class ExportCommand extends WorldCommand {
      */
     Consumer<Path> afterExternalsMoved = mca -> {};
 
+    /**
+     * For tests: called with the path of the {@code .mca} after it was moved into the world and before the old
+     * {@code .mcc} files that it no longer refers to are deleted.
+     */
+    Consumer<Path> afterMcaMoved = mca -> {};
+
     private final List<Selector> selectors = new ArrayList<>();
     private int exported;
     private int alreadyExported;
@@ -198,24 +204,28 @@ final class ExportCommand extends WorldCommand {
         Throwable cleanup = new IOException("removing the staging folder");
         Disk.deleteTreeQuietly(staging, cleanup); // left by a run that crashed; nothing else ever writes this name
         try (MergedRegion view = MergedRegion.open(ctx, existing, strata, region.x(), region.z())) {
-            Set<String> referencedMcc = Set.of();
+            if (existing != null && view.mcaIndexes().length == 0) {
+                McaSafety.requireNoDataBehindEmptyHeader(ctx, existing, before);
+            }
+            // An .mcc that the header does not list and no record or tombstone covers may be the only copy of a chunk
+            // whose header entry was damaged: it stops the region. Every other .mcc is in use or dead data (the
+            // leftover of an interrupted export or convert, or a stale vanilla artifact), deleted after the proof.
+            MergedRegion.MccFiles mccFiles = view.mccFiles();
+            view.requireNoStray(mccFiles);
             if (existing != null) {
-                if (view.mcaIndexes().length == 0) {
-                    McaSafety.requireNoDataBehindEmptyHeader(ctx, existing, before);
-                }
-                view.requireNoStrayMcc(); // an .mcc that no header slot refers to may be the only copy of a chunk
-                referencedMcc = view.referencedMccNames();
                 List<String> problems = view.validate().all();
                 if (!problems.isEmpty()) {
                     throw new RegionFailure(problems);
                 }
                 if (RegionProof.proveMca(ctx, view, existing, ctx.label(existing)).isEmpty()) {
+                    McaSafety.removeLeftovers(ctx, mccFiles, mccFiles.names(MergedRegion.MccKind.REFERENCED));
                     alreadyExported++;
                     return;
                 }
             }
             int count = view.chunkIndexes().length;
             if (count == 0 && existing == null) {
+                McaSafety.removeLeftovers(ctx, mccFiles, Set.of());
                 exported++; // nothing but tombstones: no chunk, so no file
                 return;
             }
@@ -231,7 +241,7 @@ final class ExportCommand extends WorldCommand {
                 throw new RegionFailure(lines);
             }
             requireReadableAtEveryStep(ctx, view, staged);
-            publish(ctx, staged, mca, before, referencedMcc);
+            publish(ctx, staged, mca, before, mccFiles);
             exported++;
             chunks += count;
         } finally {
@@ -305,7 +315,7 @@ final class ExportCommand extends WorldCommand {
             lines.add(ctx.label(current.file()) + ": the new .mca needs this file for a chunk that comes from the"
                     + " .strata, but the old .mca still refers to it as " + compressionName(current.storage().version())
                     + "; replacing it before the .mca is in place would leave that chunk unreadable after a crash,"
-                    + " so the region was not exported");
+                    + " so the region was not exported (run convert first, then export)");
         }
         if (!lines.isEmpty()) {
             throw new RegionFailure(lines);
@@ -325,9 +335,11 @@ final class ExportCommand extends WorldCommand {
     /**
      * Puts the proven files in the world: the new {@code .mcc} files first and the {@code .mca} last, so that the
      * {@code .mca} never refers to an external file that is not there yet, then the old {@code .mcc} files that the new
-     * {@code .mca} does not refer to go (they are orphans now, and only now is it safe to delete them).
+     * {@code .mca} does not refer to go: the ones the old header listed (orphans now) and dead data (an interrupted
+     * run's leftovers, stale files next to internal stubs), each with an {@code info:} line. Only now is it safe to
+     * delete them.
      */
-    private void publish(WorldContext ctx, Path staged, Path mca, FileStates before, Set<String> referencedMcc)
+    private void publish(WorldContext ctx, Path staged, Path mca, FileStates before, MergedRegion.MccFiles mccFiles)
             throws IOException {
         if (before != null) {
             before.requireUnchanged("exported");
@@ -341,19 +353,8 @@ final class ExportCommand extends WorldCommand {
         afterExternalsMoved.accept(mca);
         Files.move(staged, mca, StandardCopyOption.ATOMIC_MOVE);
         Disk.syncDirectory(dir);
-        if (before != null) {
-            for (Path old : before.externals()) {
-                String name = String.valueOf(old.getFileName());
-                if (referencedMcc.contains(name) && !newExternals.contains(name)) {
-                    try {
-                        Files.deleteIfExists(old);
-                    } catch (IOException e) {
-                        ctx.reporter().error(ctx.label(old) + ": no longer used by the new .mca, but it could not be"
-                                + " removed: " + Text.message(e));
-                    }
-                }
-            }
-        }
+        afterMcaMoved.accept(mca);
+        McaSafety.removeLeftovers(ctx, mccFiles, newExternals);
     }
 
     private static List<Path> externalFiles(Path mca) throws IOException {

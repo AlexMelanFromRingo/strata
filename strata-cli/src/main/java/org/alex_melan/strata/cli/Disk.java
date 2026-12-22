@@ -1,9 +1,11 @@
 package org.alex_melan.strata.cli;
 
 import static java.nio.file.StandardOpenOption.READ;
+import static java.nio.file.StandardOpenOption.WRITE;
 
 import java.io.IOException;
 import java.nio.channels.FileChannel;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
@@ -25,8 +27,18 @@ final class Disk {
 
     /** Forces the data of a file that someone else wrote (and may not have forced) to disk. */
     static void force(Path file) throws IOException {
-        try (FileChannel channel = FileChannel.open(file, READ)) {
+        // Opened for writing where that is allowed: on Windows FlushFileBuffers needs a handle with write access and
+        // does nothing for a read-only one. A file that cannot be written is forced through a read-only channel.
+        try (FileChannel channel = open(file)) {
             channel.force(true);
+        }
+    }
+
+    private static FileChannel open(Path file) throws IOException {
+        try {
+            return FileChannel.open(file, READ, WRITE);
+        } catch (FileSystemException e) {
+            return FileChannel.open(file, READ);
         }
     }
 

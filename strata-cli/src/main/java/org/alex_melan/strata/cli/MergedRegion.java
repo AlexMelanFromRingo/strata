@@ -7,8 +7,11 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.IntStream;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
@@ -260,15 +263,26 @@ final class MergedRegion implements AutoCloseable {
         }
     }
 
+    /**
+     * Where the {@code .mca} of the region is or would be: next to the {@code .strata} if there is no {@code .mca}.
+     * {@code .mcc} files are named after the chunk and sit in the same folder.
+     */
+    Path mcaPath() {
+        if (mca != null) {
+            return mca;
+        }
+        Path file = Objects.requireNonNull(strata, "a region has an .mca or a .strata");
+        RegionCoords region = RegionFileNames.parse(String.valueOf(file.getFileName()), "strata").orElseThrow();
+        return file.resolveSibling(RegionFileNames.name(region.x(), region.z(), "mca"));
+    }
+
     /** The {@code .mcc} file of the chunk at a slot: {@code c.<chunkX>.<chunkZ>.mcc} next to the {@code .mca}. */
     Path mccPath(int index) {
-        if (mca == null) {
-            throw new IllegalStateException("there is no .mca file");
-        }
-        RegionCoords region = RegionFileNames.parse(String.valueOf(mca.getFileName()), "mca").orElseThrow();
+        Path name = mcaPath();
+        RegionCoords region = RegionFileNames.parse(String.valueOf(name.getFileName()), "mca").orElseThrow();
         int chunkX = Math.addExact(Math.multiplyExact(region.x(), 32), index & 31);
         int chunkZ = Math.addExact(Math.multiplyExact(region.z(), 32), index >> 5);
-        return mca.resolveSibling("c." + chunkX + "." + chunkZ + ".mcc");
+        return name.resolveSibling("c." + chunkX + "." + chunkZ + ".mcc");
     }
 
     /**
@@ -290,55 +304,123 @@ final class MergedRegion implements AutoCloseable {
         return external;
     }
 
-    /** The names of the {@code .mcc} files that the header of the {@code .mca} refers to (they may not exist). */
-    Set<String> referencedMccNames() throws IOException {
-        Set<String> names = new HashSet<>();
-        for (int index : externalSlots().keySet()) {
-            names.add(String.valueOf(mccPath(index).getFileName()));
-        }
-        return names;
-    }
-
-    /**
-     * Requires that every {@code c.<x>.<z>.mcc} file of the region (by its coordinates) is one that a slot of the
-     * {@code .mca} header lists as external. An {@code .mcc} that no slot refers to may be the only copy of a chunk
-     * whose header entry was damaged, so a command that would delete or replace the region's files reports it instead
-     * and keeps every file, as the plugin does. If a stub is damaged, nothing is decided here: reading the chunks,
-     * which every such command does before it changes anything, reports each damaged chunk and stops the region.
-     *
-     * @throws RegionFailure naming each such file
-     */
-    void requireNoStrayMcc() throws IOException {
-        if (mca == null) {
-            return;
-        }
-        Set<String> referenced = new HashSet<>();
-        for (int index : mcaIndexes()) {
-            try {
-                AnvilRegionReader.Storage storage = mcaStorage(index);
-                if (storage != null && storage.external()) {
-                    referenced.add(String.valueOf(mccPath(index).getFileName()));
-                }
-            } catch (ChunkProblem p) {
-                return;
-            }
-        }
-        List<String> lines = new ArrayList<>();
-        List<Path> files;
+    /** The {@code c.<x>.<z>.mcc} files of the region whose {@code .mca} is (or would be) {@code mcaName}. */
+    static List<Path> externalFiles(Path mcaName) throws IOException {
         try {
-            files = AnvilRegionReader.externalFiles(mca);
+            return AnvilRegionReader.externalFiles(mcaName);
         } catch (UncheckedIOException e) {
             throw e.getCause();
         }
-        for (Path mcc : files) {
-            if (!referenced.contains(String.valueOf(mcc.getFileName()))) {
-                lines.add(ctx.label(mcc) + ": no chunk of " + mca.getFileName() + " lists it as external in the"
-                        + " header (a damaged header?); it may be the only copy of a chunk, so nothing was changed");
+    }
+
+    /** What an {@code .mcc} file of the region is (ruling R17-c). */
+    enum MccKind {
+        /** The header of the {@code .mca} lists its slot as external: in use, and goes with the {@code .mca}. */
+        REFERENCED,
+        /**
+         * Dead data: the header lists its slot as internal (a stale artifact: vanilla writes the header before it
+         * deletes the {@code .mcc} of a chunk that shrank), or the slot is not listed and a {@code .strata} record or
+         * tombstone covers the chunk (the leftover of an interrupted export or convert). It may be deleted after the
+         * proof.
+         */
+        DEAD,
+        /**
+         * Needed: the slot is not listed in the header and the {@code .strata} has nothing for the chunk. After damage
+         * to the header the file may be the only copy of the chunk.
+         */
+        STRAY
+    }
+
+    /** One {@code .mcc} file of the region, what it is, and why. */
+    record Mcc(Path file, MccKind kind, String reason) {}
+
+    /**
+     * The {@code .mcc} files of the region. If a stub of the {@code .mca} is damaged nothing can be decided
+     * ({@code determined} is false, the list is empty): reading the chunks, which every command does before it changes
+     * anything, reports each damaged chunk and stops the region.
+     */
+    record MccFiles(List<Mcc> files, boolean determined) {
+        List<Mcc> ofKind(MccKind kind) {
+            return files.stream().filter(m -> m.kind() == kind).toList();
+        }
+
+        Set<String> names(MccKind kind) {
+            Set<String> names = new HashSet<>();
+            ofKind(kind).forEach(m -> names.add(String.valueOf(m.file().getFileName())));
+            return names;
+        }
+    }
+
+    private static final Pattern MCC_NAME = Pattern.compile("c\\.(-?\\d+)\\.(-?\\d+)\\.mcc");
+
+    /**
+     * Sorts every {@code c.<x>.<z>.mcc} file of the region (found by its coordinates) into {@link MccKind}s, by the
+     * current header of the {@code .mca} and the current entries of the {@code .strata}.
+     */
+    MccFiles mccFiles() throws IOException {
+        Path name = mcaPath();
+        List<Path> files = externalFiles(name);
+        List<Mcc> classified = new ArrayList<>();
+        for (Path file : files) {
+            Matcher m = MCC_NAME.matcher(String.valueOf(file.getFileName()));
+            if (!m.matches()) {
+                continue;
+            }
+            int index = Math.floorMod(Integer.parseInt(m.group(2)), 32) * 32
+                    + Math.floorMod(Integer.parseInt(m.group(1)), 32);
+            AnvilRegionReader.Storage storage;
+            try {
+                storage = mcaStorage(index);
+            } catch (ChunkProblem p) {
+                return new MccFiles(List.of(), false);
+            }
+            if (storage != null) {
+                String header = "the header of " + name.getFileName() + " lists " + Text.chunk(index);
+                classified.add(storage.external()
+                        ? new Mcc(file, MccKind.REFERENCED, header + " as external")
+                        : new Mcc(file, MccKind.DEAD, header + " as internal, so it is a stale leftover of a chunk"
+                                + " that shrank"));
+                continue;
+            }
+            ChunkEntry entry = strataEntry(index);
+            if (entry != null && !entry.corrupted()) {
+                classified.add(new Mcc(file, MccKind.DEAD, "the .strata has a "
+                        + (entry.tombstone() ? "tombstone" : "record") + " for " + Text.chunk(index)
+                        + " and the .mca does not list it as external, so it is the leftover of an interrupted"
+                        + " export or convert"));
+            } else {
+                classified.add(new Mcc(file, MccKind.STRAY, ""));
             }
         }
+        return new MccFiles(classified, true);
+    }
+
+    /**
+     * Refuses the region if an {@code .mcc} may be the only copy of a chunk ({@link MccKind#STRAY}): a command that
+     * would delete or replace the region's files reports it instead and keeps every file, as the plugin does.
+     *
+     * @throws RegionFailure naming each such file
+     */
+    void requireNoStray(MccFiles files) throws IOException {
+        List<String> lines = strayLines(files, "so nothing was changed");
         if (!lines.isEmpty()) {
             throw new RegionFailure(lines);
         }
+    }
+
+    /** One report line per {@link MccKind#STRAY} file; {@code consequence} says what that means for the command. */
+    List<String> strayLines(MccFiles files, String consequence) {
+        List<String> lines = new ArrayList<>();
+        Path name = mcaPath();
+        for (Mcc mcc : files.ofKind(MccKind.STRAY)) {
+            lines.add(ctx.label(mcc.file()) + ": "
+                    + (mca != null
+                            ? "no chunk of " + name.getFileName() + " lists it as external in the header"
+                            : "there is no " + name.getFileName())
+                    + ", and the .strata has no record or tombstone for its chunk (a damaged header?); it may be the"
+                    + " only copy of a chunk, " + consequence);
+        }
+        return lines;
     }
 
     /**

@@ -3,6 +3,7 @@ package org.alex_melan.strata.cli;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Set;
 
 /** Rules for an {@code .mca} that a command is about to replace or delete. */
 final class McaSafety {
@@ -30,6 +31,30 @@ final class McaSafety {
         throw new RegionFailure(ctx.label(mca) + ": the header lists no chunks, but the file has data (" + size
                 + " bytes" + (before.externals().isEmpty() ? "" : ", " + before.externals().size() + " .mcc files")
                 + "); it may be damaged, so nothing was changed");
+    }
+
+    /**
+     * Deletes the {@code .mcc} files of a region that nothing needs any more, after the proof: the ones that the old
+     * {@code .mca} header referred to and the new one does not, and dead data (see {@link MergedRegion.MccKind}),
+     * each dead file with an {@code info:} line that names it and says why. Files in {@code keep} and files that may be
+     * the only copy of a chunk are left alone. A failure is reported, not thrown: the work itself was done, and the
+     * next run finds the file again as the dead data it is.
+     */
+    static void removeLeftovers(WorldContext ctx, MergedRegion.MccFiles files, Set<String> keep) {
+        for (MergedRegion.Mcc mcc : files.files()) {
+            if (mcc.kind() == MergedRegion.MccKind.STRAY || keep.contains(String.valueOf(mcc.file().getFileName()))) {
+                continue;
+            }
+            try {
+                if (Files.deleteIfExists(mcc.file()) && mcc.kind() == MergedRegion.MccKind.DEAD) {
+                    ctx.out().println("info: " + ctx.label(mcc.file()) + ": deleted, it was dead data: "
+                            + mcc.reason());
+                }
+            } catch (IOException e) {
+                ctx.reporter().error(ctx.label(mcc.file()) + ": no longer needed, but it could not be removed: "
+                        + Text.message(e));
+            }
+        }
     }
 
     private static boolean allZero(Path file) throws IOException {

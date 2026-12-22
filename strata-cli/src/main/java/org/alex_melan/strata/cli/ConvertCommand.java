@@ -102,6 +102,9 @@ final class ConvertCommand extends WorldCommand {
     /** For tests: how the {@code .strata} that replaces an {@code .mca} is forced to disk before that goes. */
     Disk.FileSync sync = Disk::force;
 
+    /** For tests: called with the {@code .mca} right after it was deleted and before its {@code .mcc} files go. */
+    Consumer<Path> afterMcaDeleted = mca -> {};
+
     private final Set<StorageType> unusableDictionary = EnumSet.noneOf(StorageType.class);
     private int converted;
     private int completed;
@@ -146,7 +149,7 @@ final class ConvertCommand extends WorldCommand {
         Path strata = region.strata();
         try {
             if (mca == null) {
-                alreadyConverted++;
+                settleStrataOnly(ctx, region, strata);
             } else {
                 convertMerged(ctx, region, mca, strata);
             }
@@ -156,6 +159,36 @@ final class ConvertCommand extends WorldCommand {
         } catch (IOException | RuntimeException e) {
             failed++;
             ctx.reporter().error(ctx.label(mca != null ? mca : strata) + ": " + Text.message(e));
+        }
+    }
+
+    /**
+     * A region that is converted already ({@code .strata} only). Only {@code .mcc} files can be left of it, by a
+     * convert that crashed between the deletion of the {@code .mca} and that of its {@code .mcc} files: they are dead
+     * data if a record or tombstone covers their chunk, and are deleted after every record has been read once. One that
+     * the {@code .strata} knows nothing about may be the only copy of a chunk and stops the region.
+     */
+    private void settleStrataOnly(WorldContext ctx, RegionFiles region, Path strata) throws IOException {
+        if (MergedRegion.externalFiles(region.mcaPath()).isEmpty()) {
+            alreadyConverted++;
+            return;
+        }
+        try (MergedRegion view = MergedRegion.open(ctx, null, strata, region.x(), region.z())) {
+            MergedRegion.MccFiles mccFiles = view.mccFiles();
+            if (keepOriginal) {
+                if (!mccFiles.ofKind(MergedRegion.MccKind.STRAY).isEmpty()) {
+                    ctx.reporter().warning(String.join("; ", view.strayLines(mccFiles, "so it is kept")));
+                }
+                alreadyConverted++;
+                return;
+            }
+            view.requireNoStray(mccFiles);
+            List<String> problems = view.validate().all();
+            if (!problems.isEmpty()) {
+                throw new RegionFailure(problems);
+            }
+            alreadyConverted++;
+            McaSafety.removeLeftovers(ctx, mccFiles, Set.of());
         }
     }
 
@@ -171,17 +204,20 @@ final class ConvertCommand extends WorldCommand {
         boolean emptyMca = false;
         boolean rewritten = false;
         int count = 0;
-        Set<String> referencedMcc = Set.of();
+        MergedRegion.MccFiles mccFiles = new MergedRegion.MccFiles(List.of(), true);
         try (MergedRegion view = MergedRegion.open(ctx, mca, strata, region.x(), region.z())) {
             if (view.mcaIndexes().length == 0) {
                 McaSafety.requireNoDataBehindEmptyHeader(ctx, mca, before);
                 emptyMca = true;
             } else {
+                // An .mcc that the header does not list and no record or tombstone covers may be the only copy of a
+                // chunk whose header entry was damaged: it stops the region. Every other .mcc is in use or dead data.
+                mccFiles = view.mccFiles();
                 if (!keepOriginal) {
-                    // Only the .mcc files that the header refers to go with the .mca; one that it does not refer to may
-                    // be the only copy of a chunk whose header entry was damaged.
-                    view.requireNoStrayMcc();
-                    referencedMcc = view.referencedMccNames();
+                    view.requireNoStray(mccFiles);
+                } else if (!mccFiles.ofKind(MergedRegion.MccKind.STRAY).isEmpty()) {
+                    ctx.reporter().warning(String.join("; ", view.strayLines(mccFiles, "so convert without"
+                            + " --keep-original refuses this region until the header is repaired")));
                 }
                 if (!view.hasUncoveredMcaChunks()) {
                     List<String> problems = view.validate().all();
@@ -233,7 +269,7 @@ final class ConvertCommand extends WorldCommand {
             completed++;
         }
         if (!keepOriginal) {
-            deleteOriginals(ctx, mca, before, referencedMcc);
+            deleteOriginals(ctx, mca, before, mccFiles);
         }
     }
 
@@ -323,23 +359,20 @@ final class ConvertCommand extends WorldCommand {
 
     /**
      * Deletes the {@code .mca} first and its {@code .mcc} files after it: a crash in between leaves {@code .mcc}
-     * files that nothing refers to, whereas the other order would leave an {@code .mca} that points to nothing. Only
-     * {@code .mcc} files that the header of the {@code .mca} refers to are deleted. Failures are reported here, not
-     * thrown: the region itself was converted.
+     * files that nothing refers to, which the next run recognises as dead data (a {@code .strata} record or tombstone
+     * covers their chunk) and deletes, whereas the other order would leave an {@code .mca} that points to nothing. The
+     * {@code .mcc} files are those of the classification made before anything was changed; none of them may be the
+     * only copy of a chunk. Failures are reported here, not thrown: the region itself was converted.
      */
-    private void deleteOriginals(WorldContext ctx, Path mca, FileStates before, Set<String> referencedMcc) {
+    private void deleteOriginals(WorldContext ctx, Path mca, FileStates before, MergedRegion.MccFiles mccFiles) {
         try {
             before.requireUnchanged();
-            for (Path external : before.externals()) {
-                if (!referencedMcc.contains(String.valueOf(external.getFileName()))) {
-                    throw new IOException(external.getFileName() + " is not listed as external by the header of "
-                            + mca.getFileName() + ", so nothing was deleted");
-                }
+            if (!mccFiles.determined()) {
+                throw new IOException("which .mcc files belong to " + mca.getFileName() + " could not be told");
             }
             Files.delete(mca);
-            for (Path external : before.externals()) {
-                Files.delete(external);
-            }
+            afterMcaDeleted.accept(mca);
+            McaSafety.removeLeftovers(ctx, mccFiles, Set.of());
         } catch (IOException e) {
             ctx.reporter().error(ctx.label(mca) + ": the .strata file is in place, but the original was not removed: "
                     + Text.message(e));
