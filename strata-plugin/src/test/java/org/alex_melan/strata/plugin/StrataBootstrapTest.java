@@ -324,7 +324,8 @@ class StrataBootstrapTest {
             assertThat(held.isValid()).isTrue();
         }
         assertThat(world.resolve("level.dat")).hasBinaryContent(levelDat);
-        assertThat(log.warnings()).anySatisfy(m -> assertThat(m).contains("in use"));
+        assertThat(log.warnings()).anySatisfy(m -> assertThat(m).contains("already open in this Java process")
+                .doesNotContain("another process"));
     }
 
     @Test
@@ -340,6 +341,37 @@ class StrataBootstrapTest {
                 java.nio.channels.FileLock taken = paper.tryLock()) {
             assertThat(taken).as("Paper's DirectoryLock.create gets the lock").isNotNull();
         }
+    }
+
+    @Test
+    void theWorldIsLockedAgainstOtherServersWhileTheGuardIsLifted() throws IOException {
+        Path lockFile = Files.write(world.resolve("session.lock"), new byte[3]);
+        List<Boolean> lockedWhileDeciding = new ArrayList<>();
+
+        bootstrap(mode -> {
+            // the gate is asked between the decision to look at the world and the write of level.dat
+            try (SessionLock probe = SessionLock.probe(world)) {
+                lockedWhileDeciding.add(probe.state() == SessionLock.State.HELD_IN_THIS_JVM);
+            }
+            return TESTED_BUILD.apply(mode);
+        });
+
+        assertThat(lockedWhileDeciding).containsExactly(true);
+        assertThat(WorldGuard.isArmed(world)).isFalse();
+    }
+
+    @Test
+    void aDamagedOldLevelDatDoesNotStopTheServer() throws IOException {
+        // Paper reads level.dat, which is fine, and its next save replaces level.dat_old
+        Files.write(world.resolve("level.dat_old"), new byte[] {1, 2, 3});
+
+        StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD);
+
+        assertThat(WorldGuard.isArmed(world)).isFalse();
+        assertThat(handover.disarmedRoot()).isEqualTo(world.toAbsolutePath().normalize());
+        assertThat(world.resolve("level.dat_old")).hasBinaryContent(new byte[] {1, 2, 3});
+        assertThat(log.severe()).isEmpty();
+        assertThat(log.warnings()).anySatisfy(m -> assertThat(m).contains("level.dat_old"));
     }
 
     @Test

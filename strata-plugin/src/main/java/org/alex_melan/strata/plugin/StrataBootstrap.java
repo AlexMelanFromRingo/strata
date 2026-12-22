@@ -137,9 +137,8 @@ public final class StrataBootstrap implements PluginBootstrap {
         // (after Bootstrap.bootStrap, the EULA check, Services.create: probably seconds; that gap is accepted, T12-a).
         try (SessionLock lock = SessionLock.probe(root)) {
             if (lock.inUse()) {
-                log.warning(world + " is in use by another process (" + lock.describe() + "). Strata leaves its"
-                        + " level.dat exactly as it is; this server will refuse to open the world (Paper's own"
-                        + " session.lock)");
+                log.warning(world + " " + lock.describeUse() + ". Strata leaves its level.dat exactly as it is; this"
+                        + " server will refuse to open the world (Paper's own session.lock)");
                 return new Handover(exitGuard, launch, null);
             }
             return guardFreeWorld(launch, root, world, configFile, gate, log, exitGuard);
@@ -177,8 +176,9 @@ public final class StrataBootstrap implements PluginBootstrap {
                     + " world was created by an incompatible version'): " + refusal.get());
             return new Handover(exitGuard, launch, null);
         }
+        Optional<IOException> oldFile;
         try {
-            WorldGuard.disarm(root);
+            oldFile = WorldGuard.disarmForServer(root);
         } catch (IOException e) {
             log.severe(world + " holds Strata data and stays protected, so the server will refuse to open it ('This"
                     + " world was created by an incompatible version'): its protection cannot be lifted: "
@@ -186,6 +186,8 @@ public final class StrataBootstrap implements PluginBootstrap {
             return new Handover(exitGuard, launch, null);
         }
         exitGuard.add(root);
+        oldFile.ifPresent(e -> log.warning(world + ": the server can read level.dat, but level.dat_old, the copy it"
+                + " falls back to, has a problem (" + e.getMessage() + "). The server's next save replaces it"));
         log.info(world + " holds Strata data: its protection against servers without Strata is lifted for this run"
                 + " and put back once the server has started");
         return new Handover(exitGuard, launch, root);

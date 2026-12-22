@@ -35,6 +35,8 @@ final class OtherProcessLock implements AutoCloseable {
             }
             """;
 
+    private static final String STDERR = "lock-tool.err";
+
     private final Process process;
 
     private OtherProcessLock(Process process) {
@@ -47,7 +49,7 @@ final class OtherProcessLock implements AutoCloseable {
         String line = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8)).readLine();
         if (!"locked".equals(line)) {
             p.destroyForcibly();
-            throw new IOException("the other JVM could not lock " + file + ": " + line);
+            throw new IOException("the other JVM could not lock " + file + ": " + line + errors(scratch));
         }
         return new OtherProcessLock(p);
     }
@@ -57,7 +59,16 @@ final class OtherProcessLock implements AutoCloseable {
         Process p = start("probe", file, scratch);
         String line = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8)).readLine();
         p.waitFor(30, TimeUnit.SECONDS);
+        if (!"held".equals(line) && !"free".equals(line)) { // never read a JVM that failed as "free"
+            throw new IOException("the other JVM could not probe " + file + ": " + line + errors(scratch));
+        }
         return "held".equals(line);
+    }
+
+    /** What the other JVMs printed to stderr, for failure messages. */
+    private static String errors(Path scratch) throws IOException {
+        Path file = scratch.resolve(STDERR);
+        return Files.exists(file) ? "; its stderr:\n" + Files.readString(file) : "";
     }
 
     private static Process start(String mode, Path file, Path scratch) throws IOException {
@@ -67,7 +78,7 @@ final class OtherProcessLock implements AutoCloseable {
         }
         Path java = Path.of(System.getProperty("java.home"), "bin", "java");
         return new ProcessBuilder(java.toString(), source.toString(), mode, file.toString())
-                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.appendTo(scratch.resolve(STDERR).toFile()))
                 .start();
     }
 

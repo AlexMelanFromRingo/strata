@@ -98,9 +98,16 @@ class GuardKeeperTest {
 
     @Test
     @EnabledOnOs({OS.LINUX, OS.WINDOWS}) // native file watching; elsewhere the JDK polls every few seconds
-    void theWatcherHasTheServerThreadArmASave() throws Exception {
+    void theWatcherAsksTheServerThreadToArmASave() throws Exception {
         keeper.protect(world);
         keeper.activate();
+        for (int quiet = 0; quiet < 10; quiet++) { // the keeper's own write of level.dat is an event as well
+            Thread.sleep(50);
+            if (!serverThread.isEmpty()) {
+                runServerThread();
+                quiet = 0;
+            }
+        }
 
         paperSave(world, 2);
 
@@ -160,6 +167,25 @@ class GuardKeeperTest {
         StrataBootstrapTest.writeLevelDat(world);
         keeper.checkAll();
         assertThat(WorldGuard.isArmed(world)).isTrue();
+        assertThat(log.infos()).anySatisfy(m -> assertThat(m).contains("protected again"));
+    }
+
+    @Test
+    void aDamagedOldLevelDatIsNoReasonToSayTheWorldIsUnprotected() throws IOException {
+        // the file the server reads is protected; the next save replaces the damaged one
+        Files.write(world.resolve("level.dat_old"), new byte[] {1, 2, 3});
+        keeper.protect(world);
+
+        keeper.activate();
+        keeper.checkAll();
+
+        assertThat(WorldGuard.isArmed(world)).isTrue();
+        assertThat(log.severe()).isEmpty();
+        assertThat(log.warnings()).singleElement().satisfies(m -> assertThat(m).contains("level.dat_old")
+                .contains("level.dat is protected"));
+        paperSave(world, 9);
+        keeper.checkAll();
+        assertThat(series(world.resolve("level.dat_old"))).isEqualTo(WorldGuard.ARMED_SERIES);
         assertThat(log.infos()).anySatisfy(m -> assertThat(m).contains("protected again"));
     }
 
@@ -331,6 +357,20 @@ class GuardKeeperTest {
 
         assertThat(WorldGuard.isArmed(world)).isTrue();
         assertThat(log.warnings()).anySatisfy(m -> assertThat(m).contains("final save"));
+    }
+
+    @Test
+    void atExitAWorldWhoseLockCannotBeCheckedIsNotSaidToBeInUse() throws IOException {
+        serverCreated.set(false);
+        exit.add(world);
+        Path lockFile = Files.createDirectories(world.resolve("session.lock")); // cannot be opened for writing
+        byte[] levelDat = Files.readAllBytes(world.resolve("level.dat"));
+
+        exit.run();
+
+        assertThat(world.resolve("level.dat")).hasBinaryContent(levelDat);
+        assertThat(log.warnings()).anySatisfy(m -> assertThat(m).contains(lockFile + " cannot be checked")
+                .contains("may be in use").contains("unprotected").doesNotContain("is in use by another process"));
     }
 
     // ---- helpers -------------------------------------------------------------------------------------------------

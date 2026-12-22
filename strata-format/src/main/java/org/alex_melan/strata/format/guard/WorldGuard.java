@@ -202,6 +202,37 @@ public final class WorldGuard {
         }
     }
 
+    /**
+     * Disarms the world for the server that is about to read it (the plugin's bootstrapper): like {@link #disarm},
+     * except that a problem with {@code level.dat_old} alone does not keep the server out. The server does not read
+     * that file as long as {@code level.dat} is readable, and its next save replaces it.
+     *
+     * @return the problem with {@code level.dat_old}, if there is one; {@code level.dat} is disarmed all the same
+     * @throws IOException as {@link #disarm}, for the file the server reads first; nothing is changed then
+     */
+    public static Optional<IOException> disarmForServer(Path worldRoot) throws IOException {
+        synchronized (LOCK) {
+            Path file = levelFiles(worldRoot).getFirst();
+            CompoundTag root = NbtIo.readGzip(file);
+            Series series = Series.of(root, file);
+            Optional<Original> original = readRecord(worldRoot);
+            if (series.armed() && original.isPresent()) {
+                series.restore(original.get());
+                NbtIo.writeGzipAtomic(file, root);
+                series = Series.of(root, file);
+            }
+            try {
+                disarm(worldRoot); // level.dat_old; both files if there is no record, which is an error
+                return Optional.empty();
+            } catch (IOException e) {
+                if (series.armed()) {
+                    throw e;
+                }
+                return Optional.of(e);
+            }
+        }
+    }
+
     /** The folders a server keeps region files in, below a world or dimension folder. */
     private static final List<String> STORAGE_FOLDERS = List.of("region", "entities", "poi");
 

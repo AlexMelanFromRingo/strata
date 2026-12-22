@@ -114,6 +114,15 @@ final class SessionLock implements AutoCloseable {
         };
     }
 
+    /** For a world that is {@link #inUse}: by whom, as a clause that follows the name of the world. */
+    String describeUse() {
+        return switch (state) {
+            case HELD_IN_THIS_JVM -> "is already open in this Java process (" + describe() + ")";
+            case UNKNOWN -> "may be in use by another process (" + describe() + ")";
+            default -> "is in use by another process (" + describe() + ")";
+        };
+    }
+
     /** Releases the lock the probe took, if it took one. Idempotent. */
     @Override
     public void close() {

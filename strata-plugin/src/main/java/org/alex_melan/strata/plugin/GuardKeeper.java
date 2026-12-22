@@ -220,12 +220,27 @@ final class GuardKeeper implements Listener {
             return Optional.empty();
         } catch (IOException | RuntimeException e) {
             String failure = e.getMessage() != null ? e.getMessage() : e.toString();
-            if (!failure.equals(alreadyReported)) {
+            if (failure.equals(alreadyReported)) {
+                return Optional.of(failure);
+            }
+            if (levelDatIsArmed(root)) {
+                log.warning("World " + root + ": level.dat is protected against servers without Strata, but"
+                        + " level.dat_old, the copy a server falls back to, is not: " + failure + ". The server's next"
+                        + " save replaces it");
+            } else {
                 log.severe("World " + root + " is not protected against servers without Strata: " + failure
                         + ". A server without Strata would generate new terrain where its chunks are; do not start one"
                         + " on this world until the problem is fixed");
             }
             return Optional.of(failure);
+        }
+    }
+
+    private static boolean levelDatIsArmed(Path root) {
+        try {
+            return WorldGuard.isArmed(root);
+        } catch (IOException | RuntimeException e) {
+            return false;
         }
     }
 
