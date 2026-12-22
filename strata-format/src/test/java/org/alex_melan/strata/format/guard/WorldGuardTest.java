@@ -478,6 +478,26 @@ class WorldGuardTest {
     }
 
     @Test
+    void theScanDoesNotDescendIntoStorageFolders(@TempDir Path w) throws IOException {
+        // R37 (B3): a storage folder is listed once for *.strata; what lies below it (thousands of region files on a
+        // big world, or anything else) is not walked
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
+        Path region = Files.createDirectories(w.resolve("dimensions/minecraft/overworld/region"));
+        Files.write(region.resolve("r.0.0.mca"), new byte[8192]);
+        Path inside = Files.createDirectories(region.resolve("old"));
+        Files.write(inside.resolve("r.0.0.strata"), new byte[1]); // not a storage folder of a dimension
+        try {
+            Assumptions.assumeTrue(lockOut(inside), "permissions do not apply here");
+
+            assertThat(WorldGuard.hasStrataData(w)).isFalse(); // neither walked into nor failed on
+        } finally {
+            unlock(inside);
+        }
+        Files.write(region.resolve("r.0.0.strata"), new byte[1]);
+        assertThat(WorldGuard.hasStrataData(w)).isTrue();
+    }
+
+    @Test
     void anUnreadableFolderAnywhereBelowDimensionsMayHideStrataData(@TempDir Path w) throws IOException {
         NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
         Path folder = Files.createDirectories(w.resolve("dimensions/foo/bar/baz"));

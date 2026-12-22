@@ -234,6 +234,22 @@ class StrataBootstrapTest {
     }
 
     @Test
+    void dimensionFoldersAreFoundWithoutWalkingIntoStorageFolders() throws IOException {
+        Path dimensions = world.resolve("dimensions");
+        Files.createDirectories(dimensions.resolve("foo/bar/baz/poi"));
+        Path inside = Files.createDirectories(dimensions.resolve("minecraft/overworld/region/sub/region"));
+        Path locked = inside.getParent();
+        try {
+            org.junit.jupiter.api.Assumptions.assumeTrue(PluginGlueTest.lockOut(locked), "permissions do not apply");
+
+            assertThat(StrataBootstrap.dimensionFolders(dimensions)).containsExactly(
+                    dimensions.resolve("foo/bar/baz"), dimensions.resolve("minecraft/overworld"));
+        } finally {
+            PluginGlueTest.unlock(locked);
+        }
+    }
+
+    @Test
     void aNestedDimensionWithStrataDataMustBeListed() throws IOException {
         Files.delete(world.resolve("dimensions/minecraft/overworld/region/r.0.0.strata"));
         Files.createDirectories(world.resolve("dimensions/foo/bar/baz/entities"));

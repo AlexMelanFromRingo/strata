@@ -315,7 +315,8 @@ public final class StrataBootstrap implements PluginBootstrap {
 
     /**
      * Every folder below {@code dimensions} that holds a storage folder ({@code region}, {@code entities},
-     * {@code poi}), at any depth (R34), sorted. Links are followed; a link back up is skipped.
+     * {@code poi}), at any depth (R34), sorted. Storage folders are not walked into (R37). Links are followed; a link
+     * back up is skipped.
      *
      * @throws IOException if a folder cannot be read
      */
@@ -330,6 +331,7 @@ public final class StrataBootstrap implements PluginBootstrap {
                         if (!dir.equals(dimensions) && parent != null
                                 && WorldGuard.isStorageFolderName(String.valueOf(dir.getFileName()))) {
                             found.add(parent);
+                            return java.nio.file.FileVisitResult.SKIP_SUBTREE; // its region files: not walked (R37)
                         }
                         return java.nio.file.FileVisitResult.CONTINUE;
                     }

@@ -254,8 +254,10 @@ public final class WorldGuard {
 
     /**
      * Whether a {@code *.strata} file lies directly in a storage folder anywhere below {@code dimensions} (R34). A
-     * missing folder holds none; links are followed (a link back up is skipped); a folder or file that vanishes during
-     * the walk is skipped; any other failure is thrown.
+     * storage folder is listed once and not walked into (R37: a big world has thousands of region files there, and
+     * nothing below a storage folder is a storage folder of a dimension). A missing folder holds none; links are
+     * followed (a link back up is skipped); a folder or file that vanishes during the walk is skipped; any other
+     * failure is thrown — an unreadable folder below {@code dimensions/} may hide Strata data.
      */
     private static boolean dimensionsHoldStrataFiles(Path dimensions, Consumer<Path> beforeVisit) throws IOException {
         if (!Files.exists(dimensions)) {
@@ -265,16 +267,15 @@ public final class WorldGuard {
         Files.walkFileTree(dimensions, EnumSet.of(FileVisitOption.FOLLOW_LINKS), Integer.MAX_VALUE,
                 new SimpleFileVisitor<>() {
                     @Override
-                    public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-                        beforeVisit.accept(file);
-                        Path parent = file.getParent();
-                        if (attrs.isRegularFile() && file.getFileName().toString().endsWith(".strata")
-                                && parent != null && !parent.equals(dimensions)
-                                && isStorageFolderName(String.valueOf(parent.getFileName()))) {
+                    public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
+                        if (dir.equals(dimensions) || !isStorageFolderName(String.valueOf(dir.getFileName()))) {
+                            return FileVisitResult.CONTINUE;
+                        }
+                        if (holdsStrataFiles(dir, beforeVisit)) {
                             found[0] = true;
                             return FileVisitResult.TERMINATE;
                         }
-                        return FileVisitResult.CONTINUE;
+                        return FileVisitResult.SKIP_SUBTREE;
                     }
 
                     @Override
