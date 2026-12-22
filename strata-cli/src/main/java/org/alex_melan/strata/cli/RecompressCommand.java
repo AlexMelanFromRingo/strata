@@ -39,7 +39,7 @@ final class RecompressCommand extends WorldCommand {
     @Override
     void run(WorldContext ctx) {
         ctx.removeTemporaryFiles();
-        try (Densifier densifier = new Densifier(ctx, threads)) {
+        try (Densifier densifier = new Densifier(ctx, threads, "recompress")) {
             for (StorageDir storage : ctx.storageDirs()) {
                 try {
                     for (RegionFiles region : WorldScanner.regions(storage)) {

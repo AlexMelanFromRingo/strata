@@ -92,6 +92,20 @@ class ForcedAppendsTest {
     }
 
     @Test
+    void aSessionThatIsToldToForceItsWritesSaysSoFromTheNextCheckpointOn(@TempDir Path dir) throws IOException {
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, NO_SYNC)) {
+            region.write(1, 0, randomChunk(1, 100), 1);
+            region.forceWrites();
+            region.write(2, 0, randomChunk(2, 100), 1);
+            assertThat(flag(file)).as("the first record was not forced when it was appended").isFalse();
+            region.flush();
+            region.write(3, 0, randomChunk(3, 100), 1);
+            assertThat(flag(file)).isTrue();
+        }
+    }
+
+    @Test
     void theSameDamageAfterUnforcedAppendsIsSkippedAsBefore(@TempDir Path dir) throws IOException {
         Path file = threeRecordsThenACrash(dir, NO_SYNC);
         assertThat(flag(file)).isFalse();

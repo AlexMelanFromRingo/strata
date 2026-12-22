@@ -75,8 +75,8 @@ public final class WorldBackend {
      * {@code <world>/dimensions/minecraft/the_nether/entities}), shared with everyone else who uses that file; give it
      * back with {@link #release}.
      *
-     * @param sync whether writes are forced to disk before they return; a bridge that is already open keeps its
-     *     setting
+     * @param sync whether every write is to be forced to disk before it returns; it then is, for everyone, until the file
+     *     is closed
      */
     public RegionBridge acquire(StorageType type, Path storageDir, int regionX, int regionZ, boolean sync)
             throws IOException {

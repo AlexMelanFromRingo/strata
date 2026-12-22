@@ -12,15 +12,20 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.TreeMap;
 import org.alex_melan.strata.cli.TestWorlds.Chunk;
 import org.alex_melan.strata.format.StrataFormatException;
+import org.alex_melan.strata.format.codec.ChunkCodec;
 import org.alex_melan.strata.format.codec.CodecId;
+import org.alex_melan.strata.format.codec.EncodedChunk;
 import org.alex_melan.strata.format.container.ChunkEntry;
 import org.alex_melan.strata.format.container.ContainerOptions;
 import org.alex_melan.strata.format.container.RegionContainer;
+import org.alex_melan.strata.format.dict.DictionaryStore;
 import org.alex_melan.strata.format.nbt.CompoundTag;
 import org.alex_melan.strata.format.nbt.NbtEquality;
 import org.alex_melan.strata.format.nbt.NbtIo;
@@ -167,6 +172,94 @@ class RecompressTest {
             assertThatThrownBy(() -> container.read(damaged.index() & 31, damaged.index() >> 5))
                     .isInstanceOf(StrataFormatException.class);
         }
+        assertThat(codecs(w.resolve(REGION).resolve("r.-1.0.strata"), -1, 0)).containsOnlyKeys(CodecId.DENSE);
+    }
+
+    private static final ContainerOptions NO_SYNC = new ContainerOptions(false, 1024, 0.25, 262_144);
+
+    /** What a run leaves that was killed, or had no room for the copy, between the last chunk and the compaction. */
+    @Test
+    void theNextRunCompactsWhatAnInterruptedOneLeft(@TempDir Path w) throws IOException {
+        TestWorlds.withTerrain(w);
+        CliRun.of("convert", w);
+        Path strata = w.resolve(REGION).resolve("r.0.0.strata");
+        long original = Files.size(strata);
+        try (RegionContainer container = RegionContainer.open(strata, 0, 0, NO_SYNC)) {
+            for (int index : container.presentIndexes().toArray()) {
+                ChunkEntry entry = container.entry(index & 31, index >> 5).orElseThrow();
+                Optional<EncodedChunk> dense;
+                try {
+                    dense = ChunkCodec.denser(container.read(index & 31, index >> 5), DictionaryStore.forWorld(w),
+                            OptionalLong.empty());
+                } catch (StrataFormatException | IllegalStateException e) {
+                    continue; // the one that is no NBT
+                }
+                if (dense.isPresent()) {
+                    container.write(index & 31, index >> 5, dense.get(), entry.timestamp());
+                }
+            }
+        }
+        assertThat(Files.size(strata)).isGreaterThan(original);
+
+        CliRun again = CliRun.of("recompress", w);
+
+        assertThat(again.exit()).as(again.all()).isZero();
+        assertThat(again.out()).contains("Compacted 1 regions that had the dense codec already")
+                .contains("40 chunks already had the dense codec");
+        assertThat(Files.size(strata)).isLessThan(original);
+    }
+
+    @Test
+    void crashDamageIsReportedAndACopyKept(@TempDir Path w) throws IOException {
+        TestWorlds.withTerrain(w);
+        CliRun.of("convert", w);
+        Path strata = w.resolve(REGION).resolve("r.0.0.strata");
+        byte[] image;
+        long damaged;
+        try (RegionContainer container = RegionContainer.open(strata, 0, 0, NO_SYNC)) {
+            int[] present = container.presentIndexes().toArray();
+            int a = present[0];
+            int b = present[1];
+            container.write(a & 31, a >> 5, container.read(a & 31, a >> 5), 2_000_000_000);
+            damaged = container.entry(a & 31, a >> 5).orElseThrow().offset();
+            container.write(b & 31, b >> 5, container.read(b & 31, b >> 5), 2_000_000_000);
+            image = Files.readAllBytes(strata); // the crash
+        }
+        Arrays.fill(image, (int) damaged, (int) damaged + 64, (byte) 0);
+        Files.write(strata, image);
+
+        CliRun recompress = CliRun.of("recompress", w);
+
+        assertThat(recompress.exit()).as(recompress.all()).isZero();
+        assertThat(recompress.err()).contains("warning: ").contains("r.0.0.strata: skipped 1 damaged record");
+        assertThat(recompress.out()).contains("copied to");
+        assertThat(TestWorlds.files(w.resolve("strata/quarantine"), ".strata")).singleElement()
+                .satisfies(copy -> assertThat(Files.readAllBytes(copy)).isEqualTo(image));
+    }
+
+    @Test
+    void convertDenseLeavesARegionThatConvertRefuses(@TempDir Path w) throws IOException {
+        TestWorlds.withTerrain(w);
+        CliRun.of("convert", "--keep-original", w);
+        Path mca = w.resolve(REGION).resolve("r.0.0.mca");
+        byte[] bytes = Files.readAllBytes(mca);
+        int entry = 0;
+        for (int i = 0; entry == 0; i++) {
+            entry = ByteBuffer.wrap(bytes).getInt(4 * i);
+        }
+        int stream = (entry >>> 8) * 4096;
+        for (int i = 20; i < 60; i++) {
+            bytes[stream + i] ^= 0x55; // a chunk that the .strata has, too: convert would throw the damaged one away
+        }
+        Files.write(mca, bytes);
+        Path strata = w.resolve(REGION).resolve("r.0.0.strata");
+        byte[] before = Files.readAllBytes(strata);
+
+        CliRun convert = CliRun.of("convert", "--dense", w);
+
+        assertThat(convert.exit()).isEqualTo(1);
+        assertThat(convert.err()).contains("r.0.0.mca").contains("nothing was changed");
+        assertThat(Files.readAllBytes(strata)).isEqualTo(before);
         assertThat(codecs(w.resolve(REGION).resolve("r.-1.0.strata"), -1, 0)).containsOnlyKeys(CodecId.DENSE);
     }
 

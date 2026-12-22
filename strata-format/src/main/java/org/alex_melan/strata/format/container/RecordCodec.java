@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.zip.CRC32C;
+import org.alex_melan.strata.format.NewerFormatException;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.jspecify.annotations.Nullable;
 
@@ -190,7 +191,7 @@ final class RecordCodec {
         }
         int version = Short.toUnsignedInt(in.getShort(8));
         if (version > FORMAT_VERSION) {
-            throw new StrataFormatException("unsupported format version " + version + " (this build reads version "
+            throw new NewerFormatException("unsupported format version " + version + " (this build reads version "
                     + FORMAT_VERSION + "; update Strata)");
         }
         if (version < FORMAT_VERSION) {
@@ -198,7 +199,8 @@ final class RecordCodec {
         }
         int flags = Short.toUnsignedInt(in.getShort(FLAGS_OFFSET));
         if ((flags & ~FLAG_APPENDS_FORCED) != 0) {
-            throw new StrataFormatException("unsupported header flags 0x" + Integer.toHexString(flags));
+            throw new NewerFormatException("unsupported header flags 0x" + Integer.toHexString(flags)
+                    + "; update Strata");
         }
         long nonce = in.getLong(NONCE_OFFSET);
         if (nonce == 0) {

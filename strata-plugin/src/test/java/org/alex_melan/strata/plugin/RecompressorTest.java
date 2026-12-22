@@ -6,17 +6,25 @@ import static org.alex_melan.strata.plugin.TestSupport.corruptBody;
 import static org.alex_melan.strata.plugin.TestSupport.entryOnDisk;
 import static org.alex_melan.strata.plugin.TestSupport.readAll;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
+import java.util.stream.Stream;
+import java.util.zip.CRC32C;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.anvil.AnvilRegionWriter;
 import org.alex_melan.strata.format.codec.ChunkCodec;
@@ -27,6 +35,8 @@ import org.alex_melan.strata.format.container.RegionContainer;
 import org.alex_melan.strata.format.nbt.CompoundTag;
 import org.alex_melan.strata.format.nbt.NbtEquality;
 import org.alex_melan.strata.format.nbt.NbtIo;
+import org.alex_melan.strata.format.nbt.NumericTags;
+import org.alex_melan.strata.format.nbt.StringTag;
 import org.alex_melan.strata.format.testutil.Terrain;
 import org.alex_melan.strata.plugin.TestSupport.CapturedLog;
 import org.alex_melan.strata.plugin.TestSupport.FakeShutdown;
@@ -272,6 +282,205 @@ class RecompressorTest {
         assertHolds(1, 0, Terrain.chunk(1, 0));
     }
 
+    // --- what the review of the recompression found ------------------------------------------------------------------
+
+    private RegionBridge acquire(boolean sync) throws IOException {
+        return backend.acquire(CHUNK, world.resolve("region"), 0, 0, sync);
+    }
+
+    private long quarantined() throws IOException {
+        Path dir = world.resolve("strata/quarantine");
+        if (!Files.isDirectory(dir)) {
+            return 0;
+        }
+        try (Stream<Path> files = Files.list(dir)) {
+            return files.filter(p -> p.toString().endsWith(".rec")).count();
+        }
+    }
+
+    /**
+     * The server could not read a chunk for a moment, so Paper has generated it anew and will save that later. The
+     * record must still be recognised as the one that failed then, or it is overwritten without a copy.
+     */
+    @Test
+    void aChunkThatTheServerFailedToReadStaysAsItIsForTheQuarantine() throws IOException {
+        write(CHUNK, 0, 0, Terrain.chunk(0, 0));
+        write(CHUNK, 1, 0, Terrain.chunk(1, 0));
+        now.addAndGet(WEEK.toSeconds());
+        RegionBridge bridge = acquire(false);
+        try {
+            RegionBridge.StoredRecord readBefore = Objects.requireNonNull(bridge.readStored(0, 0));
+            Thread.currentThread().interrupt(); // closes the channel under the read, as a failing disk would fail it
+            assertThatThrownBy(() -> bridge.openRead(0, 0)).isInstanceOf(IOException.class);
+            assertThat(Thread.interrupted()).isTrue();
+
+            recompressor(settings(true, false)).pass();
+
+            assertThat(entryOnDisk(file("r.0.0.strata"), 0, 0, 0, 0).codec()).isEqualTo(CodecId.ZSTD);
+            assertThat(entryOnDisk(file("r.0.0.strata"), 0, 0, 1, 0).codec()).isEqualTo(CodecId.DENSE);
+            assertThat(bridge.replace(0, 0, readBefore, readBefore.chunk())).as("failed since it was read").isFalse();
+            write(CHUNK, 0, 0, Terrain.chunk(77, 77));
+        } finally {
+            backend.release(bridge);
+        }
+        assertThat(quarantined()).isEqualTo(1);
+    }
+
+    @Test
+    void aChunkThatDoesNotDecodeIsRememberedForTheQuarantineAndTriedOnce() throws IOException {
+        RegionBridge bridge = acquire(false);
+        try {
+            bridge.write(0, 0, TestSupport.undecodableZstdChunk());
+            now.addAndGet(WEEK.toSeconds());
+
+            recompressor(settings(true, false)).pass();
+            write(CHUNK, 5, 5, Terrain.chunk(5, 5)); // the file has changed, so it is looked at again
+            recompressor.pass();
+
+            assertThat(log.messages(Level.WARNING)).filteredOn(m -> m.startsWith("Background recompression")).hasSize(1);
+            assertThat(quarantined()).isZero();
+            write(CHUNK, 0, 0, Terrain.chunk(0, 0));
+        } finally {
+            backend.release(bridge);
+        }
+        assertThat(quarantined()).isEqualTo(1);
+    }
+
+    /** The default settings compact from 256 KiB of garbage on; a small region never has that much. */
+    @Test
+    void aSmallRegionIsCompactedToo() throws IOException {
+        for (int x = 0; x < 8; x++) {
+            write(CHUNK, x, 0, Terrain.chunk(x, 0));
+        }
+        long before = Files.size(file("r.0.0.strata"));
+        now.addAndGet(WEEK.toSeconds());
+
+        recompressor(settings(true, false)).pass();
+
+        assertThat(Files.size(file("r.0.0.strata"))).isLessThan(before);
+    }
+
+    @Test
+    void aChunkWrittenWhileThePassIsInItsRegionIsNotForgotten() throws Exception {
+        for (int x = 0; x < 6; x++) {
+            write(CHUNK, x, 0, Terrain.chunk(x, 0));
+        }
+        now.addAndGet(WEEK.toSeconds());
+        Recompressor r = recompressor(settings(true, false));
+        Thread pass = new Thread(r::pass);
+        pass.start();
+        while (backend.metrics().snapshot().recompressed() < 2) {
+            Thread.onSpinWait();
+        }
+        write(CHUNK, 0, 0, Terrain.chunk(0, 5));
+        pass.join();
+        r.pass();
+        now.addAndGet(WEEK.toSeconds());
+
+        r.pass();
+
+        assertThat(entryOnDisk(file("r.0.0.strata"), 0, 0, 0, 0).codec()).isEqualTo(CodecId.DENSE);
+        assertHolds(0, 0, Terrain.chunk(0, 5));
+    }
+
+    @Test
+    void theServersOwnWritesAreForcedToDiskOnlyIfTheServerAsksForThat() throws IOException {
+        RegionBridge ours = acquire(false);
+        try {
+            write(CHUNK, 0, 0, Terrain.chunk(0, 0));
+            ours.flush();
+            assertThat(appendsForced()).isFalse();
+            backend.release(acquire(true));
+            ours.flush();
+            write(CHUNK, 1, 0, Terrain.chunk(1, 0));
+            ours.flush();
+            assertThat(appendsForced()).isTrue();
+        } finally {
+            backend.release(ours);
+        }
+    }
+
+    /** Bit 0 of the flags in the file header. */
+    private boolean appendsForced() throws IOException {
+        return (Files.readAllBytes(file("r.0.0.strata"))[11] & 1) != 0;
+    }
+
+    @Test
+    void aNearlyFullDiskIsLeftToTheServer() throws IOException {
+        write(CHUNK, 0, 0, Terrain.chunk(0, 0));
+        now.addAndGet(WEEK.toSeconds());
+        AtomicLong free = new AtomicLong(Recompressor.SPARE_BYTES);
+        recompressor = new Recompressor(settings(true, false), () -> mspt, now::get, log.logger(), folder -> free.get());
+        recompressor.add(backend, world, OptionalLong.of(1));
+
+        recompressor.pass();
+        recompressor.pass();
+
+        assertThat(entryOnDisk(file("r.0.0.strata"), 0, 0, 0, 0).codec()).isEqualTo(CodecId.ZSTD);
+        assertThat(log.messages(Level.WARNING)).singleElement().asString().contains("only 1024 MiB are free");
+
+        free.set(2 * Recompressor.SPARE_BYTES);
+        recompressor.pass();
+        assertThat(entryOnDisk(file("r.0.0.strata"), 0, 0, 0, 0).codec()).isEqualTo(CodecId.DENSE);
+    }
+
+    /**
+     * Slot (0, 0) of the header still points to an old version of its chunk, and slot (1, 0) to where the newer one is,
+     * which shows only when that is read. The .mca must stay, and the old version must not be stored as the chunk.
+     */
+    @Test
+    void anMcaFileWithADamagedHeaderIsNotConverted() throws IOException {
+        Files.createDirectories(world.resolve("region"));
+        Path mca = file("r.0.0.mca");
+        try (AnvilRegionWriter writer = AnvilRegionWriter.create(mca)) {
+            writer.write(0, 0, marked(0, 0, "old", 100), 1000);
+            writer.write(1, 0, marked(0, 0, "new", 200), 1001);
+            writer.write(2, 0, marked(1, 0, "other", 150), 1002);
+        }
+        try (FileChannel channel = FileChannel.open(mca, StandardOpenOption.WRITE)) {
+            channel.write(ByteBuffer.allocate(4), 4 * 2); // nothing points to chunk (1, 0) any more
+        }
+        byte[] before = Files.readAllBytes(mca);
+
+        recompressor(settings(true, true)).pass();
+        recompressor.pass();
+
+        assertThat(Files.readAllBytes(mca)).isEqualTo(before);
+        assertThat(file("r.0.0.strata")).doesNotExist();
+        assertThat(log.messages(Level.WARNING)).singleElement().asString()
+                .contains("r.0.0.mca").contains("strata-cli convert");
+    }
+
+    private static byte[] marked(int x, int z, String marker, long lastUpdate) throws IOException {
+        CompoundTag root = nbt(Terrain.chunk(x, z));
+        root.put("LastUpdate", new NumericTags.LongTag(lastUpdate));
+        root.put("Marker", new StringTag(marker));
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        NbtIo.writeNamedRoot(new DataOutputStream(bytes), "", root);
+        return bytes.toByteArray();
+    }
+
+    @Test
+    void aRegionOfANewerVersionStopsTheServerAndStaysAsItIs() throws IOException {
+        write(CHUNK, 0, 0, Terrain.chunk(0, 0));
+        Path file = file("r.0.0.strata");
+        byte[] bytes = Files.readAllBytes(file);
+        bytes[8] = 0;
+        bytes[9] = 2; // the format version, and its checksum below
+        CRC32C crc = new CRC32C();
+        crc.update(bytes, 0, 60);
+        ByteBuffer.wrap(bytes).putInt(60, (int) crc.getValue());
+        Files.write(file, bytes);
+        FakeShutdown shutdown = new FakeShutdown();
+        backend = new WorldBackend(world, config(Mode.LAZY), log.logger(), shutdown, now::get);
+
+        assertThatThrownBy(() -> acquire(false)).isInstanceOf(IOException.class);
+        assertThatThrownBy(() -> acquire(false)).isInstanceOf(IOException.class);
+
+        assertThat(shutdown.reasons).singleElement().asString().contains("newer version of Strata").contains("r.0.0");
+        assertThat(Files.readAllBytes(file)).isEqualTo(bytes);
+    }
+
     @Test
     void theThreadPausesWhileTheServerIsBusyAndStopsAtOnce() throws Exception {
         write(CHUNK, 0, 0, Terrain.chunk(0, 0));
@@ -302,7 +511,7 @@ class RecompressorTest {
         Recompressor on = recompressor(settings(true, false));
         on.start();
         on.start();
-        assertThat(on.describe()).isEqualTo("starts soon");
+        assertThat(on.describe()).isEqualTo("starts a minute after the server");
         on.stop();
         assertThat(Thread.getAllStackTraces().keySet()).noneMatch(t -> t.getName().equals("Strata recompression"));
     }

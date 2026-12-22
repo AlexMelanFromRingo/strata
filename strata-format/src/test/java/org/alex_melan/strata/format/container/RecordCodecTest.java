@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.ByteBuffer;
 import java.util.zip.CRC32C;
+import org.alex_melan.strata.format.NewerFormatException;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.container.RecordCodec.FileHeader;
 import org.alex_melan.strata.format.container.RecordCodec.RecordHeader;
@@ -159,6 +160,7 @@ class RecordCodecTest {
     void fileHeaderWithValidChecksumIsStillValidated() {
         assertThatThrownBy(() -> RecordCodec.decodeFileHeader(withValidCrc(h -> h.putShort(8, (short) 2))))
                 .isInstanceOf(StrataFormatException.class)
+                .isInstanceOf(NewerFormatException.class)
                 .hasMessageContaining("unsupported format version 2");
         assertThatThrownBy(() -> RecordCodec.decodeFileHeader(withValidCrc(h -> h.put(0, (byte) 'X'))))
                 .isInstanceOf(StrataFormatException.class)

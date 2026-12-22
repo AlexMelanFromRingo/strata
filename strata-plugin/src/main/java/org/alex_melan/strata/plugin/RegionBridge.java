@@ -22,6 +22,7 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.alex_melan.strata.format.NewerFormatException;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
@@ -68,8 +69,8 @@ import org.jspecify.annotations.Nullable;
  * <p>In lazy mode (and for a region with an {@code .mca} in {@link Mode#STRATA_ONLY}), when every chunk of the
  * {@code .mca} is covered by a readable Strata record (a chunk or a tombstone;
  * a corrupted or undecodable record never covers), and every chunk of the {@code .mca} can still be read (so that
- * nothing unreadable is thrown away), the {@code .mca} and its {@code .mcc} files are deleted. Then the container is
- * compacted if due, and closed. An {@code .mcc} file that the {@code .mca} does not refer to goes too if Strata holds its
+ * nothing unreadable is thrown away) and its header is not damaged, the {@code .mca} and its {@code .mcc} files are
+ * deleted. Then the container is compacted if due, and closed. An {@code .mcc} file that the {@code .mca} does not refer to goes too if Strata holds its
  * chunk; otherwise the header of the {@code .mca} may be damaged, and both stay.
  *
  * <p>All public methods are synchronized; the bridge is used by Paper's I/O threads, its compression pool (failures
@@ -152,6 +153,7 @@ public final class RegionBridge {
     /** How often each slot was written or deleted since the region was opened; see {@link StoredRecord}. */
     private final int[] versions = new int[CHUNKS];
     private boolean closed;
+    private boolean closeQuickly;
 
     private RegionBridge(Context ctx, StorageType type, ChunkEncoder encoder, int regionX, int regionZ, Path dir,
             RegionContainer container) {
@@ -179,8 +181,16 @@ public final class RegionBridge {
     static RegionBridge open(Context ctx, StorageType type, ChunkEncoder encoder, Path dir, int regionX,
             int regionZ, boolean sync) throws IOException {
         Files.createDirectories(dir);
-        RegionContainer container = RegionContainer.open(dir.resolve(RegionContainer.fileName(regionX, regionZ)),
-                regionX, regionZ, ctx.config().containerOptions(sync));
+        Path file = dir.resolve(RegionContainer.fileName(regionX, regionZ));
+        RegionContainer container;
+        try {
+            container = RegionContainer.open(file, regionX, regionZ, ctx.config().containerOptions(sync));
+        } catch (StrataFormatException e) {
+            if (NewerFormatException.isCauseOf(e)) {
+                ctx.quarantine().writtenByNewerVersion(file, e);
+            }
+            throw e;
+        }
         // R23: crash damage after the last checkpoint was skipped; the chunks it held read as their previous versions
         container.recoveryWarning().ifPresent(ctx.log()::warning);
         try {
@@ -209,8 +219,10 @@ public final class RegionBridge {
                     + " everything it had). Convert the world with 'strata-cli convert' to leave no .mca file");
         }
         try {
-            mcaReader = AnvilRegionReader.open(mca);
-            mcaPresent = present(mcaReader);
+            AnvilRegionReader reader = AnvilRegionReader.open(mca);
+            mcaReader = reader;
+            mcaPresent = present(reader);
+            warnOfDamagedMcaHeader(reader);
         } catch (IOException e) {
             mcaOpenFailure = e;
             mcaPresent = null;
@@ -218,6 +230,22 @@ public final class RegionBridge {
                     + "); chunks of this region that Strata has no record of cannot be read until it is repaired."
                     + " The file is kept");
         }
+    }
+
+    /**
+     * Says once that the header of the {@code .mca} is damaged (ruling R24), if that is known by now: it may have shown
+     * in any chunk that was read. Chunks read before that may be old versions, so the file is never deleted.
+     *
+     * @return whether it is
+     */
+    private boolean warnOfDamagedMcaHeader(AnvilRegionReader reader) {
+        String warning = reader.headerWarning().orElse(null);
+        if (warning == null) {
+            return false;
+        }
+        ctx.warnOnce("header " + mca, warning + " The file is kept, and is not converted while the server runs; to"
+                + " convert it, stop the server and run 'strata-cli convert'");
+        return true;
     }
 
     private static boolean[] present(AnvilRegionReader reader) {
@@ -246,6 +274,7 @@ public final class RegionBridge {
                 return null;
             }
             EncodedChunk chunk = readRecord(localX, localZ, index, entry, true);
+            int version = versions[index];
             return new LazyDecodingInputStream(chunk, ctx.dictionaries(), where(index),
                     new LazyDecodingInputStream.Listener() {
                         @Override
@@ -256,7 +285,7 @@ public final class RegionBridge {
 
                         @Override
                         public void failed(StrataFormatException error) {
-                            decodeFailed(index, entry, error);
+                            decodeFailed(index, entry, version, error);
                         }
                     });
         }
@@ -370,19 +399,24 @@ public final class RegionBridge {
         } catch (IOException e) {
             ctx.quarantine().mcaReadFailed(mca, index, whereMca(index), e, serverRead);
             throw e;
+        } finally {
+            warnOfDamagedMcaHeader(reader);
         }
     }
 
     /** A lazy stream could not decode the record it was given (on Paper's compression pool, maybe after eviction). */
-    private synchronized void decodeFailed(int index, ChunkEntry read, StrataFormatException error) {
+    private synchronized void decodeFailed(int index, ChunkEntry read, int version, StrataFormatException error) {
+        ChunkEntry failed = read;
         if (!closed) {
             ChunkEntry now = container.entry(index % SIDE, index / SIDE).orElse(null);
-            if (now == null || !(now.corrupted() || Quarantine.Mark.of(read, "").sameRecord(now))) {
+            if (now != null && !now.tombstone() && versions[index] == version) {
+                failed = now.corrupted() ? read : now; // the same chunk, though maybe stored anew by replace()
+            } else if (now == null || !(now.corrupted() || Quarantine.Mark.of(read, "").sameRecord(now))) {
                 ctx.quarantine().readFailedAfterRewrite(where(index), error, true);
                 return;
             }
         }
-        ctx.quarantine().readFailed(file, index, read, where(index), error, true);
+        ctx.quarantine().readFailed(file, index, failed, where(index), error, true);
     }
 
     // --- writing ---------------------------------------------------------------------------------------------------
@@ -477,21 +511,38 @@ public final class RegionBridge {
 
     // --- in the background (Recompressor) ------------------------------------------------------------------------------
 
+    /** See {@link RegionContainer#forceWrites}. */
+    synchronized void forceWrites() {
+        ensureOpen();
+        container.forceWrites();
+    }
+
     /**
-     * The chunk record of a slot for {@link #replace}; null if there is none. A failure is remembered for quarantine
-     * like the server's, but never triggers {@code on-corrupt-chunk: shutdown}.
+     * The chunk record of a slot for {@link #replace}; null if there is none, or if a read of it has failed: the server
+     * may have generated the chunk anew by now, and before it saves that, the record goes to quarantine as it is. A
+     * failure is remembered for quarantine like the server's, but never triggers {@code on-corrupt-chunk: shutdown}.
      */
     synchronized @Nullable StoredRecord readStored(int localX, int localZ) throws IOException {
         int index = index(localX, localZ);
         ensureOpen();
         ChunkEntry entry = container.entry(localX, localZ).orElse(null);
-        return entry == null || entry.tombstone() ? null
+        return entry == null || entry.tombstone() || ctx.quarantine().mark(file, index) != null ? null
                 : new StoredRecord(readRecord(localX, localZ, index, entry, false), entry.timestamp(), versions[index]);
+    }
+
+    /** Remembers for quarantine that a record does not decode, if it still is the slot's. */
+    synchronized void undecodable(int localX, int localZ, StoredRecord old, StrataFormatException error) {
+        int index = index(localX, localZ);
+        ensureOpen();
+        ChunkEntry entry = container.entry(localX, localZ).orElse(null);
+        if (entry != null && !entry.tombstone() && versions[index] == old.version()) {
+            ctx.quarantine().readFailed(file, index, entry, where(index), error, false);
+        }
     }
 
     /**
      * Stores the same chunk in another encoding, with its old time, unless the server has written or deleted the slot
-     * since {@code old} was read: its version always wins.
+     * since {@code old} was read (its version always wins), or has failed to read it (see {@link #readStored}).
      *
      * @param chunk decodes to the content of {@code old}
      * @return whether it was stored
@@ -499,13 +550,41 @@ public final class RegionBridge {
     synchronized boolean replace(int localX, int localZ, StoredRecord old, EncodedChunk chunk) throws IOException {
         int index = index(localX, localZ);
         ensureOpen();
-        if (versions[index] != old.version()) {
+        if (versions[index] != old.version() || ctx.quarantine().mark(file, index) != null
+                || container.entry(localX, localZ).map(ChunkEntry::corrupted).orElse(true)) {
             return false;
         }
         container.write(localX, localZ, chunk, old.timestamp());
         intact.set(index);
         ctx.metrics().recordRecompressed(old.chunk().body().length, chunk.body().length);
         return true;
+    }
+
+    /** Slots with a chunk in the {@code .mca}, whether or not Strata has it. */
+    synchronized int[] mcaIndexes() {
+        ensureOpen();
+        AnvilRegionReader reader = mcaReader;
+        return !lazy || reader == null ? new int[0] : reader.presentIndexes().toArray();
+    }
+
+    /**
+     * Reads a chunk of the {@code .mca} for the only reason that a damaged header shows in no other way; whether the
+     * chunk can be read does not matter here.
+     *
+     * @return whether the header is known to be damaged. The chunks read so far may then be old versions
+     */
+    synchronized boolean mcaHeaderDamaged(int index) {
+        ensureOpen();
+        AnvilRegionReader reader = mcaReader;
+        if (reader == null) {
+            return false;
+        }
+        try {
+            reader.readRaw(index % SIDE, index / SIDE);
+        } catch (IOException e) {
+            // whoever needs the chunk will be told
+        }
+        return warnOfDamagedMcaHeader(reader);
     }
 
     /** Slots with a chunk that only the {@code .mca} has. */
@@ -537,10 +616,20 @@ public final class RegionBridge {
         return true;
     }
 
-    /** Compacts the container if {@link #replace} has left enough garbage. */
-    synchronized void compactAfterReplacing() {
+    /**
+     * Compacts the container if garbage takes the configured share of it, however small it is: nobody is going to add
+     * to that garbage soon.
+     */
+    synchronized void compactColdRegion() throws IOException {
         ensureOpen();
-        compactIfDue();
+        if (container.needsCompaction(1)) {
+            compact();
+        }
+    }
+
+    /** The world is being unloaded: {@link #close} is not to take the time for a compaction. */
+    synchronized void closeQuickly() {
+        closeQuickly = true;
     }
 
     /** Writes a checkpoint and forces completed writes to disk. */
@@ -603,23 +692,26 @@ public final class RegionBridge {
      */
     private void compactIfDue() {
         try {
-            if (!container.needsCompaction()) {
-                return;
+            if (container.needsCompaction()) {
+                compact();
             }
-            boolean[] keep = mcaPresent == null || mcaReader != null ? null : mcaPresent.clone();
-            if (keep != null) {
-                for (int index : mccSlots()) { // one folder listing per compaction
-                    keep[index] = true;
-                }
-            }
-            IntPredicate keepTombstone = keep == null ? i -> true : i -> keep[i]; // precomputed: runs under its lock
-            long before = container.fileBytes();
-            container.compact(keepTombstone);
-            ctx.log().info("Compacted " + label + ": " + before + " -> " + container.fileBytes() + " bytes");
         } catch (IOException | RuntimeException e) {
             ctx.log().log(Level.WARNING, "Compaction of " + file + " failed and will be retried later: "
                     + Quarantine.message(e), e);
         }
+    }
+
+    private void compact() throws IOException {
+        boolean[] keep = mcaPresent == null || mcaReader != null ? null : mcaPresent.clone();
+        if (keep != null) {
+            for (int index : mccSlots()) { // one folder listing per compaction
+                keep[index] = true;
+            }
+        }
+        IntPredicate keepTombstone = keep == null ? i -> true : i -> keep[i]; // precomputed: runs under its lock
+        long before = container.fileBytes();
+        container.compact(keepTombstone);
+        ctx.log().info("Compacted " + label + ": " + before + " -> " + container.fileBytes() + " bytes");
     }
 
     // --- closing ---------------------------------------------------------------------------------------------------
@@ -634,7 +726,9 @@ public final class RegionBridge {
             if (lazy && mcaReader != null) {
                 retireMcaIfCovered();
             }
-            compactIfDue();
+            if (!closeQuickly) {
+                compactIfDue();
+            }
         } finally {
             AnvilRegionReader reader = mcaReader;
             mcaReader = null;
@@ -660,7 +754,7 @@ public final class RegionBridge {
                         + " kept");
                 return;
             }
-            if (ctx.quarantine().hasUnreadableMcaChunks(mca)) {
+            if (ctx.quarantine().hasUnreadableMcaChunks(mca) || warnOfDamagedMcaHeader(reader)) {
                 return; // logged when it was found; the file is the only copy of that data
             }
             for (int index : mcaChunks) {
@@ -690,11 +784,8 @@ public final class RegionBridge {
                     return;
                 }
             }
-            if (!Arrays.equals(mcaChunks, reader.presentIndexes().toArray())) {
-                // Reading showed that the header is wrong; nothing above has looked at the chunks it did not list
-                ctx.warnOnce("header " + mca, mca + " holds other chunks than its header lists (a damaged header); it"
-                        + " is kept");
-                return;
+            if (warnOfDamagedMcaHeader(reader)) {
+                return; // reading showed it: chunks may have been taken from the wrong place
             }
             container.flush(); // the records that replace it are on disk before the original goes
             mcaReader = null;

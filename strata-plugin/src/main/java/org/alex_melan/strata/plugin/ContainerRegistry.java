@@ -71,8 +71,10 @@ final class ContainerRegistry {
     }
 
     /**
-     * The bridge for the file, opened if needed, with one more reference. A bridge that is already open keeps the
-     * {@code sync} setting it was opened with.
+     * The bridge for the file, opened if needed, with one more reference.
+     *
+     * @param sync whether every write is to be forced to disk before it returns; it then is, for everyone, until the
+     *     file is closed
      */
     RegionBridge acquire(StorageType type, Path storageDir, int regionX, int regionZ, boolean sync)
             throws IOException {
@@ -93,6 +95,8 @@ final class ContainerRegistry {
                     openCount.incrementAndGet();
                 } else if (bridge.type() != type) {
                     throw new IllegalArgumentException(key + " is open as " + bridge.type() + ", not " + type);
+                } else if (sync) {
+                    bridge.forceWrites();
                 }
                 acquired = true;
                 return bridge;

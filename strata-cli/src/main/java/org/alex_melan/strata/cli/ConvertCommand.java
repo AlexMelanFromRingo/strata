@@ -185,10 +185,9 @@ final class ConvertCommand extends WorldCommand {
         if (!regions.isEmpty() && !WorldProtection.armBeforeConverting(ctx)) {
             return;
         }
-        try (Densifier densifier = new Densifier(ctx, threads)) {
+        try (Densifier densifier = new Densifier(ctx, threads, "convert")) {
             for (RegionFiles region : regions) {
-                convertRegion(ctx, region);
-                if (dense) {
+                if (convertRegion(ctx, region) && dense) {
                     densifier.region(region); // region by region: a big world needs little extra space on the disk
                 }
             }
@@ -200,7 +199,8 @@ final class ConvertCommand extends WorldCommand {
         WorldProtection.settle(ctx);
     }
 
-    private void convertRegion(WorldContext ctx, RegionFiles region) {
+    /** @return whether the region is converted now; if not, its files are as they were */
+    private boolean convertRegion(WorldContext ctx, RegionFiles region) {
         Path mca = region.mca();
         Path strata = region.strata();
         try {
@@ -212,6 +212,7 @@ final class ConvertCommand extends WorldCommand {
                     return null;
                 });
             }
+            return true;
         } catch (RegionFailure f) {
             failed++;
             ctx.reporter().errors(f.lines());
@@ -219,6 +220,7 @@ final class ConvertCommand extends WorldCommand {
             failed++;
             ctx.reporter().error(ctx.label(mca != null ? mca : strata) + ": " + Text.message(e));
         }
+        return false;
     }
 
     /**

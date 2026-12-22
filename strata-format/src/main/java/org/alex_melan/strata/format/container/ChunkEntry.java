@@ -12,7 +12,7 @@ import org.jspecify.annotations.Nullable;
  *   <li><b>tombstone</b>: the chunk was deleted; {@code codec} is null, {@code dictId} and {@code rawLength} are 0,
  *       {@code bodyLength} is 0 (as written by {@link RegionContainer}), {@code timestamp} is the deletion time;
  *   <li><b>corrupted</b>: the latest record of this slot exists, with a valid header, but its body fails its checksum
- *       (or the record names an unknown codec), or a read or a compaction found the record damaged on disk. Only
+ *       or a read or a compaction found the record damaged on disk. Only
  *       {@code index}, {@code offset} and {@code bodyLength} are reported; {@code codec} is null and {@code dictId},
  *       {@code rawLength} and {@code timestamp} are 0. Reading it throws
  *       {@link org.alex_melan.strata.format.StrataFormatException}; it is never "no chunk" and counts as present.

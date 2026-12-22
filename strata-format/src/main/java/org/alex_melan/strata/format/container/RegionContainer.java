@@ -28,6 +28,7 @@ import java.util.function.IntPredicate;
 import java.util.function.LongFunction;
 import java.util.stream.IntStream;
 import org.alex_melan.strata.format.FolderSync;
+import org.alex_melan.strata.format.NewerFormatException;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.codec.CodecId;
 import org.alex_melan.strata.format.codec.EncodedChunk;
@@ -145,7 +146,7 @@ import org.jspecify.annotations.Nullable;
  *   <li><b>(b)</b> The header is valid but the body runs past the end of the file: a torn append. {@code p} starts the
  *       tail.
  *   <li>The record is intact: it is applied and the scan goes on at {@code next}. A chunk record whose codec id is
- *       unknown is applied as a corrupted entry. CHECKPOINT records are stepped over.
+ *       unknown is not damage: the file is refused with a {@link NewerFormatException}. CHECKPOINT records are stepped over.
  *   <li><b>(c)</b> The header is valid and the body complete, but the body checksum fails. The record is
  *       <em>pending</em> and the scan goes on at {@code next}, so that runs of such records can be judged together.
  *       If a later record is intact, every pending record before it is damage in the middle: crash damage is skipped;
@@ -265,6 +266,10 @@ public final class RegionContainer implements AutoCloseable {
     private final int regionX;
     private final int regionZ;
     private final ContainerOptions options;
+    /** {@link ContainerOptions#sync()}, or true since {@link #forceWrites}. */
+    private boolean sync;
+    /** Set by {@link #apply}: an intact record that only a newer version of Strata can read. */
+    private @Nullable NewerFormatException newer;
     private final ChannelFactory channels;
     /** Opened by {@link #openReadOnly}: the file is never written, deleted from or truncated. */
     private final boolean readOnly;
@@ -337,6 +342,7 @@ public final class RegionContainer implements AutoCloseable {
         this.regionX = regionX;
         this.regionZ = regionZ;
         this.options = Objects.requireNonNull(options, "options");
+        this.sync = options.sync();
         this.channels = Objects.requireNonNull(channels, "channels");
         this.readOnly = readOnly;
     }
@@ -525,6 +531,12 @@ public final class RegionContainer implements AutoCloseable {
                 + " compacted";
     }
 
+    /** From now on every append is forced to disk before it returns, as with {@link ContainerOptions#sync()}. */
+    public synchronized void forceWrites() {
+        ensureOpen();
+        sync = true;
+    }
+
     /** Logical size of the file: up to the end of the last record in the index; 0 while there is no file. */
     public synchronized long fileBytes() {
         ensureOpen();
@@ -555,11 +567,16 @@ public final class RegionContainer implements AutoCloseable {
      * (compaction refuses then) or while there is no file.
      */
     public synchronized boolean needsCompaction() {
+        return needsCompaction(options.compactMinGarbageBytes());
+    }
+
+    /** Like {@link #needsCompaction()}, but with another minimum of garbage, in bytes. */
+    public synchronized boolean needsCompaction(long minGarbageBytes) {
         ensureOpen();
         if (garbage == 0 || end == 0 || hasCorruptedSlot()) {
             return false;
         }
-        return garbage >= options.compactMinGarbageBytes() && garbage >= options.compactGarbageRatio() * end;
+        return garbage >= minGarbageBytes && garbage >= options.compactGarbageRatio() * end;
     }
 
     /**
@@ -802,6 +819,9 @@ public final class RegionContainer implements AutoCloseable {
                 skipped.add(new SkippedDamage(offset, bytes));
             }
         });
+        if (newer != null) {
+            throw newer; // before anything in the file could be changed
+        }
         end = result.end();
         tailPending = result.tail();
         if (!skipped.isEmpty() && !readOnly) {
@@ -818,7 +838,8 @@ public final class RegionContainer implements AutoCloseable {
                 try {
                     codec = CodecId.of(h.codec());
                 } catch (StrataFormatException e) {
-                    applyCorrupt(h, offset, e.getMessage());
+                    newer = new NewerFormatException(file + " was written by a newer version of Strata (chunk codec "
+                            + h.codec() + " in the record at offset " + offset + "); update Strata");
                     return;
                 }
                 if (h.rawLength() < 0) {
@@ -914,7 +935,7 @@ public final class RegionContainer implements AutoCloseable {
         if (sinceCheckpoint >= options.checkpointEvery() || unsettled) {
             writeCheckpoint();
         }
-        long offset = append(header, body, options.sync());
+        long offset = append(header, body, sync);
         RecordHeader h = Objects.requireNonNull(RecordCodec.decodeRecordHeader(header, nonce), "own header is valid");
         replace(index, new Slot(entryAt.apply(offset), h.bodyCrc(), null));
         sinceCheckpoint++;
@@ -969,7 +990,7 @@ public final class RegionContainer implements AutoCloseable {
 
     /** Whether this session forces every append before the next one, and every force has succeeded so far. */
     private boolean forcesAppends() {
-        return options.sync() && !forceFailed;
+        return sync && !forceFailed;
     }
 
     private void force(FileChannel ch, boolean metaData) throws IOException {
@@ -991,7 +1012,7 @@ public final class RegionContainer implements AutoCloseable {
         boolean clearsFlag = flagOnDisk && !appendsForced;
         flagOnDisk |= appendsForced;
         writeFully(ch, RecordCodec.encodeFileHeader(regionX, regionZ, checkpoint, nonce, appendsForced), 0);
-        if (options.sync() || clearsFlag || pointerStale) {
+        if (sync || clearsFlag || pointerStale) {
             force(ch, false);
             flagOnDisk = appendsForced;
         } else {
@@ -1005,7 +1026,7 @@ public final class RegionContainer implements AutoCloseable {
      * only if everything succeeded.
      */
     private long append(byte[] header, byte[] body, boolean force) throws IOException {
-        appendsForced &= force || options.sync(); // the header must stop saying so before an unforced append
+        appendsForced &= force || sync; // the header must stop saying so before an unforced append
         FileChannel ch = writableChannel();
         long offset = end;
         try {

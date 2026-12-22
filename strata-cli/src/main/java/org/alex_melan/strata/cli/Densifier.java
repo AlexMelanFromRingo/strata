@@ -29,8 +29,10 @@ import org.alex_melan.strata.format.container.RegionContainer;
  *
  * <p>The new form of each chunk (decoded again and compared by {@link ChunkCodec#encodeDense}) is appended to the
  * file, which then is compacted. So the old form stays in the file until the compaction, which writes a new file, forces
- * it to disk and puts it in the place of the old one: an interruption at any moment leaves a file that has every chunk.
- * A region with a chunk that cannot be read is left as it is, since it could not be compacted.
+ * it to disk and puts it in the place of the old one: an interruption at any moment leaves a file that has every chunk,
+ * and the next run compacts what the interrupted one could not. A region with a chunk that cannot be read is left as it
+ * is, since it could not be compacted. Of a file that a crash has damaged a copy is kept in the quarantine, because the
+ * compaction drops what cannot be read ({@link McaQuarantine#keepStrata}).
  */
 final class Densifier implements AutoCloseable {
 
@@ -43,15 +45,20 @@ final class Densifier implements AutoCloseable {
     private final WorldContext ctx;
     private final ExecutorService pool;
     private final Map<Path, OptionalLong> seeds = new HashMap<>();
+    private final McaQuarantine quarantine;
     private int regions;
+    private int compacted;
     private long chunks;
     private long unchanged;
     private long already;
     private long bytesBefore;
     private long bytesAfter;
+    private long bytesFreed;
 
-    Densifier(WorldContext ctx, int threads) {
+    /** @param command the name of the command, for the quarantine */
+    Densifier(WorldContext ctx, int threads, String command) {
         this.ctx = ctx;
+        this.quarantine = new McaQuarantine(ctx, command);
         this.pool = Executors.newFixedThreadPool(threads, task -> {
             Thread thread = new Thread(task, "strata-dense");
             thread.setDaemon(true);
@@ -67,6 +74,8 @@ final class Densifier implements AutoCloseable {
         }
         try {
             recompress(region, file);
+        } catch (RegionFailure f) {
+            ctx.reporter().errors(f.lines());
         } catch (IOException | RuntimeException e) {
             ctx.reporter().error(ctx.label(file) + ": not recompressed: " + Text.message(e));
         }
@@ -77,7 +86,16 @@ final class Densifier implements AutoCloseable {
         int replaced = 0;
         int kept = 0;
         int dense = 0;
+        boolean compact;
         try (RegionContainer container = RegionContainer.open(file, region.x(), region.z(), APPENDING)) {
+            String damage = container.recoveryWarning().orElse(null);
+            if (damage != null) {
+                damage = damage.replace(String.valueOf(file), ctx.label(file));
+                ctx.reporter().warningOnce(damage);
+            } else if (before > container.fileBytes()) {
+                damage = ctx.label(file) + ": the last " + (before - container.fileBytes())
+                        + " bytes are what is left of records that were being written";
+            }
             OptionalLong seed = seeds.computeIfAbsent(region.storage().dir(), dir -> WorldSeed.of(ctx.root(), dir));
             List<Job> jobs = new ArrayList<>();
             List<String> problems = new ArrayList<>();
@@ -117,13 +135,24 @@ final class Densifier implements AutoCloseable {
                 ctx.reporter().errors(problems);
                 return;
             }
-            for (Map.Entry<ChunkEntry, EncodedChunk> result : results.entrySet()) {
-                ChunkEntry entry = result.getKey();
-                container.write(entry.index() & 31, entry.index() >> 5, result.getValue(), entry.timestamp());
-                replaced++;
+            // Also without a chunk to replace: an interrupted run may have left both forms of the chunks in the file.
+            compact = !results.isEmpty() || dense > 0 && container.garbageBytes() > 0;
+            if (compact && damage != null) {
+                quarantine.keepStrata(file, damage);
             }
-            if (replaced > 0) {
-                container.compact(index -> true); // a tombstone may hide a chunk of an .mca or an .mcc file
+            try {
+                for (Map.Entry<ChunkEntry, EncodedChunk> result : results.entrySet()) {
+                    ChunkEntry entry = result.getKey();
+                    container.write(entry.index() & 31, entry.index() >> 5, result.getValue(), entry.timestamp());
+                    replaced++;
+                }
+                if (compact) {
+                    container.compact(index -> true); // a tombstone may hide a chunk of an .mca or an .mcc file
+                }
+            } catch (IOException e) {
+                throw new RegionFailure(ctx.label(file) + ": " + Text.message(e) + ". Every chunk is still there, but"
+                        + " the file is bigger than before (" + Text.count(replaced) + " chunks are in it in both"
+                        + " forms); run 'strata-cli recompress' again when there is room for a copy of the file");
             }
         }
         already += dense;
@@ -133,6 +162,9 @@ final class Densifier implements AutoCloseable {
             chunks += replaced;
             bytesBefore += before;
             bytesAfter += Files.size(file);
+        } else if (compact) {
+            compacted++;
+            bytesFreed += before - Files.size(file);
         }
     }
 
@@ -145,8 +177,12 @@ final class Densifier implements AutoCloseable {
             ctx.out().println("Recompressed " + Text.count(chunks) + " chunks in " + Text.count(regions) + " regions: "
                     + Text.size(bytesBefore) + " -> " + Text.size(bytesAfter) + " ("
                     + Text.ratio(bytesBefore, bytesAfter) + ")");
-        } else {
+        } else if (compacted == 0) {
             ctx.out().println("Nothing to recompress");
+        }
+        if (compacted > 0) {
+            ctx.out().println("Compacted " + Text.count(compacted) + " regions that had the dense codec already: "
+                    + Text.size(bytesFreed) + " freed");
         }
         if (already > 0) {
             ctx.out().println(Text.count(already) + " chunks already had the dense codec");

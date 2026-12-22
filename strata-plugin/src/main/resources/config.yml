@@ -25,8 +25,9 @@ compaction:
   garbage-ratio: 0.25
   min-garbage-bytes: 262144
 
-# Chunks that nobody has changed for a while are stored anew in a much denser form, in the background: a third of the
-# size, but a millisecond or two more to load. Every chunk is decoded again and compared before it replaces the old one.
+# Chunks that nobody has changed for a while are stored anew in a much denser form, in the background: a quarter to
+# a third of the size, but a millisecond or two more to load. Every chunk is decoded again and compared before it
+# replaces the old one. The work also pauses while less than about 1 GiB is free on the disk.
 #   enabled     - whether to do that.
 #   cold-after  - how long a chunk must have stayed unchanged: a number and s, m, h or d (90s, 30m, 12h, 7d).
 #   cpu-percent - how much of one processor core the work may take, 1 to 100.

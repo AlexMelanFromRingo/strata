@@ -130,6 +130,20 @@ final class Quarantine {
         applyPolicy(where, error, serverRead);
     }
 
+    /**
+     * A region file was written by a newer version of Strata: nothing in it can be read, or may be changed. Paper would
+     * generate its chunks anew, so the server is stopped, once, whatever {@code on-corrupt-chunk} says.
+     */
+    void writtenByNewerVersion(Path file, IOException error) {
+        metrics.recordError();
+        log.log(Level.SEVERE, file + " cannot be opened: " + message(error));
+        if (shutdownRequested.compareAndSet(false, true)) {
+            shutdown.shutdown("Strata: " + file + " was written by a newer version of Strata (" + message(error)
+                    + "). Its chunks would be generated anew, so the server is stopped. Nothing in the file was changed."
+                    + " Install the newer version of Strata, then start the server again");
+        }
+    }
+
     /** A chunk of an {@code .mca} file (lazy mode) could not be read; the file must be kept. */
     void mcaReadFailed(Path mca, int index, String where, IOException error, boolean serverRead) {
         unreadableMca.computeIfAbsent(mca, f -> ConcurrentHashMap.newKeySet()).add(index);
