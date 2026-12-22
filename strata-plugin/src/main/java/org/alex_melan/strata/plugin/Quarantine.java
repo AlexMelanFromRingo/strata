@@ -171,8 +171,9 @@ final class Quarantine {
         } else {
             shutdown.shutdown("Strata: stored data of " + where + " cannot be read, and 'on-corrupt-chunk' is"
                     + " shutdown, so the server is stopped. " + meanwhile + ". Run 'strata-cli verify' on the world"
-                    + " and restore the region from a backup, or set 'on-corrupt-chunk: quarantine' to let the server"
-                    + " go on and regenerate such chunks (the old data is then kept in " + dir + ")");
+                    + " and restore the region from a backup ('strata-cli salvage <region file|world>' rescues the"
+                    + " intact records of a region that does not open), or set 'on-corrupt-chunk: quarantine' to let"
+                    + " the server go on and regenerate such chunks (the old data is then kept in " + dir + ")");
         }
     }
 
@@ -199,6 +200,9 @@ final class Quarantine {
      * Copies the raw record of a slot ({@value #RECORD_HEADER_BYTES}-byte header and body, as on disk) to
      * {@code <type>-r.<x>.<z>-<index>-<epochSec>.rec} with a {@code .txt} that says why, both forced to disk, and logs
      * an error. Called by the bridge right before the slot is overwritten or deleted.
+     *
+     * <p>{@code strata-cli restore-quarantine} reads these files: the name of the {@code .rec} file and the lines
+     * {@code file: <path>} and {@code codec: ..., written at: <instant>} of the {@code .txt} must stay as they are.
      *
      * @param action "overwrite" or "delete"
      * @return the {@code .rec} file

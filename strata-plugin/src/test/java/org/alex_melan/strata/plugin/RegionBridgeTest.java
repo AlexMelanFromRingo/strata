@@ -177,6 +177,24 @@ class RegionBridgeTest {
     }
 
     @Test
+    void quarantineFilesAreTheOnesRestoreQuarantineReads() throws IOException {
+        ChunkEntry entry = writeThenCorrupt(5, 6);
+        open(Mode.LAZY).delete(5, 6);
+
+        // The patterns of strata-cli restore-quarantine (QuarantinedRecord): changing them orphans existing files
+        Path rec = quarantined("*.rec").getFirst();
+        assertThat(rec.getFileName().toString())
+                .matches("(region|entities|poi)-r\\.(-?\\d{1,9})\\.(-?\\d{1,9})-(\\d{1,4})-\\d+(-\\d+)?\\.rec");
+        String text = Files.readString(rec.resolveSibling(rec.getFileName().toString().replace(".rec", ".txt")));
+        assertThat(text).containsPattern("(?m)^file: " + java.util.regex.Pattern.quote(
+                strataFile().toAbsolutePath().toString()) + "$");
+        java.util.regex.Matcher written = java.util.regex.Pattern
+                .compile("(?m)^codec: .*, written at: (\\S+)$").matcher(text);
+        assertThat(written.find()).isTrue();
+        assertThat(java.time.Instant.parse(written.group(1)).getEpochSecond()).isEqualTo(entry.timestamp());
+    }
+
+    @Test
     void corruptedSlotIsQuarantinedEvenWithoutARead() throws IOException {
         ChunkEntry entry = writeThenCorrupt(7, 7);
         byte[] original = recordBytes(strataFile(), entry);
