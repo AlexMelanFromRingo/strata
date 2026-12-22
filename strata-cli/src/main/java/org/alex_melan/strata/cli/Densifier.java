@@ -16,6 +16,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import org.alex_melan.strata.cli.WorldScanner.RegionFiles;
 import org.alex_melan.strata.format.StorageType;
+import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.codec.ChunkCodec;
 import org.alex_melan.strata.format.codec.CodecId;
 import org.alex_melan.strata.format.codec.EncodedChunk;
@@ -46,6 +47,8 @@ final class Densifier implements AutoCloseable {
     private final ExecutorService pool;
     private final Map<Path, OptionalLong> seeds = new HashMap<>();
     private final McaQuarantine quarantine;
+    /** A write has failed, most likely because the disk is full: trying the other regions would make that worse. */
+    private boolean gaveUp;
     private int regions;
     private int compacted;
     private long chunks;
@@ -69,7 +72,7 @@ final class Densifier implements AutoCloseable {
     /** Recompresses the {@code .strata} file of a region of chunks, if it has one; problems are reported. */
     void region(RegionFiles region) {
         Path file = region.strataPath();
-        if (region.storage().type() != StorageType.CHUNK || !Files.isRegularFile(file)) {
+        if (gaveUp || region.storage().type() != StorageType.CHUNK || !Files.isRegularFile(file)) {
             return;
         }
         try {
@@ -149,10 +152,14 @@ final class Densifier implements AutoCloseable {
                 if (compact) {
                     container.compact(index -> true); // a tombstone may hide a chunk of an .mca or an .mcc file
                 }
+            } catch (StrataFormatException e) {
+                throw e; // a chunk proved damaged while it was copied, although it could be read a moment before
             } catch (IOException e) {
+                gaveUp = true;
                 throw new RegionFailure(ctx.label(file) + ": " + Text.message(e) + ". Every chunk is still there, but"
                         + " the file is bigger than before (" + Text.count(replaced) + " chunks are in it in both"
-                        + " forms); run 'strata-cli recompress' again when there is room for a copy of the file");
+                        + " forms). No other region is recompressed; run 'strata-cli recompress' again when there is"
+                        + " more room on the disk");
             }
         }
         already += dense;
