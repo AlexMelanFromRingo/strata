@@ -429,14 +429,15 @@ class WorldGuardTest {
     void strataFilesOutsideTheStorageFoldersOfTheWorldDoNotCount(@TempDir Path w) throws IOException {
         NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
         for (String place : List.of("backup/region", "dimensions/minecraft/overworld/region/old",
-                "dimensions/minecraft/region", "world-copy/dimensions/minecraft/overworld/region")) {
+                "world-copy/dimensions/minecraft/overworld/region")) {
             Path folder = Files.createDirectories(w.resolve(place));
             Files.write(folder.resolve("r.0.0.strata"), new byte[1]);
         }
         assertThat(WorldGuard.hasStrataData(w)).isFalse();
 
         for (String place : List.of("region", "entities", "poi", "DIM-1/region", "DIM1/poi",
-                "dimensions/minecraft/the_end/entities", "dimensions/myplugin/arena/region")) {
+                "dimensions/minecraft/the_end/entities", "dimensions/myplugin/arena/region",
+                "dimensions/minecraft/region" /* R34: any depth below dimensions/ */)) {
             Path world = Files.createDirectories(w.resolve("w-" + place.replace('/', '_')));
             NbtIo.writeGzipAtomic(world.resolve("level.dat"), levelDat("main"));
             Path folder = Files.createDirectories(world.resolve(place));
@@ -457,6 +458,35 @@ class WorldGuardTest {
             } finally {
                 unlock(folder);
             }
+        }
+    }
+
+    @Test
+    void storageFoldersAtAnyDepthBelowDimensionsCount(@TempDir Path w) throws IOException {
+        // R34, the re-review's probe (N2): a dimension key with a nested path, minecraft:foo/bar/baz style
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
+        Path nested = Files.createDirectories(w.resolve("dimensions/foo/bar/baz/region"));
+        assertThat(WorldGuard.hasStrataData(w)).isFalse();
+
+        Files.write(nested.resolve("r.0.0.strata"), new byte[64]);
+
+        assertThat(WorldGuard.hasStrataData(w)).isTrue();
+        Files.delete(nested.resolve("r.0.0.strata"));
+        Path deeper = Files.createDirectories(w.resolve("dimensions/a/b/c/d/e/poi"));
+        Files.write(deeper.resolve("r.1.1.strata"), new byte[64]);
+        assertThat(WorldGuard.hasStrataData(w)).isTrue();
+    }
+
+    @Test
+    void anUnreadableFolderAnywhereBelowDimensionsMayHideStrataData(@TempDir Path w) throws IOException {
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
+        Path folder = Files.createDirectories(w.resolve("dimensions/foo/bar/baz"));
+        try {
+            Assumptions.assumeTrue(lockOut(folder), "permissions do not apply here");
+
+            assertThatThrownBy(() -> WorldGuard.hasStrataData(w)).isInstanceOf(IOException.class);
+        } finally {
+            unlock(folder);
         }
     }
 

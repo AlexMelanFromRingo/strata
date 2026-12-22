@@ -237,9 +237,11 @@ public final class StrataBootstrap implements PluginBootstrap {
      * The worlds of {@code root} that hold Strata data and that {@code config} does not list. A dimension folder
      * {@code dimensions/<namespace>/<path>} is the world Paper names after it ({@code PaperWorldLoader}): the main
      * world for {@code minecraft:overworld}, {@code <main>_nether}, {@code <main>_the_end}, {@code <main>_<ns>_<path>}
-     * for other dimensions of data packs, and {@code <path>} for worlds of plugins (their default key). Names are
-     * compared without case. The old layout ({@code region}, {@code DIM-1}, {@code DIM1} in the world folder) counts
-     * too.
+     * for other dimensions of data packs, and {@code <path>} for worlds of plugins (their default key). A path may have
+     * several parts ({@code dimensions/foo/bar/baz}, ruling R34): every folder below {@code dimensions/} that holds a
+     * storage folder is a dimension, and its path is also matched with {@code _} for {@code /} and by its last part.
+     * Names are compared without case. The old layout ({@code region}, {@code DIM-1}, {@code DIM1} in the world folder)
+     * counts too.
      */
     static List<String> excludedWorldsWithStrataData(Path root, String levelName, StrataConfig config,
             GuardLog log) {
@@ -249,17 +251,21 @@ public final class StrataBootstrap implements PluginBootstrap {
         List<String> excluded = new ArrayList<>();
         Path dimensions = root.resolve("dimensions");
         if (Files.isDirectory(dimensions)) {
-            List<Path> folders = new ArrayList<>();
+            List<Path> folders;
             try {
-                for (Path namespace : children(dimensions)) {
-                    folders.addAll(children(namespace));
-                }
+                folders = dimensionFolders(dimensions);
             } catch (IOException e) {
                 return List.of("the worlds in " + dimensions + " (the folder cannot be read: " + e.getMessage() + ")");
             }
             for (Path dimension : folders) {
-                List<String> names = dimensionNames(levelName, dimension.getParent().getFileName().toString(),
-                        dimension.getFileName().toString());
+                Path relative = dimensions.relativize(dimension);
+                String namespace = relative.getName(0).toString();
+                List<String> names = namespace.isEmpty()
+                        ? List.of("the dimensions folder itself") // dimensions/region: no namespace; never listed
+                        : relative.getNameCount() < 2
+                        ? List.of(levelName + "_" + namespace, namespace) // dimensions/<ns>/region: no path at all
+                        : dimensionNames(levelName, namespace,
+                                relative.subpath(1, relative.getNameCount()).toString().replace('\\', '/'));
                 if (GuardKeeper.holdsStrataData(dimension, log) && names.stream().noneMatch(n -> listed(config, n))) {
                     excluded.add("'" + names.getFirst() + "'");
                 }
@@ -298,17 +304,50 @@ public final class StrataBootstrap implements PluginBootstrap {
                 }
             }
         }
-        return List.of(path, levelName + "_" + namespace + "_" + path);
+        if (!path.contains("/")) {
+            return List.of(path, levelName + "_" + namespace + "_" + path);
+        }
+        String flat = path.replace('/', '_');
+        String last = path.substring(path.lastIndexOf('/') + 1);
+        return List.of(levelName + "_" + namespace + "_" + path, path, levelName + "_" + namespace + "_" + flat, flat,
+                last);
+    }
+
+    /**
+     * Every folder below {@code dimensions} that holds a storage folder ({@code region}, {@code entities},
+     * {@code poi}), at any depth (R34), sorted. Links are followed; a link back up is skipped.
+     *
+     * @throws IOException if a folder cannot be read
+     */
+    static List<Path> dimensionFolders(Path dimensions) throws IOException {
+        java.util.TreeSet<Path> found = new java.util.TreeSet<>();
+        Files.walkFileTree(dimensions, java.util.EnumSet.of(java.nio.file.FileVisitOption.FOLLOW_LINKS),
+                Integer.MAX_VALUE, new java.nio.file.SimpleFileVisitor<>() {
+                    @Override
+                    public java.nio.file.FileVisitResult preVisitDirectory(Path dir,
+                            java.nio.file.attribute.BasicFileAttributes attrs) {
+                        Path parent = dir.getParent();
+                        if (!dir.equals(dimensions) && parent != null
+                                && WorldGuard.isStorageFolderName(String.valueOf(dir.getFileName()))) {
+                            found.add(parent);
+                        }
+                        return java.nio.file.FileVisitResult.CONTINUE;
+                    }
+
+                    @Override
+                    public java.nio.file.FileVisitResult visitFileFailed(Path file, IOException e) throws IOException {
+                        if (e instanceof java.nio.file.FileSystemLoopException
+                                || e instanceof java.nio.file.NoSuchFileException) {
+                            return java.nio.file.FileVisitResult.CONTINUE; // a link back up; vanished meanwhile
+                        }
+                        throw e;
+                    }
+                });
+        return List.copyOf(found);
     }
 
     private static boolean listed(StrataConfig config, String name) {
         return config.appliesTo(name); // the same rule as the plugin's, without case
-    }
-
-    private static List<Path> children(Path dir) throws IOException {
-        try (Stream<Path> list = Files.list(dir)) {
-            return list.filter(Files::isDirectory).sorted().toList();
-        }
     }
 
     /** {@link PaperVersionGate} for the running server, before Bukkit exists. */

@@ -14,11 +14,17 @@ import java.io.StringWriter;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.DirectoryStream;
+import java.nio.file.FileSystemLoopException;
+import java.nio.file.FileVisitOption;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.NotDirectoryException;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -200,12 +206,13 @@ public final class WorldGuard {
     private static final List<String> STORAGE_FOLDERS = List.of("region", "entities", "poi");
 
     /**
-     * Whether the world holds Strata data (controller ruling R27): a regular file named {@code *.strata} directly in a
-     * storage folder ({@code region}, {@code entities}, {@code poi}) where a server with Strata writes them: in
-     * {@code worldRoot} itself, in {@code DIM-1} and {@code DIM1} (the old layout), and in every
-     * {@code dimensions/<namespace>/<name>} (the 26.x layout). {@code worldRoot} may also be one dimension folder. Symbolic
-     * links are followed (hosts move dimension folders to other disks); temporary files ({@code *.strata.tmp},
-     * {@code *.compact.tmp}) do not count. Files that vanish while the scan runs are skipped.
+     * Whether the world holds Strata data (controller rulings R27, R34): a regular file named {@code *.strata} directly
+     * in a storage folder ({@code region}, {@code entities}, {@code poi}) where a server with Strata writes them: in
+     * {@code worldRoot} itself, in {@code DIM-1} and {@code DIM1} (the old layout), and in any storage folder at any
+     * depth below {@code dimensions/} (the 26.x layout: {@code dimensions/<namespace>/<path>}, where a dimension's path
+     * may have several parts). {@code worldRoot} may also be one dimension folder. Symbolic links are followed (hosts
+     * move dimension folders to other disks); temporary files ({@code *.strata.tmp}, {@code *.compact.tmp}) do not
+     * count. Files that vanish while the scan runs are skipped.
      *
      * <p>Nothing else in the folder counts, and nothing else can fail the scan: a backup copy, {@code lost+found} or
      * {@code .snapshots} of the file system, Strata's own folder {@code <world>/strata} (its quarantine). A server
@@ -213,7 +220,7 @@ public final class WorldGuard {
      *
      * @throws java.nio.file.NoSuchFileException if {@code worldRoot} itself does not exist: the only failure that
      *     means "no Strata data"
-     * @throws IOException if {@code worldRoot}, a folder on the way to a storage folder, a storage folder or
+     * @throws IOException if {@code worldRoot}, a folder below {@code dimensions/}, a storage folder or
      *     {@code <world>/strata} exists but cannot be read: the answer would be a guess; callers must take it as
      *     "Strata data may be there"
      */
@@ -226,22 +233,63 @@ public final class WorldGuard {
         try (DirectoryStream<Path> readable = Files.newDirectoryStream(worldRoot)) {
             // the world folder exists and can be read
         }
-        List<Path> bases = new ArrayList<>();
-        bases.add(worldRoot);
-        bases.add(worldRoot.resolve("DIM-1"));
-        bases.add(worldRoot.resolve("DIM1"));
-        for (Path namespace : subfolders(worldRoot.resolve("dimensions"))) {
-            bases.addAll(subfolders(namespace));
-        }
-        for (Path base : bases) {
+        for (Path base : List.of(worldRoot, worldRoot.resolve("DIM-1"), worldRoot.resolve("DIM1"))) {
             for (String storage : STORAGE_FOLDERS) {
                 if (holdsStrataFiles(base.resolve(storage), beforeVisit)) {
                     return true;
                 }
             }
         }
+        if (dimensionsHoldStrataFiles(worldRoot.resolve("dimensions"), beforeVisit)) {
+            return true;
+        }
         subfolders(worldRoot.resolve(STRATA_FOLDER)); // Strata's own folder: if it cannot be read, nothing is certain
         return false;
+    }
+
+    /** Whether {@code name} is the name of a storage folder ({@code region}, {@code entities}, {@code poi}). */
+    public static boolean isStorageFolderName(String name) {
+        return STORAGE_FOLDERS.contains(name);
+    }
+
+    /**
+     * Whether a {@code *.strata} file lies directly in a storage folder anywhere below {@code dimensions} (R34). A
+     * missing folder holds none; links are followed (a link back up is skipped); a folder or file that vanishes during
+     * the walk is skipped; any other failure is thrown.
+     */
+    private static boolean dimensionsHoldStrataFiles(Path dimensions, Consumer<Path> beforeVisit) throws IOException {
+        if (!Files.exists(dimensions)) {
+            return false;
+        }
+        boolean[] found = {false};
+        Files.walkFileTree(dimensions, EnumSet.of(FileVisitOption.FOLLOW_LINKS), Integer.MAX_VALUE,
+                new SimpleFileVisitor<>() {
+                    @Override
+                    public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                        beforeVisit.accept(file);
+                        Path parent = file.getParent();
+                        if (attrs.isRegularFile() && file.getFileName().toString().endsWith(".strata")
+                                && parent != null && !parent.equals(dimensions)
+                                && isStorageFolderName(String.valueOf(parent.getFileName()))) {
+                            found[0] = true;
+                            return FileVisitResult.TERMINATE;
+                        }
+                        return FileVisitResult.CONTINUE;
+                    }
+
+                    @Override
+                    public FileVisitResult visitFileFailed(Path file, IOException e) throws IOException {
+                        if (e instanceof FileSystemLoopException || e instanceof NoSuchFileException
+                                && !file.equals(dimensions)) {
+                            return FileVisitResult.CONTINUE;
+                        }
+                        if (e instanceof NoSuchFileException) {
+                            return FileVisitResult.TERMINATE; // the folder itself vanished: nothing below it
+                        }
+                        throw e;
+                    }
+                });
+        return found[0];
     }
 
     /**

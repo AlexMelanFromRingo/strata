@@ -222,6 +222,33 @@ class StrataBootstrapTest {
         }
     }
 
+    @Test
+    void strataDataInANestedDimensionFolderIsNotAStaleGuard() throws IOException {
+        // R34: dimensions/foo/bar/baz/region is a storage folder like any other
+        Files.delete(world.resolve("dimensions/minecraft/overworld/region/r.0.0.strata"));
+        Files.createDirectories(world.resolve("dimensions/foo/bar/baz/region"));
+        Files.write(world.resolve("dimensions/foo/bar/baz/region/r.0.0.strata"), new byte[16]);
+        Files.writeString(config, "mode: OFF\n");
+
+        assertStaysArmed(bootstrap(TESTED_BUILD), "'mode' is OFF"); // not "holds no Strata data": removed for good
+    }
+
+    @Test
+    void aNestedDimensionWithStrataDataMustBeListed() throws IOException {
+        Files.delete(world.resolve("dimensions/minecraft/overworld/region/r.0.0.strata"));
+        Files.createDirectories(world.resolve("dimensions/foo/bar/baz/entities"));
+        Files.write(world.resolve("dimensions/foo/bar/baz/entities/r.0.0.strata"), new byte[16]);
+
+        Files.writeString(config, "worlds: [world]\n");
+        StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD);
+        assertThat(log.severe()).anySatisfy(m -> assertThat(m).contains("bar/baz"));
+        assertStaysArmed(handover, "'worlds'");
+
+        Files.writeString(config, "worlds: [world, world_foo_bar/baz]\n");
+        bootstrap(TESTED_BUILD);
+        assertThat(WorldGuard.isArmed(world)).isFalse();
+    }
+
     // ---- ruling R18: a world another server holds -----------------------------------------------------------------
 
     @Test

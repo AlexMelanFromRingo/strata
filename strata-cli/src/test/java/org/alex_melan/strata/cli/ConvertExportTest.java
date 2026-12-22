@@ -500,6 +500,24 @@ class ConvertExportTest {
     }
 
     @Test
+    void strataDataInANestedDimensionFolderKeepsTheWorldProtected(@TempDir Path w) throws IOException {
+        // R34: a dimension whose key has a nested path (dimensions/foo/bar/baz) is still a place a server reads
+        TestWorlds.synthetic(w);
+        Path nested = Files.createDirectories(w.resolve("dimensions/foo/bar/baz/region"));
+        try (RegionContainer container = RegionContainer.open(nested.resolve("r.0.0.strata"), 0, 0, NO_SYNC)) {
+            byte[] raw = TestWorlds.payload(77);
+            container.write(0, 0, ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, null), 1);
+        }
+        WorldGuard.arm(w);
+
+        // the selected region has no .strata: nothing is exported, and the nested file is left as it is
+        assertThat(run("export", "--region", "region:-1,0", w.toString())).as(err).isZero();
+
+        assertThat(WorldGuard.isArmed(w)).as("never disarmed while a server-read path holds .strata data").isTrue();
+        assertThat(out).contains("protected");
+    }
+
+    @Test
     void verifyWarnsAboutCrashDamageThatTheStrataFileRolledBack(@TempDir Path w) throws IOException {
         TestWorlds.synthetic(w);
         Path strata = file(w, REGION, 3, 3, "strata");
