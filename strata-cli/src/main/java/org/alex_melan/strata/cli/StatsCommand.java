@@ -13,7 +13,6 @@ import org.alex_melan.strata.cli.WorldScanner.StorageDir;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
 import org.alex_melan.strata.format.container.ChunkEntry;
-import org.alex_melan.strata.format.container.RegionContainer;
 import picocli.CommandLine.Command;
 
 /**
@@ -75,7 +74,7 @@ final class StatsCommand extends ReadCommand {
         try {
             if (strata != null) {
                 strataBytes = Files.size(strata);
-                strataChunks = countStrata(region, strata, totals);
+                strataChunks = countStrata(ctx, region, mca, strata, totals);
             }
         } catch (IOException | RuntimeException e) {
             ctx.reporter().error(ctx.label(strata) + ": " + Text.message(e));
@@ -90,16 +89,22 @@ final class StatsCommand extends ReadCommand {
         }
     }
 
-    /** Counts the live chunks of a {@code .strata} file and tallies their codecs. */
-    private static long countStrata(RegionFiles region, Path strata, Totals totals) throws IOException {
-        try (RegionContainer container =
-                RegionContainer.openReadOnly(strata, region.x(), region.z())) {
-            int[] present = container.presentIndexes().toArray();
-            for (int index : present) {
-                ChunkEntry entry = container.entry(index & 31, index >> 5).orElseThrow();
-                totals.codecs.merge(codecName(entry), 1L, Long::sum);
+    /**
+     * Counts the chunks of the region and tallies the codecs of the {@code .strata} records. With an {@code .mca} too,
+     * the chunks are those of the merged region (see {@link MergedRegion}): the records, plus the chunks that only the
+     * {@code .mca} has.
+     */
+    private static long countStrata(WorldContext ctx, RegionFiles region, Path mca, Path strata, Totals totals)
+            throws IOException {
+        try (MergedRegion view = MergedRegion.open(ctx, mca, strata, region.x(), region.z())) {
+            int[] chunks = view.chunkIndexes();
+            for (int index : chunks) {
+                ChunkEntry entry = view.strataEntry(index);
+                if (entry != null) {
+                    totals.codecs.merge(codecName(entry), 1L, Long::sum);
+                }
             }
-            return present.length;
+            return chunks.length;
         }
     }
 
@@ -130,7 +135,8 @@ final class StatsCommand extends ReadCommand {
         }
         out.println();
         out.println("ratio = (.mca + .mcc bytes) / (.strata bytes), over the regions that exist in both formats;"
-                + " \"-\" if there are none");
+                + " \"-\" if there are none. A region that the plugin is migrating has both formats but not the"
+                + " same chunks in them.");
     }
 
     private static void printRow(PrintWriter out, String name, Totals t) {

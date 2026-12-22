@@ -11,10 +11,7 @@ import org.alex_melan.strata.cli.WorldScanner.RegionFiles;
 import org.alex_melan.strata.cli.WorldScanner.StorageDir;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.StrataFormatException;
-import org.alex_melan.strata.format.anvil.AnvilRegionReader;
-import org.alex_melan.strata.format.codec.ChunkCodec;
 import org.alex_melan.strata.format.codec.ZstdDictionary;
-import org.alex_melan.strata.format.container.RegionContainer;
 import org.alex_melan.strata.format.dict.DictionaryTrainer;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.ITypeConverter;
@@ -25,9 +22,9 @@ import picocli.CommandLine.TypeConversionException;
 /**
  * {@code strata train-dict <world> --type region}: trains a zstd dictionary on a sample of the world's own chunks of
  * one storage type and stores it in {@code <world>/strata/dicts/}, optionally as the world's default for that type
- * (what {@code convert} and the plugin encode new chunks with). Chunks are read from the {@code .mca} files, or from
- * the {@code .strata} file of a region that has no {@code .mca}. The dictionary embeds pieces of the sampled data
- * (sign text, names), so it stays in this world's folder.
+ * (what {@code convert} and the plugin encode new chunks with). Chunks are read as a server with Strata reads them
+ * ({@link MergedRegion}): from the {@code .mca}, the {@code .strata}, or both. The dictionary embeds pieces of the
+ * sampled data (sign text, names), so it stays in this world's folder.
  */
 @Command(name = "train-dict", mixinStandardHelpOptions = true, sortOptions = false,
         description = "Trains a zstd dictionary on the world's chunks and stores it in the world.")
@@ -62,19 +59,8 @@ final class TrainDictCommand extends WorldCommand {
             description = "Make the dictionary the world's default for this type, used for new chunks.")
     boolean setDefault;
 
-    /** The chunks of one region file that can be sampled: the file, and the slot indexes that hold a chunk. */
-    private record Source(RegionFiles region, Path file, boolean anvil, int[] present) {}
-
-    /** Reads the raw chunk bytes of one region file. */
-    private interface ChunkReader extends AutoCloseable {
-        /** Slot indexes ({@code localZ * 32 + localX}) of the chunks in the file. */
-        int[] present();
-
-        byte[] read(int index) throws IOException;
-
-        @Override
-        void close() throws IOException;
-    }
+    /** The region files that can be sampled, and the slots of their merged view that hold a chunk. */
+    private record Source(RegionFiles region, int[] present) {}
 
     /** Which of the chunks, counted over all region files in order, are in the sample. */
     private static final class Selection {
@@ -186,83 +172,47 @@ final class TrainDictCommand extends WorldCommand {
                 continue;
             }
             for (RegionFiles region : regions) {
-                // The .mca is preferred: it needs no dictionary to be read.
-                boolean anvil = region.mca() != null;
-                Path file = anvil ? region.mca() : region.strata();
-                try (ChunkReader reader = open(ctx, region, file, anvil)) {
-                    sources.add(new Source(region, file, anvil, reader.present()));
+                try (MergedRegion view = open(ctx, region)) {
+                    sources.add(new Source(region, view.chunkIndexes()));
+                } catch (RegionFailure f) {
+                    ctx.reporter().errors(f.lines());
                 } catch (IOException | RuntimeException e) {
-                    ctx.reporter().error(ctx.label(file) + ": " + Text.message(e));
+                    ctx.reporter().error(ctx.label(anyFile(region)) + ": " + Text.message(e));
                 }
             }
         }
         return sources;
     }
 
-    private static ChunkReader open(WorldContext ctx, RegionFiles region, Path file, boolean anvil)
-            throws IOException {
-        if (anvil) {
-            AnvilRegionReader reader = AnvilRegionReader.open(file);
-            int[] present = reader.presentIndexes().toArray();
-            return new ChunkReader() {
-                @Override
-                public byte[] read(int index) throws IOException {
-                    return reader.readRaw(index & 31, index >> 5);
-                }
-
-                @Override
-                public int[] present() {
-                    return present;
-                }
-
-                @Override
-                public void close() throws IOException {
-                    reader.close();
-                }
-            };
-        }
-        RegionContainer container = RegionContainer.openReadOnly(file, region.x(), region.z());
-        int[] present = container.presentIndexes().toArray();
-        return new ChunkReader() {
-            @Override
-            public byte[] read(int index) throws IOException {
-                return ChunkCodec.decode(container.read(index & 31, index >> 5), ctx.dictionaries());
-            }
-
-            @Override
-            public int[] present() {
-                return present;
-            }
-
-            @Override
-            public void close() throws IOException {
-                container.close();
-            }
-        };
+    /** The region as a server reads it: its {@code .strata} records over its {@code .mca}. */
+    private static MergedRegion open(WorldContext ctx, RegionFiles region) throws IOException {
+        return MergedRegion.open(ctx, region.mca(), region.strata(), region.x(), region.z());
     }
 
-    /** The chunks of the file that are in the sample; those that cannot be read are counted and skipped. */
+    private static Path anyFile(RegionFiles region) {
+        return region.strata() != null ? region.strata() : region.mca();
+    }
+
+    /** The chunks of the region that are in the sample; those that cannot be read are counted and skipped. */
     private List<byte[]> readSelected(WorldContext ctx, Source source, int firstPosition, Selection selection)
             throws IOException {
         List<byte[]> raws = new ArrayList<>();
-        String label = ctx.label(source.file());
-        try (ChunkReader reader = open(ctx, source.region(), source.file(), source.anvil())) {
+        try (MergedRegion view = open(ctx, source.region())) {
             for (int k = 0; k < source.present().length; k++) {
                 if (!selection.includes(firstPosition + k)) {
                     continue;
                 }
-                int index = source.present()[k];
                 try {
-                    byte[] raw = reader.read(index);
-                    if (raw != null) {
-                        raws.add(raw);
+                    MergedRegion.Chunk chunk = view.read(source.present()[k]);
+                    if (chunk != null) {
+                        raws.add(chunk.raw());
                     }
-                } catch (StrataFormatException e) {
-                    skip(ctx, label + " " + Text.chunk(index) + ": " + Text.message(e));
+                } catch (MergedRegion.ChunkProblem p) {
+                    skip(ctx, p.line());
                 }
             }
-        } catch (StrataFormatException e) {
-            skip(ctx, label + ": " + Text.message(e));
+        } catch (RegionFailure f) {
+            f.lines().forEach(line -> skip(ctx, line));
         }
         return raws;
     }

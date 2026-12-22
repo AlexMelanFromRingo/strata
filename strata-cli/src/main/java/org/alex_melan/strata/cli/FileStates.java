@@ -61,10 +61,18 @@ final class FileStates {
 
     /** @throws IOException if any of the files was changed, added or removed since they were looked at */
     void requireUnchanged() throws IOException {
+        requireUnchanged("converted");
+    }
+
+    /**
+     * @param what what is being done to the region, in the past tense: {@code "converted"} or {@code "exported"}
+     * @throws IOException if any of the files was changed, added or removed since they were looked at
+     */
+    void requireUnchanged(String what) throws IOException {
         FileStates now = of(mca);
         if (!now.states.equals(states)) {
-            throw new IOException(mca.getFileName() + " (or one of its .mcc files) changed while it was being"
-                    + " converted: is a server running on this world? Nothing was deleted");
+            throw new IOException(mca.getFileName() + " (or one of its .mcc files) changed while it was being " + what
+                    + ": is a server running on this world? Nothing was deleted or replaced");
         }
     }
 }

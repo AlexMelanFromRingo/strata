@@ -8,17 +8,19 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
+import org.alex_melan.strata.cli.MergedRegion.Chunk;
+import org.alex_melan.strata.cli.MergedRegion.ChunkProblem;
 import org.alex_melan.strata.cli.WorldScanner.RegionFiles;
 import org.alex_melan.strata.cli.WorldScanner.StorageDir;
 import org.alex_melan.strata.format.StorageType;
-import org.alex_melan.strata.format.StrataFormatException;
-import org.alex_melan.strata.format.anvil.AnvilRegionReader;
 import org.alex_melan.strata.format.codec.ChunkCodec;
 import org.alex_melan.strata.format.codec.CodecId;
 import org.alex_melan.strata.format.codec.EncodedChunk;
 import org.alex_melan.strata.format.codec.ZstdDictionary;
+import org.alex_melan.strata.format.container.ChunkEntry;
 import org.alex_melan.strata.format.container.ContainerOptions;
 import org.alex_melan.strata.format.container.RegionContainer;
 import org.jspecify.annotations.Nullable;
@@ -27,46 +29,58 @@ import picocli.CommandLine.Option;
 import picocli.CommandLine.ParameterException;
 
 /**
- * {@code strata convert <world>}: every {@code r.<x>.<z>.mca} becomes {@code r.<x>.<z>.strata}.
+ * {@code strata convert <world>}: every {@code r.<x>.<z>.mca} is moved into {@code r.<x>.<z>.strata}.
  *
  * <h2>One region</h2>
  *
+ * <p>A region that has both files is the normal state of a world that the plugin migrates in LAZY mode, so the region
+ * is converted as the {@link MergedRegion} that a server with Strata reads: a live {@code .strata} record wins, a
+ * tombstone hides the chunk, otherwise the {@code .mca} chunk is used. A region with an {@code .mca} only is the
+ * special case without records.
+ *
  * <ol>
- *   <li>read every chunk of the {@code .mca} (the strict Anvil reader: a chunk it cannot read in full stops the
- *       region, never becomes "no chunk"), encode it and append it to {@code r.<x>.<z>.strata.tmp};
- *   <li>close the temporary file (forces it to disk), open it again with new readers and compare it with the
- *       {@code .mca}: the same slots, byte-identical chunks, the same timestamps;
- *   <li>{@code ATOMIC_MOVE} it to {@code r.<x>.<z>.strata} and sync the folder;
- *   <li>only then delete the {@code .mca} and its {@code .mcc} files (not with {@code --keep-original}), and only if
+ *   <li>If every chunk of the {@code .mca} already has an entry (a record or a tombstone) in the {@code .strata}, the
+ *       {@code .mca} adds nothing to the region (a run that was interrupted after step 4, or {@code --keep-original}):
+ *       every record and every {@code .mca} chunk is read once to prove that nothing unreadable would be thrown away,
+ *       and the {@code .strata} stays as it is.
+ *   <li>Otherwise a new {@code r.<x>.<z>.strata.tmp} is written with the records of the old {@code .strata} copied as
+ *       they are, the chunks that only the {@code .mca} has encoded (zstd, the world's default dictionary), and a
+ *       tombstone for each deleted chunk that the {@code .mca} still has (they keep hiding it while it exists). Chunks
+ *       are read with the strict readers: a chunk that cannot be read in full stops the region, never becomes "no
+ *       chunk".
+ *   <li>The temporary file is closed (forced to disk), opened again with new readers and compared with the merged
+ *       region it was made from: the same slots, byte-identical chunks, the same timestamps.
+ *   <li>{@code ATOMIC_MOVE} it over the {@code .strata} (if the old one is still as it was) and sync the folder.
+ *   <li>Only then delete the {@code .mca} and its {@code .mcc} files (not with {@code --keep-original}), and only if
  *       they are still as they were when the region was read.
  * </ol>
  *
- * <p>Any failure before step 3 deletes the temporary file and touches nothing else; after step 3 the {@code .mca}
- * is the only thing that may remain, and the next run finishes the job.
+ * <p>Any failure before step 4 deletes the temporary file and touches nothing else; after step 4 the {@code .mca}
+ * is the only thing that may remain, and the next run finishes the job. A {@code .strata} record that is corrupted or
+ * does not decode, or an {@code .mca} chunk that cannot be read (covered by a record or not), is reported and the
+ * region is left as it is. An {@code .mca} whose header lists no chunks is removed only if the file is empty
+ * ({@link McaSafety}).
  *
  * <h2>The world guard</h2>
  *
  * <p>Before the first region, the world is armed ({@link org.alex_melan.strata.format.guard.WorldGuard}, spec 6.6): a
  * server without Strata refuses to open it from then on. If it cannot be armed (a damaged {@code level.dat}), nothing
  * is converted. After the run it stays armed if it holds {@code .strata} files and is disarmed again if it holds none
- * (a world whose region files were all empty). If a region has both files (a run that was
- * interrupted after step 3, or {@code --keep-original}), the {@code .strata} is compared with the {@code .mca} and
- * the {@code .mca} is deleted only if they match; a difference is an error that names the region and deletes
- * nothing. A region that fails is reported and skipped; the others are still converted, and the exit code is 1.
+ * (a world whose region files were all empty). A region that fails is reported and skipped; the others are still
+ * converted, and the exit code is 1.
  */
 @Command(name = "convert", mixinStandardHelpOptions = true, sortOptions = false,
         description = "Converts the .mca region files of a world to .strata files (the server must be stopped).",
         footer = {"",
-                "Every region is proven (decoded again from disk and compared byte for byte with the .mca) before"
-                        + " its .mca and .mcc files are deleted. A region that cannot be read or proven is reported"
-                        + " and left as it was; the exit code is then 1. Run the command again after fixing the"
-                        + " cause: regions that were already converted are not touched."})
+                "Every region is proven (decoded again from disk and compared byte for byte with what it was made"
+                        + " from) before its .mca and .mcc files are deleted. A region that has both an .mca and a"
+                        + " .strata file (a world that the plugin is migrating) is merged: the newer .strata records"
+                        + " win. A region that cannot be read or proven is reported and left as it was; the exit code"
+                        + " is then 1. Run the command again after fixing the cause: regions that were already"
+                        + " converted are not touched."})
 final class ConvertCommand extends WorldCommand {
 
     /** The container's own fsyncs would dominate: the file is forced once, when it is closed. */
-    /** The header of an Anvil file: 1024 sector entries and 1024 timestamps of 4 bytes. */
-    private static final int EMPTY_HEADER_BYTES = 8192;
-
     private static final ContainerOptions TEMPORARY_FILE = new ContainerOptions(false, 256, 0.25, 262_144);
 
     @Option(names = "--keep-original", description = "Do not delete the .mca/.mcc files after they are proven.")
@@ -79,7 +93,7 @@ final class ConvertCommand extends WorldCommand {
     @Option(names = "--no-dict", description = "Do not use the world's default dictionaries.")
     boolean noDict;
 
-    /** For tests: called with the closed temporary file right before it is proven against the {@code .mca}. */
+    /** For tests: called with the closed temporary file right before it is proven against the merged region. */
     Consumer<Path> beforeProof = tmp -> {};
 
     private final Set<StorageType> unusableDictionary = EnumSet.noneOf(StorageType.class);
@@ -127,10 +141,8 @@ final class ConvertCommand extends WorldCommand {
         try {
             if (mca == null) {
                 alreadyConverted++;
-            } else if (strata != null) {
-                completeInterrupted(ctx, region, mca, strata);
             } else {
-                convertFresh(ctx, region, mca);
+                convertMerged(ctx, region, mca, strata);
             }
         } catch (RegionFailure f) {
             failed++;
@@ -141,175 +153,152 @@ final class ConvertCommand extends WorldCommand {
         }
     }
 
-    // ---- a region that has both files ------------------------------------------------------------------------------
-
-    private void completeInterrupted(WorldContext ctx, RegionFiles region, Path mca, Path strata)
+    /** One region that has an {@code .mca} and maybe a {@code .strata}; see the class description. */
+    private void convertMerged(WorldContext ctx, RegionFiles region, Path mca, @Nullable Path strata)
             throws IOException {
+        Path target = region.strataPath();
+        Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
         FileStates before = FileStates.of(mca);
-        List<String> problems = RegionComparer.compare(ctx, mca, strata, region.x(), region.z(), ctx.label(strata));
-        if (!problems.isEmpty()) {
-            List<String> lines = new ArrayList<>(problems);
-            lines.add(ctx.label(strata) + ": does not match " + mca.getFileName() + ", so neither file was touched");
-            throw new RegionFailure(lines);
-        }
-        if (!keepOriginal && headerListsNoChunks(mca)) {
-            // Equal "no chunks" on both sides proves nothing about an .mca whose header was wiped but whose sectors are
-            // still there.
-            requireNoDataBehindEmptyHeader(ctx, mca, before);
-        }
-        completed++;
-        if (!keepOriginal) {
-            deleteOriginals(ctx, mca, before);
-        }
-    }
-
-    // ---- a region that only has an .mca ----------------------------------------------------------------------------
-
-    private void convertFresh(WorldContext ctx, RegionFiles region, Path mca) throws IOException {
-        StorageType type = region.storage().type();
-        ZstdDictionary dictionary = null;
-        if (!noDict) {
-            if (unusableDictionary.contains(type)) {
-                failed++; // already reported, once, for the whole type
-                return;
-            }
-            try {
-                dictionary = ctx.defaultDictionary(type).orElse(null);
-            } catch (IOException e) {
-                unusableDictionary.add(type);
-                throw new RegionFailure("cannot use the default dictionary for " + type.dirName() + " files ("
-                        + Text.message(e) + "): no " + type.dirName() + " file is converted");
-            }
-        }
-
-        Path strata = region.strataPath();
-        Path tmp = strata.resolveSibling(strata.getFileName() + ".tmp");
-        FileStates before = FileStates.of(mca);
+        String strataBefore = strata == null ? null : Disk.stamp(strata);
         Files.deleteIfExists(tmp); // left by a run that crashed; nothing else ever writes this name
-        int count;
-        try {
-            count = writeTemporary(ctx, region, mca, tmp, dictionary, before);
-            if (count > 0) {
-                beforeProof.accept(tmp);
-                List<String> problems =
-                        RegionComparer.compare(ctx, mca, tmp, region.x(), region.z(), ctx.label(strata));
+
+        boolean emptyMca = false;
+        boolean rewritten = false;
+        int count = 0;
+        try (MergedRegion view = MergedRegion.open(ctx, mca, strata, region.x(), region.z())) {
+            if (view.mcaIndexes().length == 0) {
+                McaSafety.requireNoDataBehindEmptyHeader(ctx, mca, before);
+                emptyMca = true;
+            } else if (!view.hasUncoveredMcaChunks()) {
+                List<String> problems = view.validate().all();
                 if (!problems.isEmpty()) {
                     throw new RegionFailure(problems);
                 }
-                if (Files.exists(strata)) {
-                    throw new RegionFailure(ctx.label(strata) + ": appeared while the region was being converted;"
-                            + " nothing was changed");
+                count = view.chunkIndexes().length;
+            } else {
+                ZstdDictionary dictionary = dictionaryFor(ctx, region.storage().type());
+                count = writeTemporary(ctx, region, view, tmp, dictionary);
+                beforeProof.accept(tmp);
+                List<String> problems =
+                        RegionProof.proveStrata(ctx, view, tmp, region.x(), region.z(), ctx.label(target));
+                if (!problems.isEmpty()) {
+                    throw new RegionFailure(problems);
                 }
-                Files.move(tmp, strata, StandardCopyOption.ATOMIC_MOVE);
-                Disk.syncDirectory(strata.toAbsolutePath().getParent());
+                rewritten = true;
             }
         } catch (Throwable t) {
             Disk.deleteQuietly(tmp, t);
             throw t;
         }
 
-        if (count == 0) {
-            emptyFiles++;
-        } else {
+        if (rewritten) {
+            try {
+                if (!Objects.equals(Disk.stamp(target), strataBefore)) {
+                    throw new RegionFailure(ctx.label(target) + ": changed while the region was being converted (is a"
+                            + " server running on this world?); nothing was replaced");
+                }
+                Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
+                Disk.syncDirectory(target.toAbsolutePath().getParent());
+            } catch (Throwable t) {
+                Disk.deleteQuietly(tmp, t);
+                throw t;
+            }
             converted++;
             chunks += count;
             mcaBytes += before.totalBytes();
-            strataBytes += Files.size(strata);
+            strataBytes += Files.size(target);
+        } else if (emptyMca) {
+            emptyFiles++;
+        } else {
+            completed++;
         }
         if (!keepOriginal) {
             deleteOriginals(ctx, mca, before);
         }
     }
 
+    /** The default dictionary of a storage type; null if there is none or with {@code --no-dict}. */
+    private @Nullable ZstdDictionary dictionaryFor(WorldContext ctx, StorageType type) throws RegionFailure {
+        if (noDict) {
+            return null;
+        }
+        if (unusableDictionary.contains(type)) {
+            throw new RegionFailure(List.of()); // already reported, once, for the whole type
+        }
+        try {
+            return ctx.defaultDictionary(type).orElse(null);
+        } catch (IOException e) {
+            unusableDictionary.add(type);
+            throw new RegionFailure("cannot use the default dictionary for " + type.dirName() + " files ("
+                    + Text.message(e) + "): no " + type.dirName() + " file is converted");
+        }
+    }
+
     /**
-     * Encodes the chunks of {@code mca} into {@code tmp} and closes it (forced to disk). The file is not created for a
-     * region without chunks.
+     * Writes the merged region into {@code tmp} and closes it (forced to disk): the live records of the old
+     * {@code .strata} as they are, the chunks only the {@code .mca} has encoded, and a tombstone for every deleted
+     * chunk that the {@code .mca} still has. Every chunk of the {@code .mca}, covered or not, is read, so that nothing
+     * unreadable is thrown away with it.
      *
-     * @return the number of chunks written
+     * @return the number of chunks of the merged region
      * @throws RegionFailure naming every chunk that could not be read or encoded; the caller deletes {@code tmp}
      */
-    private int writeTemporary(WorldContext ctx, RegionFiles region, Path mca, Path tmp,
-            @Nullable ZstdDictionary dictionary, FileStates before) throws IOException {
-        String label = ctx.label(mca);
-        try (AnvilRegionReader reader = AnvilRegionReader.open(mca)) {
-            int[] present = reader.presentIndexes().toArray();
-            if (present.length == 0) {
-                requireNoDataBehindEmptyHeader(ctx, mca, before);
-                return 0;
-            }
-            RegionContainer container = RegionContainer.open(tmp, region.x(), region.z(), TEMPORARY_FILE);
-            try {
-                List<String> problems = new ArrayList<>();
-                for (int index : present) {
-                    int x = index & 31;
-                    int z = index >> 5;
-                    byte[] raw;
-                    try {
-                        raw = reader.readRaw(x, z);
-                    } catch (StrataFormatException e) {
-                        problems.add(label + " " + Text.chunk(index) + ": " + Text.chunkReason(e, mca, x, z));
+    private int writeTemporary(WorldContext ctx, RegionFiles region, MergedRegion view, Path tmp,
+            @Nullable ZstdDictionary dictionary) throws IOException {
+        RegionContainer container = RegionContainer.open(tmp, region.x(), region.z(), TEMPORARY_FILE);
+        try {
+            List<String> problems = new ArrayList<>();
+            for (int index = 0; index < 1024; index++) {
+                int x = index & 31;
+                int z = index >> 5;
+                ChunkEntry entry = view.strataEntry(index);
+                boolean inMca = view.mcaHas(index);
+                try {
+                    if (entry == null) {
+                        if (inMca) {
+                            Chunk chunk = view.readMca(index);
+                            if (problems.isEmpty()) {
+                                container.write(x, z, encode(view, index, chunk, dictionary), chunk.timestamp());
+                            }
+                        }
                         continue;
                     }
-                    if (raw == null) {
-                        problems.add(label + " " + Text.chunk(index) + ": the chunk disappeared while it was read");
-                        continue;
+                    if (entry.tombstone()) {
+                        if (inMca && problems.isEmpty()) {
+                            container.delete(x, z, entry.timestamp()); // keeps hiding the .mca chunk while it exists
+                        }
+                    } else {
+                        EncodedChunk record = view.readRecord(index);
+                        if (problems.isEmpty()) {
+                            container.write(x, z, record, entry.timestamp());
+                        }
                     }
-                    if (!problems.isEmpty()) {
-                        continue; // the region is skipped: go on only to name every chunk that cannot be read
+                    if (inMca) {
+                        view.readMca(index); // covered, never read by a server, but not to be thrown away unread
                     }
-                    EncodedChunk encoded;
-                    try {
-                        encoded = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, level, dictionary);
-                    } catch (RuntimeException e) {
-                        problems.add(label + " " + Text.chunk(index) + ": cannot be encoded: " + Text.message(e));
-                        continue;
-                    }
-                    container.write(x, z, encoded, reader.timestamp(x, z));
+                } catch (ChunkProblem p) {
+                    problems.add(p.line());
                 }
-                if (!problems.isEmpty()) {
-                    throw new RegionFailure(problems);
-                }
-                container.close();
-            } catch (Throwable t) {
-                Disk.closeQuietly(container, t);
-                throw t;
             }
-            return present.length;
-        }
-    }
-
-    /**
-     * An {@code .mca} whose header lists no chunk may be deleted without a trace only if it really is empty: a file of
-     * 0 bytes (what vanilla leaves behind), or exactly 8192 bytes that are all zero, and no {@code .mcc} file belongs
-     * to the region. The reader takes any longer file with a zero header as an empty region, but there the header may
-     * have been wiped while the sectors (and {@code .mcc} files) still hold chunks that can be recovered by scanning
-     * them; such a region is reported and everything is kept. Returns normally if the file is empty.
-     *
-     * @throws RegionFailure if the file holds more than an empty header, or a {@code .mcc} file exists
-     */
-    private void requireNoDataBehindEmptyHeader(WorldContext ctx, Path mca, FileStates before) throws IOException {
-        long size = Files.size(mca);
-        if (before.externals().isEmpty() && (size == 0 || size == EMPTY_HEADER_BYTES && allZero(mca))) {
-            return;
-        }
-        throw new RegionFailure(ctx.label(mca) + ": the header lists no chunks, but the file has data (" + size
-                + " bytes" + (before.externals().isEmpty() ? "" : ", " + before.externals().size() + " .mcc files")
-                + "); it may be damaged, so nothing was converted or deleted");
-    }
-
-    private static boolean headerListsNoChunks(Path mca) throws IOException {
-        try (AnvilRegionReader reader = AnvilRegionReader.open(mca)) {
-            return reader.presentIndexes().findAny().isEmpty();
-        }
-    }
-
-    private static boolean allZero(Path file) throws IOException {
-        for (byte b : Files.readAllBytes(file)) {
-            if (b != 0) {
-                return false;
+            if (!problems.isEmpty()) {
+                throw new RegionFailure(problems);
             }
+            container.close();
+        } catch (Throwable t) {
+            Disk.closeQuietly(container, t);
+            throw t;
         }
-        return true;
+        return view.chunkIndexes().length;
+    }
+
+    private EncodedChunk encode(MergedRegion view, int index, Chunk chunk, @Nullable ZstdDictionary dictionary)
+            throws ChunkProblem {
+        try {
+            byte[] raw = chunk.raw();
+            return ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, level, dictionary);
+        } catch (RuntimeException e) {
+            throw view.problem(MergedRegion.Source.MCA, index, "cannot be encoded: " + Text.message(e), e);
+        }
     }
 
     /**
@@ -338,7 +327,7 @@ final class ConvertCommand extends WorldCommand {
                     + ")" + (keepOriginal ? "; the original files were kept" : ""));
         }
         if (completed > 0) {
-            parts.add(Text.count(completed) + " regions already had a matching .strata file"
+            parts.add(Text.count(completed) + " regions already had every chunk of their .mca in the .strata file"
                     + (keepOriginal ? "" : "; their originals were removed"));
         }
         if (alreadyConverted > 0) {

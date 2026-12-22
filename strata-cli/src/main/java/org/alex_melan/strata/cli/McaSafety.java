@@ -1,0 +1,43 @@
+package org.alex_melan.strata.cli;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+/** Rules for an {@code .mca} that a command is about to replace or delete. */
+final class McaSafety {
+
+    /** The header of an Anvil file: 1024 sector entries and 1024 timestamps of 4 bytes. */
+    private static final int EMPTY_HEADER_BYTES = 8192;
+
+    private McaSafety() {}
+
+    /**
+     * An {@code .mca} whose header lists no chunk may be removed or replaced without a trace only if it really is
+     * empty: a file of 0 bytes (what vanilla leaves behind), or exactly 8192 bytes that are all zero, and no
+     * {@code .mcc} file belongs to the region. The reader takes any longer file with a zero header as an empty region,
+     * but there the header may have been wiped while the sectors (and {@code .mcc} files) still hold chunks that can be
+     * recovered by scanning them; such a region is reported and everything is kept. Returns normally if the file is
+     * empty.
+     *
+     * @throws RegionFailure if the file holds more than an empty header, or a {@code .mcc} file exists
+     */
+    static void requireNoDataBehindEmptyHeader(WorldContext ctx, Path mca, FileStates before) throws IOException {
+        long size = Files.size(mca);
+        if (before.externals().isEmpty() && (size == 0 || size == EMPTY_HEADER_BYTES && allZero(mca))) {
+            return;
+        }
+        throw new RegionFailure(ctx.label(mca) + ": the header lists no chunks, but the file has data (" + size
+                + " bytes" + (before.externals().isEmpty() ? "" : ", " + before.externals().size() + " .mcc files")
+                + "); it may be damaged, so nothing was changed");
+    }
+
+    private static boolean allZero(Path file) throws IOException {
+        for (byte b : Files.readAllBytes(file)) {
+            if (b != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+}

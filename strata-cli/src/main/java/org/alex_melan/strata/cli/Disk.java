@@ -6,6 +6,8 @@ import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Comparator;
+import java.util.stream.Stream;
 
 /** Small file operations the commands share. */
 final class Disk {
@@ -21,10 +23,36 @@ final class Disk {
         }
     }
 
+    /**
+     * A fingerprint of a file as it is now (size and modification time), to see whether anyone wrote to it since:
+     * {@code null} if there is no such file.
+     */
+    static String stamp(Path file) throws IOException {
+        if (!Files.exists(file)) {
+            return null;
+        }
+        return Files.size(file) + "@" + Files.getLastModifiedTime(file).toMillis();
+    }
+
     /** Deletes a file that a failed operation leaves behind; a failure to delete is attached to {@code primary}. */
     static void deleteQuietly(Path file, Throwable primary) {
         try {
             Files.deleteIfExists(file);
+        } catch (IOException e) {
+            primary.addSuppressed(e);
+        }
+    }
+
+    /** Deletes a folder with everything in it; a failure to delete is attached to {@code primary}. */
+    static void deleteTreeQuietly(Path folder, Throwable primary) {
+        if (!Files.isDirectory(folder)) {
+            deleteQuietly(folder, primary);
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(folder)) {
+            for (Path path : walk.sorted(Comparator.reverseOrder()).toList()) {
+                deleteQuietly(path, primary);
+            }
         } catch (IOException e) {
             primary.addSuppressed(e);
         }

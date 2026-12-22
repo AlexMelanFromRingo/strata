@@ -42,10 +42,10 @@ import picocli.CommandLine;
 
 class ConvertExportTest {
 
-    private static final String REGION = TestWorlds.OVERWORLD + "/region";
-    private static final String ENTITIES = TestWorlds.OVERWORLD + "/entities";
-    private static final String POI = TestWorlds.OVERWORLD + "/poi";
-    private static final ContainerOptions NO_SYNC = new ContainerOptions(false, 256, 0.25, 262_144);
+    static final String REGION = TestWorlds.OVERWORLD + "/region";
+    static final String ENTITIES = TestWorlds.OVERWORLD + "/entities";
+    static final String POI = TestWorlds.OVERWORLD + "/poi";
+    static final ContainerOptions NO_SYNC = new ContainerOptions(false, 256, 0.25, 262_144);
 
     private String out = "";
     private String err = "";
@@ -68,11 +68,11 @@ class ConvertExportTest {
         return exit;
     }
 
-    private static List<Path> glob(Path w, String suffix) throws IOException {
+    static List<Path> glob(Path w, String suffix) throws IOException {
         return TestWorlds.files(w, suffix);
     }
 
-    private static Path file(Path w, String dir, int x, int z, String ext) {
+    static Path file(Path w, String dir, int x, int z, String ext) {
         return w.resolve(dir).resolve("r." + x + "." + z + "." + ext);
     }
 
@@ -165,27 +165,6 @@ class ConvertExportTest {
         assertThat(TestWorlds.allRawChunks(w)).isEqualTo(recorded);
     }
 
-    @Test
-    void mismatchedLeftoverIsReportedNotDeleted(@TempDir Path w) throws IOException {
-        TestWorlds.synthetic(w);
-        assertThat(run("convert", "--keep-original", w.toString())).as(err).isZero();
-        Path mca = file(w, REGION, 0, 0, "mca");
-        Path strata = file(w, REGION, 0, 0, "strata");
-        alterOneChunk(w, strata, 0, 0);
-        byte[] mcaBefore = Files.readAllBytes(mca);
-        byte[] strataBefore = Files.readAllBytes(strata);
-
-        assertThat(run("convert", w.toString())).isEqualTo(1);
-
-        assertThat(err).contains("r.0.0.strata").contains(REGION);
-        assertThat(mca).exists().hasBinaryContent(mcaBefore);
-        assertThat(strata).exists().hasBinaryContent(strataBefore);
-        assertThat(glob(w, ".mcc")).as("the oversized chunk lives in the unconverted region").hasSize(1);
-        // the other regions did match, so their originals are gone
-        assertThat(file(w, REGION, -1, 0, "mca")).doesNotExist();
-        assertThat(file(w, ENTITIES, 0, 0, "mca")).doesNotExist();
-    }
-
     // ---- verify --------------------------------------------------------------------------------------------------
 
     @Test
@@ -226,18 +205,6 @@ class ConvertExportTest {
         assertThat(run("verify", w.toString())).isEqualTo(1);
 
         assertThat(err).contains(REGION + "/r.").contains("dictionary");
-    }
-
-    @Test
-    void verifyReportsAStrataFileThatDiffersFromItsMca(@TempDir Path w) throws IOException {
-        TestWorlds.synthetic(w);
-        assertThat(run("convert", "--keep-original", w.toString())).as(err).isZero();
-        assertThat(run("verify", w.toString())).as(err).isZero();
-        alterOneChunk(w, file(w, POI, 0, 0, "strata"), 0, 0);
-
-        assertThat(run("verify", w.toString())).isEqualTo(1);
-
-        assertThat(err).contains(POI + "/r.0.0.strata");
     }
 
     // ---- unreadable input ----------------------------------------------------------------------------------------
@@ -723,23 +690,6 @@ class ConvertExportTest {
         assertThat(TestWorlds.allRawChunks(w)).isEqualTo(recorded);
     }
 
-    @Test
-    void exportNeverReplacesAnMcaThatDiffersFromTheStrata(@TempDir Path w) throws IOException {
-        TestWorlds.synthetic(w);
-        assertThat(run("convert", "--keep-original", w.toString())).as(err).isZero();
-        Path mca = file(w, REGION, 0, 0, "mca");
-        Path strata = file(w, REGION, 0, 0, "strata");
-        alterOneChunk(w, strata, 0, 0);
-        byte[] mcaBefore = Files.readAllBytes(mca);
-        byte[] strataBefore = Files.readAllBytes(strata);
-
-        assertThat(run("export", w.toString())).isEqualTo(1);
-
-        assertThat(err).contains(REGION + "/r.0.0.");
-        assertThat(mca).hasBinaryContent(mcaBefore);
-        assertThat(strata).hasBinaryContent(strataBefore);
-    }
-
     // ---- the world guard (spec 6.6) ------------------------------------------------------------------------------
 
     @Test
@@ -1127,27 +1077,13 @@ class ConvertExportTest {
         }
     }
 
-    /** Appends a different version of the first chunk of the region: same slot and timestamp, one byte changed. */
-    private static void alterOneChunk(Path world, Path strata, int rx, int rz) throws IOException {
-        try (RegionContainer container = RegionContainer.open(strata, rx, rz, ContainerOptions.DEFAULT)) {
-            int index = container.presentIndexes().findFirst().orElseThrow();
-            int x = index & 31;
-            int z = index >> 5;
-            EncodedChunk stored = container.read(x, z);
-            byte[] raw = ChunkCodec.decode(stored, DictionaryStore.forWorld(world));
-            raw[raw.length / 2] ^= 0x55;
-            int timestamp = container.entry(x, z).orElseThrow().timestamp();
-            container.write(x, z, ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, null), timestamp);
-        }
-    }
-
     /** Flips a byte in the middle of the body of the region's first chunk record. */
-    private static void flipBodyByte(Path strata, int rx, int rz) throws IOException {
+    static void flipBodyByte(Path strata, int rx, int rz) throws IOException {
         flipBodyByte(strata, rx, rz, false);
     }
 
     /** Flips a byte in the middle of the body of the region's first (or, if {@code last}, last) chunk record. */
-    private static int flipBodyByte(Path strata, int rx, int rz, boolean last) throws IOException {
+    static int flipBodyByte(Path strata, int rx, int rz, boolean last) throws IOException {
         ChunkEntry entry;
         int index;
         try (RegionContainer container = RegionContainer.open(strata, rx, rz, ContainerOptions.DEFAULT)) {
@@ -1223,7 +1159,7 @@ class ConvertExportTest {
     }
 
     /** Every regular file below {@code w} with its bytes. */
-    private static Map<Path, byte[]> contentsOf(Path w) throws IOException {
+    static Map<Path, byte[]> contentsOf(Path w) throws IOException {
         Map<Path, byte[]> contents = new java.util.TreeMap<>();
         try (Stream<Path> walk = Files.walk(w)) {
             for (Path p : walk.filter(Files::isRegularFile).toList()) {
@@ -1234,7 +1170,7 @@ class ConvertExportTest {
     }
 
     /** Sets the stream length of the first chunk of the file to 0 (a chunk that is allocated but empty). */
-    private static int[] zeroTheLengthOfAChunk(Path mca, int[]... except) throws IOException {
+    static int[] zeroTheLengthOfAChunk(Path mca, int[]... except) throws IOException {
         int index;
         try (AnvilRegionReader reader = AnvilRegionReader.open(mca)) {
             index = reader.presentIndexes()
