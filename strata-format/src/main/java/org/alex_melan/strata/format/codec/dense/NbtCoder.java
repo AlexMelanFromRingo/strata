@@ -60,9 +60,10 @@ final class NbtCoder {
     private static final int SET_OFFSET = 24; // to 26
 
     private static final int ROOT = 1;
-    private static final int SECTION = child(child(ROOT, "sections"), "[]");
     private static final int HEIGHTMAPS = child(ROOT, "Heightmaps");
     private static final int POST_PROCESSING = child(child(ROOT, "PostProcessing"), "[]");
+    /** The root is at depth 1, the list of sections at 2. */
+    private static final int SECTION_DEPTH = 3;
     private static final Set<String> DEFERRED = Set.of("block_ticks", "fluid_ticks", "PostProcessing");
     /** Stands for the end of a compound where a key could follow. */
     static final String END = "\0end";
@@ -73,6 +74,17 @@ final class NbtCoder {
     /** One field of a compound: compounds at the same place mostly have the same ones. */
     private record Field(String name, int type) {}
 
+    /** A field that is stored as a zstd frame: its value as NBT, and the frame. */
+    record Blob(byte[] payload, byte[] frame) {
+        /** The highest level takes a second for every megabyte: too long for the contents of a warehouse. */
+        private static final int SMALL = 256 << 10;
+
+        static Blob of(Tag tag) throws StrataFormatException {
+            byte[] payload = NbtCoder.payload(tag);
+            return new Blob(payload, Zstd.compress(payload, payload.length <= SMALL ? 19 : 12));
+        }
+    }
+
     /** A field that is coded after the blocks. */
     record Deferred(String name, int type, @Nullable Tag tag) {}
 
@@ -82,13 +94,15 @@ final class NbtCoder {
     private final int originX;
     private final int originZ;
     private final @Nullable ChunkParts parts;
-    private final Set<String> blobFields;
+    private final Map<String, Blob> blobFields;
     private final List<byte[]> blobs;
     private final Field[][] shapes = new Field[SLOTS][];
     private final long[] last = new long[SLOTS];
     private final long[] last2 = new long[SLOTS];
     private final byte[] seen = new byte[SLOTS];
     private int nextBlob;
+    /** Whether the walk is in the root's list {@code sections}, whose elements are the sections. */
+    private boolean inSections;
     private long sibling;
 
     /** What the walk found, by index of the list element in {@code sections}. */
@@ -118,7 +132,7 @@ final class NbtCoder {
             int chunkX,
             int chunkZ,
             @Nullable ChunkParts parts,
-            Set<String> blobFields,
+            Map<String, Blob> blobFields,
             List<byte[]> blobs) {
         this.cm = cm;
         this.names = names;
@@ -161,7 +175,7 @@ final class NbtCoder {
     private void compound(@Nullable CompoundTag in, NbtOut out, int path, int depth) throws StrataFormatException {
         checkDepth(depth);
         SectionInfo section = null;
-        if (path == SECTION) {
+        if (inSections && depth == SECTION_DEPTH) {
             section = new SectionInfo();
             sections.add(section);
         }
@@ -231,13 +245,16 @@ final class NbtCoder {
         if (depth == 1) {
             long start = cm.decisions;
             cm.base[0] = Logistic.hash(next, 205);
-            if (cm.flag(blobFields.contains(f.name), SET_BLOB, 1)) {
-                blob(f.type, in, out);
+            Blob blob = blobFields.get(f.name);
+            if (cm.flag(blob != null, SET_BLOB, 1)) {
+                blob(blob, out);
             } else if (DEFERRED.contains(f.name)) {
                 out.hole(HOLE_DEFERRED | deferred.size());
                 deferred.add(new Deferred(f.name, f.type, in));
             } else {
+                inSections = f.type == Tag.TYPE_LIST && f.name.equals("sections");
                 value(f.type, in, out, next, depth + 1, origin(f.name));
+                inSections = false;
             }
             spent.merge(f.name, cm.decisions - start, Long::sum);
             return;
@@ -476,11 +493,10 @@ final class NbtCoder {
         return result + origin;
     }
 
-    private void blob(int type, @Nullable Tag in, NbtOut out) throws StrataFormatException {
-        if (in != null) {
-            byte[] payload = payload(in);
-            blobs.add(Zstd.compress(payload, 19));
-            out.bytes(payload, 0, payload.length);
+    private void blob(@Nullable Blob blob, NbtOut out) throws StrataFormatException {
+        if (blob != null) {
+            blobs.add(blob.frame);
+            out.bytes(blob.payload, 0, blob.payload.length);
             return;
         }
         if (nextBlob >= blobs.size()) {

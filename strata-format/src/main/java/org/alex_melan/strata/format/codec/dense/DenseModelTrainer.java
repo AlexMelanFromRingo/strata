@@ -115,7 +115,9 @@ public final class DenseModelTrainer {
         }
         average(cellSum, cellWeights, mixed.size());
         average(sum, weights, mixed.size());
-        return new DenseModel(stateText, vocabulary, materials, cellTable, cellWeights, table, weights);
+        // Read back, so that this object is exactly what everyone else will load.
+        return DenseModel.load(
+                new DenseModel(stateText, vocabulary, materials, cellTable, cellWeights, table, weights).toBytes());
     }
 
     private static void add(double[] sum, int[] weights) {
@@ -144,7 +146,7 @@ public final class DenseModelTrainer {
         Gradient gradient = DenseCodec.gradient(root, parts, sample.seed, model.states);
         DenseCodec.code(
                 workspace, coder, model, gradient, DenseCodec.coordinate(root, "xPos"),
-                DenseCodec.coordinate(root, "zPos"), sample.raw.length, root, parts, Set.of(), new ArrayList<>(), null);
+                DenseCodec.coordinate(root, "zPos"), sample.raw.length, root, parts, Map.of(), new ArrayList<>(), null);
     }
 
     private interface Task {

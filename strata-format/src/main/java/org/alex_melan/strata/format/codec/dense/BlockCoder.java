@@ -179,6 +179,16 @@ final class BlockCoder {
         }
     }
 
+    void scramble() {
+        Arrays.fill(cell, '\u5A5A');
+        view.scramble();
+        Arrays.fill(recent, '\u5A5A');
+        Arrays.fill(candidates, 0x5A5A);
+        Arrays.fill(literalBytes, new byte[] {90});
+        Arrays.fill(literalTypes, 90);
+        Arrays.fill(paletteIndex, '\u5A5A');
+    }
+
     /** How many elements of {@link #cell} belong to the chunk. */
     int cellCount() {
         return sections * ChunkParts.CELLS;
@@ -636,6 +646,7 @@ final class BlockCoder {
     }
 
     private final char[] paletteIndex = new char[1 << 16];
+    /** All false between two sections. */
     private final boolean[] paletteSeen = new boolean[1 << 16];
 
     boolean isPlain(int state, int form) {

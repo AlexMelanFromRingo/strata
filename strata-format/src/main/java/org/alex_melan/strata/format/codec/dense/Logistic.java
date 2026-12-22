@@ -19,7 +19,7 @@ final class Logistic {
     static {
         for (int i = 0; i < 4096; i++) {
             double p = (i + 0.5) / 4096;
-            STRETCH[i] = (short) StrictMath.rint(StrictMath.log(p / (1 - p)) * 256);
+            STRETCH[i] = (short) Math.clamp((long) StrictMath.rint(StrictMath.log(p / (1 - p)) * 256), -MAX, MAX);
             double q = StrictMath.rint(65536 / (1 + StrictMath.exp(-(i - 2048) / 256.0)));
             SQUASH[i] = (char) Math.clamp((long) q, MIN_P, RangeCoder.ONE - MIN_P);
         }
@@ -32,7 +32,7 @@ final class Logistic {
         return SQUASH[Math.min(Math.max(x, -MAX), MAX) + 2048];
     }
 
-    /** The logit of a 16-bit probability. */
+    /** The logit of a 16-bit probability; its absolute value is at most {@link #MAX}. */
     static int stretch(int p16) {
         return STRETCH[p16 >>> 4];
     }

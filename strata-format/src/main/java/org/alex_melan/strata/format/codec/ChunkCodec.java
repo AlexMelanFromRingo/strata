@@ -77,6 +77,8 @@ public final class ChunkCodec {
      *     wrong one does no harm
      * @return empty if the dense codec cannot represent the chunk
      * @throws StrataFormatException if this copy of Strata has no usable model
+     * @throws IllegalStateException if the dense codec fails on this chunk or does not give it back: a bug. The chunk
+     *     must stay as it is
      */
     public static Optional<EncodedChunk> encodeDense(byte[] raw, OptionalLong worldSeed) throws StrataFormatException {
         if (raw.length > MAX_RAW_LENGTH) {
@@ -93,6 +95,7 @@ public final class ChunkCodec {
      * @param chunk a chunk (of a {@code region} file) as it is stored
      * @throws StrataFormatException if {@code chunk} cannot be decoded (see {@link #decode}), or as
      *     {@link #encodeDense}
+     * @throws IllegalStateException as {@link #encodeDense}
      */
     public static Optional<EncodedChunk> denser(EncodedChunk chunk, DictionaryResolver dicts, OptionalLong worldSeed)
             throws StrataFormatException {

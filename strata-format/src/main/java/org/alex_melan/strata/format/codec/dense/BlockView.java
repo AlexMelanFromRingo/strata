@@ -35,6 +35,15 @@ final class BlockView {
         }
     }
 
+    /** Fills everything but the margins with garbage. */
+    void scramble() {
+        for (int at = at(0, 0, 0); at < bytes.length; at += LAYER) {
+            for (int z = 0; z < 16; z++) {
+                fill(at + z * ROW, 16, 0x5A5A);
+            }
+        }
+    }
+
     static int at(int y, int z, int x) {
         return (y + 2) * LAYER + (z + 2) * ROW + (x + 2) * CELL;
     }

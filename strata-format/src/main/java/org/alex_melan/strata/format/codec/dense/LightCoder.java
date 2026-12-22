@@ -26,6 +26,7 @@ final class LightCoder {
     private final Contexts cm;
     private final StateTable states;
     private final int[][] queue = new int[16][256];
+    /** All 0 between two uses. */
     private final int[] queued = new int[16];
     private byte[] level = new byte[0];
     private char[] cell = new char[0];
@@ -45,6 +46,14 @@ final class LightCoder {
         if (size > level.length) {
             level = new byte[size];
         }
+    }
+
+    void scramble() {
+        for (int[] q : queue) {
+            Arrays.fill(q, -1);
+        }
+        Arrays.fill(level, (byte) 0x5A);
+        Arrays.fill(differs, true);
     }
 
     private int light(int index) {

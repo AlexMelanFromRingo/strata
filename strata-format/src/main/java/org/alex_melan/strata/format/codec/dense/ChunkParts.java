@@ -45,7 +45,10 @@ final class ChunkParts {
     private int first;
     private final Set<Tag> heightmaps = Collections.newSetFromMap(new IdentityHashMap<>());
     private final List<LongArrayTag> heightmapList = new ArrayList<>();
-    /** Palette entries that the state table does not know; the states after its last one stand for them. */
+    /**
+     * Palette entries that the state table does not know; the states after its last one stand for them, in the order
+     * in which {@link BlockCoder} meets them: first those in the cells, from the bottom up, then unused ones.
+     */
     final List<Tag> literals = new ArrayList<>();
 
     ChunkParts(CompoundTag root, StateTable states) throws StrataFormatException {
@@ -85,6 +88,9 @@ final class ChunkParts {
             light[1] = new byte[n][];
             return;
         }
+        if (literals.size() > 1) {
+            sortLiterals(states.size() + 1);
+        }
         for (int i = 0; i < n; i++) {
             // Light can be modelled up to one section above and below the blocks.
             int y = ((ByteTag) ((CompoundTag) sections.get(i)).get("Y")).value();
@@ -100,6 +106,36 @@ final class ChunkParts {
                 }
             }
         }
+    }
+
+    private void sortLiterals(int firstLiteral) {
+        List<Tag> before = List.copyOf(literals);
+        literals.clear();
+        int[] now = new int[before.size()];
+        Arrays.fill(now, -1);
+        for (Blocks b : blocks) {
+            for (int i = 0; b != null && i < CELLS; i++) {
+                b.cells[i] = (char) literal(b.cells[i], firstLiteral, before, now);
+            }
+        }
+        for (Blocks b : blocks) {
+            for (int i = 0; b != null && i < b.palette.length; i++) {
+                b.palette[i] = literal(b.palette[i], firstLiteral, before, now);
+            }
+        }
+    }
+
+    /** The new number of a state, which it gets when it is asked for the first time. */
+    private int literal(int state, int firstLiteral, List<Tag> before, int[] now) {
+        int index = state - firstLiteral;
+        if (index < 0) {
+            return state;
+        }
+        if (now[index] < 0) {
+            now[index] = literals.size();
+            literals.add(before.get(index));
+        }
+        return firstLiteral + now[index];
     }
 
     /** An array as a map key. */

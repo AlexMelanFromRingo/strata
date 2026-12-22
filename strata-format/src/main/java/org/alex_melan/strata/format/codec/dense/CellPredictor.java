@@ -42,6 +42,10 @@ class CellPredictor {
         Arrays.fill(adaptive, Adaptive.UNSEEN);
     }
 
+    void scramble() {
+        Arrays.fill(adaptive, 0x5A5A5A5A);
+    }
+
     /** The first weight of a neighbourhood's set. */
     static int shapeSet(int shape) {
         return shape * WIDTH;

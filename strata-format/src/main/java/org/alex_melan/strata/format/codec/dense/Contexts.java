@@ -46,6 +46,11 @@ class Contexts {
         Arrays.fill(adaptive, Adaptive.UNSEEN);
     }
 
+    void scramble() {
+        Arrays.fill(base, 0x5A5A5A5A);
+        Arrays.fill(adaptive, 0x5A5A5A5A);
+    }
+
     boolean decoding() {
         return coder.decoding();
     }

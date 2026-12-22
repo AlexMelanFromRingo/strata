@@ -163,11 +163,12 @@ final class Quarantine {
         String meanwhile = "Paper has generated that chunk anew, and it may be saved while the server stops; the"
                 + " stored data is then copied to " + dir + " first";
         if (missingDictionary) {
-            shutdown.shutdown("Strata: " + where + " needs a zstd dictionary that cannot be found or loaded ("
-                    + message(error) + "). Every chunk compressed with it would fail to read and be generated anew,"
+            shutdown.shutdown("Strata: " + where + " needs a dictionary or dense model that cannot be found"
+                    + " or loaded (" + message(error) + "). Every chunk compressed with it would fail to read and be"
+                    + " generated anew,"
                     + " so the server is stopped, whatever 'on-corrupt-chunk' says. " + meanwhile + ". Restore "
-                    + dir.resolveSibling("dicts") + " from a backup (or use the Strata version whose jar bundles that"
-                    + " dictionary), then start the server again");
+                    + dir.resolveSibling("dicts") + " from a backup, or use the Strata version that wrote the chunk (a"
+                    + " dense model is part of its jar), then start the server again");
         } else {
             shutdown.shutdown("Strata: stored data of " + where + " cannot be read, and 'on-corrupt-chunk' is"
                     + " shutdown, so the server is stopped. " + meanwhile + ". Run 'strata-cli verify' on the world"

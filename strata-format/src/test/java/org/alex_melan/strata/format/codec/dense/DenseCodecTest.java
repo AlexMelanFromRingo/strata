@@ -38,8 +38,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.junit.jupiter.params.provider.ValueSource;
 
 class DenseCodecTest {
 
@@ -117,6 +117,13 @@ class DenseCodecTest {
         cases.add("empty list of sections", c -> c.put("sections", new ListTag(Tag.TYPE_COMPOUND)));
         cases.add("sections of another type", c -> c.put("sections", new IntTag(5)));
         cases.add("sections as a list of strings", c -> c.put("sections", new ListTag().add(new StringTag("a"))));
+        cases.add("sections as a compound", c -> c.put("sections", new CompoundTag().put("[]", new CompoundTag()
+                .put("Y", new ByteTag((byte) 0)).put("block_states", new CompoundTag()))));
+        // The path of this key has the same hash as the path of a section.
+        cases.add("a key that collides with the sections", c -> c.put("block_entities", new ListTag().add(
+                new CompoundTag().put("Items", new ListTag().add(new CompoundTag().put("components", new CompoundTag()
+                        .put("minecraft:custom_data", new CompoundTag().put("AEJR[GCS", new CompoundTag()
+                                .put("block_states", new CompoundTag()).put("SkyLight", new IntTag(1))))))))));
         cases.add("sections upside down", c -> {
             List<Tag> sections = new ArrayList<>(((ListTag) c.get("sections")).elements());
             Collections.reverse(sections);
@@ -151,6 +158,14 @@ class DenseCodecTest {
         cases.add("palette entries that no cell uses", c -> section(c, 2).put("block_states", TestChunks.paletted(
                 List.of("minecraft:stone", "minecraft:dirt", "somemod:x[a=b]", "minecraft:granite"), alternate(0, 1),
                 Notation.CLASSIC)));
+        cases.add("several unknown states in unusual palettes", c -> {
+            section(c, 1).put("block_states", TestChunks.paletted(
+                    List.of("somemod:unused", "somemod:b", "somemod:a", "minecraft:stone"), alternate(2, 1),
+                    Notation.CLASSIC));
+            section(c, 2).put("block_states", TestChunks.paletted(
+                    List.of("somemod:c", "somemod:unused", "somemod:b", "somemod:d"), alternate(3, 0),
+                    Notation.CLASSIC));
+        });
         cases.add("a palette in another order", c -> section(c, 2).put("block_states", TestChunks.paletted(
                 List.of("minecraft:stone", "minecraft:dirt", "minecraft:granite"), alternate(2, 0), Notation.CLASSIC)));
         cases.add("a state twice in the palette", c -> section(c, 2).put("block_states", TestChunks.paletted(
@@ -218,6 +233,19 @@ class DenseCodecTest {
                 .put("g", new DoubleTag(Double.NEGATIVE_INFINITY))
                 .put("h", new LongArrayTag(new long[] {Long.MIN_VALUE, Long.MAX_VALUE, 0, -1}))
                 .put("i", new IntArrayTag(new int[] {Integer.MAX_VALUE, Integer.MIN_VALUE, 0}))));
+        cases.add("every type of number, twice", c -> {
+            ListTag numbers = new ListTag();
+            for (int i = 0; i < 2; i++) {
+                numbers.add(new CompoundTag().put("b", new ByteTag((byte) -3)).put("s", new ShortTag((short) (300 + i)))
+                        .put("i", new IntTag(70_000 + i)).put("l", new LongTag(1L << 40 | i))
+                        .put("f", new FloatTag(1.5f + i)).put("d", new DoubleTag(64.0625 + i))
+                        .put("text", new StringTag("said twice")).put("spelled", new StringTag("Zażółć " + i))
+                        .put("bytes", new ByteArrayTag(new byte[] {1, 1, 2, 3, 5, 8}))
+                        .put("ints", new IntArrayTag(new int[] {-5, -5, 1 << 20}))
+                        .put("longs", new LongArrayTag(new long[] {7, 8, 9})));
+            }
+            c.put("numbers", numbers);
+        });
         cases.add("empty names and lists", c -> c.put("", new CompoundTag()
                 .put("", new StringTag("")).put("list", new ListTag()).put("bytes", new ListTag(Tag.TYPE_BYTE))
                 .put("array", new ByteArrayTag(new byte[0]))));
@@ -370,23 +398,69 @@ class DenseCodecTest {
     /**
      * Chunks that an earlier build encoded with a bundled model must stay readable for ever. If this fails after a
      * change, the change broke the format: chunks in people's worlds would be lost. The checksum inside each body
-     * proves that the content is right. ({@code DenseTool golden} in {@code docs/research/dense} writes the file.)
+     * proves that the content is right. The model's id says nothing about changes of the code; only this test does.
+     *
+     * <p>Two files for each model: chunks of generated worlds ({@code DenseTool golden} in {@code docs/research/dense}
+     * writes the file) and unusual ones ({@link GoldenChunks}).
      */
     @ParameterizedTest
-    @ValueSource(strings = "6ca2e7fb")
-    void readsWhatEarlierBuildsWrote(String id) throws IOException {
+    @CsvSource({"golden, 2917df01, 30", "golden-unusual, 2917df01, 125"})
+    void readsWhatEarlierBuildsWrote(String file, String id, int chunks) throws IOException {
         DenseModel old = DenseModels.byId(Integer.parseUnsignedInt(id, 16));
-        int count = 0;
         try (DataInputStream in = new DataInputStream(
-                DenseCodecTest.class.getResourceAsStream("golden-" + id + ".bin"))) {
-            for (int n = in.readInt(); n > 0; n--) {
+                DenseCodecTest.class.getResourceAsStream(file + "-" + id + ".bin"))) {
+            int n = in.readInt();
+            assertThat(n).isEqualTo(chunks);
+            for (int i = 0; i < n; i++) {
                 int rawLength = in.readInt();
                 byte[] body = in.readNBytes(in.readInt());
-                assertThat(TestChunks.parse(DenseCodec.decode(body, rawLength, old)).containsKey("sections")).isTrue();
-                count++;
+                assertThat(DenseCodec.decode(body, rawLength, old)).as("chunk %d", i).hasSize(rawLength);
             }
+            assertThat(in.read()).isEqualTo(-1);
         }
-        assertThat(count).isEqualTo(30);
+    }
+
+    /** What a workspace still holds from other chunks must not show in the result, not even with less luck. */
+    @Test
+    void decodesInAnyWorkspace() throws StrataFormatException {
+        Workspace used = new Workspace(model);
+        List<CompoundTag> chunks = new ArrayList<>();
+        shapes().forEach(shape -> chunks.add(TestChunks.chunk(20, shape)));
+        for (CompoundTag chunk : chunks) {
+            byte[] raw = TestChunks.bytes(chunk);
+            byte[] body = DenseCodec.encode(raw, model, TestChunks.WORLD_SEED);
+            byte[] fresh = DenseCodec.decode(body, raw.length, model, new Workspace(model));
+            assertThat(DenseCodec.decode(body, raw.length, model, used)).as("after another chunk").isEqualTo(fresh);
+            used.scramble();
+            assertThat(DenseCodec.decode(body, raw.length, model, used)).as("after garbage").isEqualTo(fresh);
+        }
+    }
+
+    /** One chunk must not keep the recompressing thread, which cannot be interrupted, busy for minutes. */
+    @Test
+    void encodingTakesABoundedTime() {
+        long start = System.nanoTime();
+        for (int fields : new int[] {1000, 30_000}) {
+            CompoundTag chunk = TestChunks.chunk(3, Shape.SMALL);
+            for (int i = 0; i < fields; i++) {
+                chunk.put("field" + i, new ByteArrayTag(randomBytes(new Random(i), 30)));
+            }
+            DenseCodec.encode(TestChunks.bytes(chunk), model, null); // whether it can is not the question
+        }
+        CompoundTag warehouse = TestChunks.chunk(3, Shape.SMALL);
+        Random rnd = new Random(8);
+        ListTag chests = new ListTag();
+        for (int i = 0; i < 60_000; i++) {
+            chests.add(new CompoundTag().put("id", new StringTag("minecraft:item_" + rnd.nextInt(5000)))
+                    .put("CustomName", new StringTag("Предмет №" + rnd.nextInt())).put("n", new IntTag(i)));
+        }
+        warehouse.put("block_entities", chests);
+        byte[] raw = TestChunks.bytes(warehouse);
+        assertThat(DenseCodec.encode(raw, model, null)).as("%d bytes of NBT", raw.length).isNotNull();
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(60));
+
+        warehouse.put("too much", new ByteArrayTag(new byte[16 << 20]));
+        assertThat(DenseCodec.encode(TestChunks.bytes(warehouse), model, null)).isNull();
     }
 
     @Test

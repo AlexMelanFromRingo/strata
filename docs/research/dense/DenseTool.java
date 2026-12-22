@@ -35,7 +35,8 @@ import org.alex_melan.strata.format.nbt.NbtIo;
  * <ul>
  *   <li>{@code train <out> <n> <old version's states> <new version's states> <seed>=<world>...}: trains a model on
  *       {@code n} random chunks of each dimension of each world (a quarter of that in the end, which has little to
- *       learn) and writes {@code <id>.stdm} and {@code index.properties} into the folder {@code out}. The lists of
+ *       learn) and writes {@code <id>.stdm} and {@code index.properties} into the folder {@code out} (to
+ *       add a model to Strata, keep the old files and add its id to their {@code models}). The lists of
  *       block states come from {@code DumpBlockStates}. The same input gives the same model. Only train on worlds that
  *       may be published: a model contains names that occur in them.</li>
  *   <li>{@code bench <model file or "newest"> <n> <rounds> <seed>=<world>...}: the size of {@code n} random chunks of
@@ -95,7 +96,8 @@ public class DenseTool {
         String id = String.format("%08x", model.id());
         Files.createDirectories(out);
         Files.write(out.resolve(id + ".stdm"), model.toBytes());
-        Files.writeString(out.resolve("index.properties"), "# The dense model for new chunks.\ndefault=" + id + "\n");
+        Files.writeString(out.resolve("index.properties"), "# Every model that a release has written chunks with, and the"
+                + " one for new chunks.\nmodels=" + id + "\ndefault=" + id + "\n");
         System.out.println("model " + id + ", " + model.toBytes().length + " bytes");
     }
 

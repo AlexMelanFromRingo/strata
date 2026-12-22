@@ -21,4 +21,16 @@ final class Workspace {
         this.blocks = new BlockCoder(cm, cells, model);
         this.light = new LightCoder(cm, model.states);
     }
+
+    /**
+     * Fills the buffers that keep something from one chunk to the next with garbage. Whoever decodes a chunk in the
+     * workspace that has just encoded it proves nothing unless this comes in between: a decoder that read something
+     * before it wrote it would find the right value, once.
+     */
+    void scramble() {
+        cm.scramble();
+        cells.scramble();
+        blocks.scramble();
+        light.scramble();
+    }
 }

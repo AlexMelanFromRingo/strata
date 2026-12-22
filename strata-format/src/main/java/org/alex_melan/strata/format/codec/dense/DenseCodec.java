@@ -6,10 +6,9 @@ import java.io.DataInputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
+import java.util.Objects;
 import java.util.zip.CRC32C;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.nbt.CompoundTag;
@@ -38,6 +37,14 @@ public final class DenseCodec {
     private static final int BLOB_BYTES = 24 << 10;
     /** The time limit for everything but terrain, in coded bits: about a third of the decoding time of a big chunk. */
     private static final int MAX_DECISIONS = 24_000;
+    /** The same for what is in the sections besides blocks, biomes and light: normally next to nothing. */
+    private static final int MAX_SECTION_DECISIONS = 1_000_000;
+    /** After so many attempts to keep to the limits the chunk is left to zstd. */
+    private static final int MAX_ROUNDS = 6;
+    /** Chunks with more NBT than this are left to zstd. */
+    private static final int MAX_RAW = 16 << 20;
+    /** Workspaces that have coded more NBT than this are not kept. */
+    private static final int KEEP_RAW = 1 << 20;
 
     private DenseCodec() {}
 
@@ -46,41 +53,96 @@ public final class DenseCodec {
      *
      * @param raw the chunk's uncompressed NBT: a named root compound and nothing else
      * @param seed the world's seed if it is known; a wrong one does no harm
-     * @return the body, or null if this codec cannot represent the chunk
+     * @return the body, or null if this codec cannot represent the chunk, or not one that decodes fast enough
+     * @throws IllegalStateException if the codec fails or does not give the chunk back: a bug in it
      */
     public static byte @Nullable [] encode(byte[] raw, DenseModel model, @Nullable Long seed) {
+        if (raw.length > MAX_RAW) {
+            return null;
+        }
+        CompoundTag root;
         try {
-            CompoundTag root = NbtIo.readNamedRoot(new DataInputStream(new ByteArrayInputStream(raw)));
-            ChunkParts parts = new ChunkParts(root, model.states);
-            Set<String> blobs = new HashSet<>();
-            for (Map.Entry<String, Tag> field : root.entries().entrySet()) {
-                boolean modelled = parts.sections() > 0
-                        && (field.getKey().equals("sections") || field.getKey().equals("Heightmaps"));
-                if (!modelled && NbtCoder.payload(field.getValue()).length > BLOB_BYTES) {
-                    blobs.add(field.getKey());
-                }
-            }
-            Gradient gradient = gradient(root, parts, seed, model.states);
-            while (true) {
-                Map<String, Long> spent = new HashMap<>();
-                byte[] body = encode(root, parts, gradient, raw.length, model, blobs, spent);
-                spent.remove("sections");
-                spent.remove("Heightmaps");
-                long total = spent.values().stream().mapToLong(Long::longValue).sum();
-                if (total > MAX_DECISIONS) {
-                    blobs.add(spent.entrySet().stream()
-                            .max(Map.Entry.comparingByValue())
-                            .orElseThrow()
-                            .getKey());
-                    continue;
-                }
-                byte[] decoded = decode(body, raw.length, model);
-                CompoundTag result = NbtIo.readNamedRoot(new DataInputStream(new ByteArrayInputStream(decoded)));
-                return NbtEquality.semanticEquals(root, result) ? body : null;
-            }
+            root = NbtIo.readNamedRoot(new DataInputStream(new ByteArrayInputStream(raw)));
         } catch (IOException e) {
             return null;
         }
+        Workspace workspace = model.borrow();
+        byte[] body;
+        try {
+            body = encode(root, raw.length, model, seed, workspace);
+        } catch (StrataFormatException e) {
+            return null;
+        } catch (RuntimeException e) {
+            throw new IllegalStateException("The dense codec failed; this is a bug in Strata, please report it", e);
+        }
+        if (body != null) {
+            verify(body, root, raw.length, model, workspace);
+        }
+        giveBack(model, workspace, raw.length);
+        return body;
+    }
+
+    private static void verify(byte[] body, CompoundTag root, int rawLength, DenseModel model, Workspace workspace) {
+        IOException failure = null;
+        workspace.scramble();
+        try {
+            byte[] decoded = decode(body, rawLength, model, workspace);
+            if (NbtEquality.semanticEquals(
+                    root, NbtIo.readNamedRoot(new DataInputStream(new ByteArrayInputStream(decoded))))) {
+                return;
+            }
+        } catch (IOException e) {
+            failure = e;
+        }
+        throw new IllegalStateException(
+                "The dense codec does not give this chunk back; this is a bug in Strata, please report it", failure);
+    }
+
+    private static void giveBack(DenseModel model, Workspace workspace, int rawLength) {
+        if (rawLength <= KEEP_RAW) {
+            model.giveBack(workspace);
+        }
+    }
+
+    private static byte @Nullable [] encode(
+            CompoundTag root, int rawLength, DenseModel model, @Nullable Long seed, Workspace workspace)
+            throws StrataFormatException {
+        ChunkParts parts = new ChunkParts(root, model.states);
+        Map<String, NbtCoder.Blob> blobs = new HashMap<>();
+        for (Map.Entry<String, Tag> field : root.entries().entrySet()) {
+            boolean modelled = parts.sections() > 0
+                    && (field.getKey().equals("sections") || field.getKey().equals("Heightmaps"));
+            if (!modelled && NbtCoder.payload(field.getValue()).length > BLOB_BYTES) {
+                blobs.put(field.getKey(), NbtCoder.Blob.of(field.getValue()));
+            }
+        }
+        Gradient gradient = gradient(root, parts, seed, model.states);
+        for (int round = 0; round < MAX_ROUNDS; round++) {
+            Map<String, Long> spent = new HashMap<>();
+            byte[] body = encode(root, parts, gradient, rawLength, model, blobs, spent, workspace);
+            if (Objects.requireNonNullElse(spent.remove("sections"), 0L) > MAX_SECTION_DECISIONS) {
+                return null;
+            }
+            spent.remove("Heightmaps");
+            long excess = spent.values().stream().mapToLong(Long::longValue).sum() - MAX_DECISIONS;
+            if (excess <= 0) {
+                return body;
+            }
+            // The most expensive fields become zstd frames, as many as it takes.
+            List<Map.Entry<String, Long>> candidates = new ArrayList<>(spent.entrySet());
+            candidates.removeIf(field -> blobs.containsKey(field.getKey()));
+            candidates.sort(Map.Entry.<String, Long>comparingByValue()
+                    .reversed()
+                    .thenComparing(Map.Entry.comparingByKey()));
+            for (Map.Entry<String, Long> field : candidates) {
+                if (excess <= 0) {
+                    break;
+                }
+                blobs.put(field.getKey(), NbtCoder.Blob.of(Objects.requireNonNull(root.get(field.getKey()))));
+                excess -= field.getValue();
+            }
+        }
+        return null;
     }
 
     private static byte[] encode(
@@ -89,17 +151,16 @@ public final class DenseCodec {
             Gradient gradient,
             int rawLength,
             DenseModel model,
-            Set<String> blobFields,
-            Map<String, Long> spent)
+            Map<String, NbtCoder.Blob> blobFields,
+            Map<String, Long> spent,
+            Workspace workspace)
             throws StrataFormatException {
         RangeCoder coder = RangeCoder.encoder();
         int x = coordinate(root, "xPos");
         int z = coordinate(root, "zPos");
         List<byte[]> blobs = new ArrayList<>();
-        Workspace workspace = model.borrow();
         byte[] nbt = code(
                 workspace, coder, model, gradient, x, z, rawLength, root, parts, blobFields, blobs, spent);
-        model.giveBack(workspace);
         CRC32C crc = new CRC32C();
         crc.update(nbt);
 
@@ -129,6 +190,18 @@ public final class DenseCodec {
      * @throws StrataFormatException if the body is damaged or was not made with this model
      */
     public static byte[] decode(byte[] body, int rawLength, DenseModel model) throws StrataFormatException {
+        if (rawLength > MAX_RAW) {
+            throw new StrataFormatException("Damaged dense chunk: it declares " + rawLength + " bytes of NBT");
+        }
+        Workspace workspace = model.borrow();
+        byte[] nbt = decode(body, rawLength, model, workspace);
+        giveBack(model, workspace, rawLength);
+        return nbt;
+    }
+
+    /** Decodes a chunk in a workspace, which is not fit for further use after an exception. */
+    static byte[] decode(byte[] body, int rawLength, DenseModel model, Workspace workspace)
+            throws StrataFormatException {
         try {
             DataInputStream in = new DataInputStream(new ByteArrayInputStream(body));
             int flags = in.readUnsignedByte();
@@ -152,11 +225,9 @@ public final class DenseCodec {
                 }
             }
             RangeCoder coder = RangeCoder.decoder(body, body.length - in.available(), in.available());
-            Workspace workspace = model.borrow();
             byte[] nbt = code(
                     workspace, coder, model, gradient, x >>> 1 ^ -(x & 1), z >>> 1 ^ -(z & 1), rawLength, null, null,
-                    Set.of(), blobs, null);
-            model.giveBack(workspace);
+                    Map.of(), blobs, null);
             CRC32C actual = new CRC32C();
             actual.update(nbt);
             if ((int) actual.getValue() != crc) {
@@ -184,7 +255,7 @@ public final class DenseCodec {
             int rawLength,
             @Nullable CompoundTag root,
             @Nullable ChunkParts parts,
-            Set<String> blobFields,
+            Map<String, NbtCoder.Blob> blobFields,
             List<byte[]> blobs,
             @Nullable Map<String, Long> spent)
             throws StrataFormatException {

@@ -101,6 +101,12 @@ final class Densifier implements AutoCloseable {
                     result.ifPresent(chunk -> results.put(job.entry(), chunk));
                     kept += result.isPresent() ? 0 : 1;
                 } catch (ExecutionException e) {
+                    if (e.getCause() instanceof IllegalStateException bug) { // the chunk is fine, the codec is not
+                        kept++;
+                        ctx.reporter().warning(ctx.label(file) + " " + Text.chunk(job.entry().index())
+                                + ": left as it is: " + bug.getMessage());
+                        continue;
+                    }
                     problems.add(problem(file, job.entry().index(), e.getCause()));
                 } catch (InterruptedException e) {
                     throw new IOException("interrupted", e);
