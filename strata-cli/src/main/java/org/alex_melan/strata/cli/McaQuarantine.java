@@ -22,7 +22,8 @@ import org.jspecify.annotations.Nullable;
  * the command goes on as if the unreadable data were not there. Nothing is deleted before the copy is complete.
  *
  * <p>Without any option, {@code export} and {@code convert} keep a copy here of a {@code .strata} from which a crash
- * took data ({@link #keepStrata}), and {@code salvage} one of every file it replaces ({@link #keepDamaged}).
+ * took data ({@link #keepStrata}) and of an {@code .mca} whose header is damaged ({@link #keepDamagedHeader}), and
+ * {@code salvage} one of every file it replaces ({@link #keepDamaged}).
  */
 final class McaQuarantine {
 
@@ -76,6 +77,25 @@ final class McaQuarantine {
         String copies = copy(sources, text);
         ctx.out().println("info: " + ctx.label(mca) + ": holds data that cannot be read and that no server reads;"
                 + " copied to " + copies + " (--quarantine-unreadable)");
+    }
+
+    /**
+     * Copies an {@code .mca} whose header proved to be damaged, and the region's {@code .mcc} files, into this run's
+     * quarantine folder, forced to disk, before the command deletes or replaces them, and prints an {@code info:} line.
+     * Which data belongs to which chunk was partly guessed (ruling R24): with the copy, a wrong guess can be undone.
+     *
+     * @param warning what the header said, and where the chunks were found instead
+     * @throws IOException if a copy cannot be completed; the caller must then leave the region as it is
+     */
+    void keepDamagedHeader(Path mca, List<Path> mccFiles, String warning) throws IOException {
+        List<Path> sources = new ArrayList<>();
+        sources.add(mca);
+        sources.addAll(mccFiles);
+        String copies = copy(sources, "strata-cli " + command + " kept this copy of " + ctx.label(mca)
+                + (mccFiles.isEmpty() ? "" : " and its .mcc files") + " before it was replaced or deleted, because its"
+                + " header is damaged. The chunks were taken from where they were found:\n  " + warning + "\n");
+        ctx.out().println("info: " + ctx.label(mca) + ": its header is damaged; copied to " + copies
+                + " before it goes");
     }
 
     /**

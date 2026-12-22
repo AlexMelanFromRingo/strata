@@ -75,6 +75,10 @@ import picocli.CommandLine.ParameterException;
  *       chunks were exported as their last intact versions) is copied to the quarantine first ({@link McaQuarantine}).
  * </ol>
  *
+ * <p>An old {@code .mca} whose header proved to be damaged (ruling R24) is always replaced, even if every chunk was
+ * found, and always copied to the quarantine first, with its {@code .mcc} files: where its chunks are was partly
+ * guessed.
+ *
  * <p>The view, and with it every reader of the old {@code .mca}, is closed before any file of the world is moved or
  * deleted: a file that is open cannot be replaced on Windows.
  *
@@ -352,9 +356,15 @@ final class ExportCommand extends WorldCommand {
             truncated = existing;
         }
         Plan plan;
+        String headerDamage;
         try (MergedRegion view = MergedRegion.open(ctx, truncated != null ? null : existing, strata, region.x(),
                 region.z())) {
             plan = plan(ctx, view, truncated != null ? null : existing, before, staging, mca, ctx.label(strata));
+            headerDamage = view.mcaHeaderDamage();
+        }
+        if (existing != null && before != null && headerDamage != null && !plan.quarantined()) {
+            // Where its chunks are was partly guessed (R24): with a copy, that can be undone.
+            Objects.requireNonNull(quarantine).keepDamagedHeader(existing, before.externals(), headerDamage);
         }
         // Every reader of the old .mca is closed now: a file that is open cannot be replaced or deleted everywhere
         // (Windows refuses the move of the new .mca over it).
@@ -424,7 +434,7 @@ final class ExportCommand extends WorldCommand {
                 quarantined = true;
             }
             // A damaged header is replaced even if every chunk was found: other tools believe it.
-            if (!view.mcaHeaderDamaged()
+            if (view.mcaHeaderDamage() == null
                     && RegionProof.proveMca(ctx, view, existing, ctx.label(existing)).isEmpty()) {
                 return new Plan(Kind.ALREADY_THERE, 0, null, mccFiles, mccFiles.names(MergedRegion.MccKind.REFERENCED),
                         quarantined, dropped);
@@ -601,8 +611,8 @@ final class ExportCommand extends WorldCommand {
         }
         McaQuarantine kept = quarantine;
         if (kept != null && kept.files() > 0) {
-            parts.add("Copies of " + Text.count(kept.files()) + " files with data that could not be read were kept"
-                    + " in " + kept.label() + " (--quarantine-unreadable)");
+            parts.add("Copies of " + Text.count(kept.files()) + " damaged files, or of files with data that could"
+                    + " not be read, were kept in " + kept.label());
         }
         if (parts.isEmpty()) {
             parts.add("Nothing to export");

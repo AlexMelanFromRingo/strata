@@ -57,12 +57,13 @@ import org.jspecify.annotations.Nullable;
  * <p>A damaged header can point a slot at the sectors of another chunk (controller ruling R24). Two signs show it: two
  * slots whose sectors overlap, seen by {@link #open}, and data that names another chunk of the region as its position
  * ({@code xPos} and {@code zPos} of chunk data, {@code Position} of entity data), seen by {@link #readRaw}. Then the
- * header is not used any more: the chunks are located by reading the whole file once ({@link SectorScan}, which is what
- * Paper does with chunk data), and {@link #headerWarning} says so. From then on {@link #has} and {@link
- * #presentIndexes} include chunks that the file holds and the header does not list, so a tool that reads a whole region
- * must ask {@link #headerWarning} when it is done, and start over ({@link #openLocatingChunks}) if it was not there at
- * the beginning. A slot whose own data is not found throws; it is never absent. The file is only read: nothing is
- * repaired on disk.
+ * whole file is read once ({@link SectorScan}), and {@link #headerWarning} says so. A slot whose place in the header
+ * holds data of its chunk keeps it, and one whose place cannot be read is an error, as with an intact header; only a
+ * slot whose place is proven wrong takes what was found elsewhere, and throws if nothing was. Such a slot is never
+ * absent. Chunks that the file holds and the header does not list become present (entities only if the header does not
+ * say that they were deleted). So the answers of {@link #has} and {@link #presentIndexes} may change while a file is
+ * read: see {@link #headerWarning} for what a tool that reads a whole region must do. The file is only read: nothing is
+ * repaired on disk, and because part of this is a guess, a tool that deletes or replaces the file keeps a copy.
  *
  * <p>Which kind of data a file holds is told by the name of its folder ({@code region}, {@code entities}, {@code poi}).
  * POI data holds no position, so every overlapping POI slot throws ("overlapping allocation"), as does every
@@ -85,6 +86,7 @@ public final class AnvilRegionReader implements AutoCloseable {
 
     /** The greatest sector count of a header entry; it also stands for more, see {@link #sectorCounts}. */
     private static final int MAX_SECTOR_COUNT = 255;
+    private static final int[] NONE = new int[0];
 
     private final Path file;
     private final int[] entries;
@@ -284,7 +286,26 @@ public final class AnvilRegionReader implements AutoCloseable {
 
     /**
      * What is wrong with the header, if it turned out to be damaged so far: how that was noticed and which chunks were
-     * found elsewhere, were not listed or are lost. For a log or a report.
+     * found elsewhere, were not listed, were taken for deleted or cannot be read. For a log or a report.
+     *
+     * <p>When it can appear:
+     * <ul>
+     *   <li>in {@link #open}, if the header gives two chunks the same sectors;
+     *   <li>in {@link #openLocatingChunks}, always;
+     *   <li>in <em>any</em> call of {@link #readRaw}, if the data that it reads names another chunk of the region.
+     *       Nothing else tells, so without a warning the header is only known to be good once every present chunk was
+     *       read.
+     * </ul>
+     * No other method makes it appear, and once there it does not change. It never appears for a file whose data names
+     * no position (POI data, a file outside a {@code region} or {@code entities} folder, or not named
+     * {@code r.<x>.<z>.mca}).
+     *
+     * <p><b>When it appears, whatever was learnt from this reader before is void</b>: {@link #presentIndexes},
+     * {@link #has}, {@link #storage} and a null from {@link #readRaw} were the answers of the damaged header, and
+     * chunks may be present now that were absent then. Whoever acts on the whole file (converts it, deletes it, decides
+     * that a chunk does not exist) therefore asks for the warning after the last read. If it was not there when the
+     * list was taken, the list is taken again and the work started over, best with {@link #openLocatingChunks}, whose
+     * answers do not change any more. With a warning, the file is to be kept, or copied before it goes.
      */
     public Optional<String> headerWarning() {
         SectorScan s = scan;
@@ -445,18 +466,22 @@ public final class AnvilRegionReader implements AutoCloseable {
      */
     private @Nullable ChunkIdentity foreign(int index, byte[] nbt) {
         RegionCoords region = Objects.requireNonNull(coords);
-        ChunkIdentity identity;
-        try {
-            identity = ChunkIdentity.of(Objects.requireNonNull(type), nbt);
-        } catch (StrataFormatException e) {
-            return null; // whoever parses the data finds out
-        }
+        ChunkIdentity identity = identity(nbt);
         if (identity == null || !RegionFileNames.regionOfChunk(identity.x(), identity.z()).equals(region)
                 || Math.floorMod(identity.x(), SIDE) == index % SIDE
                         && Math.floorMod(identity.z(), SIDE) == index / SIDE) {
             return null;
         }
         return identity;
+    }
+
+    /** The chunk that the data names as its position; null if it names none. */
+    private @Nullable ChunkIdentity identity(byte[] nbt) {
+        try {
+            return ChunkIdentity.of(Objects.requireNonNull(type), nbt);
+        } catch (StrataFormatException e) {
+            return null; // whoever parses the data finds out
+        }
     }
 
     /** Throws if the slot shares sectors with another one: here nothing tells whose data they hold. */
@@ -504,26 +529,33 @@ public final class AnvilRegionReader implements AutoCloseable {
         }
     }
 
-    /**
-     * The place that the header names for a slot whose data does not name the chunk, if nothing speaks against it.
-     *
-     * @throws StrataFormatException if other slots share its sectors, it is another chunk's, or it cannot be read
-     */
-    SectorScan.Place placeByHeader(FileChannel channel, int index) throws IOException {
+    /** The time that the header holds for the slot: of the last write or, of an empty slot, of the deletion. */
+    int headerTime(int index) {
+        return timestamps[index];
+    }
+
+    /** The slots that the header gives some of the same sectors as this one. */
+    int[] sharedWith(int index) {
+        int[][] o = overlaps;
+        return o == null || o[index] == null ? NONE : o[index];
+    }
+
+    /** What the header leads to for a slot, and the chunk that the data there names; null if it names none. */
+    record HeaderPlace(SectorScan.Place place, @Nullable ChunkIdentity identity) {}
+
+    /** @throws StrataFormatException if the data there cannot be read in full */
+    HeaderPlace placeByHeader(FileChannel channel, int index) throws IOException {
         Stub stub = Objects.requireNonNull(readStub(channel, index));
         byte[] raw = readChunk(channel, index, stub);
-        ChunkIdentity foreign = foreign(index, raw);
-        if (foreign != null) {
-            throw corrupt(index, "the data that the region header leads to belongs to chunk [" + foreign.x() + ", "
-                    + foreign.z() + "], not to the one");
-        }
-        int[][] o = overlaps;
-        if (o != null && o[index] != null) {
-            throw corrupt(index, "overlapping allocation: the sectors that the region header gives this chunk are also"
-                    + " those of " + String.join(", ", Arrays.stream(o[index]).mapToObj(AnvilRegionReader::slotName)
-                            .toList()) + ", and their data does not say whose it is");
-        }
-        return new SectorScan.Place(stub.sector(), stub.length(), stub.version(), stub.external());
+        return new HeaderPlace(new SectorScan.Place(stub.sector(), stub.length(), stub.version(), stub.external()),
+                identity(raw));
+    }
+
+    /** What is wrong with a slot that shares sectors with others, if the data does not say whose it is. */
+    String overlapProblem(int index) {
+        List<String> others = Arrays.stream(sharedWith(index)).mapToObj(AnvilRegionReader::slotName).toList();
+        return describe(index, "overlapping allocation: the sectors that the region header gives this chunk are also"
+                + " those of " + String.join(", ", others) + ", and their data does not say whose it is");
     }
 
     static String slotName(int index) {

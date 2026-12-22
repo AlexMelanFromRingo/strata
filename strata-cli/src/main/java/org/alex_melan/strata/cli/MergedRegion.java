@@ -164,9 +164,12 @@ final class MergedRegion implements AutoCloseable {
                 : strata + ": the last " + tail + " bytes are what is left of records that were being written";
     }
 
-    /** Whether the {@code .mca} has a damaged header, so that its chunks had to be located in the file (R24). */
-    boolean mcaHeaderDamaged() {
-        return headerDamaged;
+    /**
+     * What is wrong with the header of the {@code .mca}, if it is damaged, so that the chunks had to be located in the
+     * file (R24); else null.
+     */
+    @Nullable String mcaHeaderDamage() {
+        return headerDamaged && reader != null ? reader.headerWarning().orElse(null) : null;
     }
 
     boolean hasStrata() {
