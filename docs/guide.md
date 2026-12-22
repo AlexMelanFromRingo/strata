@@ -1,6 +1,6 @@
 # Strata guide
 
-[По-русски](guide.ru.md) · [Back to the overview](../README.md)
+[Українською](guide.uk.md) · [По-русски](guide.ru.md) · [Back to the overview](../README.md)
 
 - [Requirements](#requirements)
 - [Installation](#installation)

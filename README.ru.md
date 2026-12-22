@@ -18,7 +18,8 @@
   <a href="https://github.com/AlexMelanFromRingo/strata/releases/latest">Скачать</a> &nbsp;&nbsp;
   <a href="docs/guide.ru.md">Руководство</a> &nbsp;&nbsp;
   <a href="#за-счёт-чего-так-мало">Как это работает</a> &nbsp;&nbsp;
-  <a href="README.md">In English</a>
+  <a href="README.md">In English</a> &nbsp;&nbsp;
+  <a href="README.uk.md">Українською</a>
 </p>
 
 <br>

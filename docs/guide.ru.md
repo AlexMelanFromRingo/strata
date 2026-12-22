@@ -1,6 +1,6 @@
 # Руководство по Strata
 
-[In English](guide.md) · [К обзору](../README.ru.md)
+[In English](guide.md) · [Українською](guide.uk.md) · [К обзору](../README.ru.md)
 
 - [Требования](#требования)
 - [Установка](#установка)
