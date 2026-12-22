@@ -11,6 +11,8 @@ import static org.alex_melan.strata.format.anvil.AnvilFormat.HEADER_BYTES;
 import static org.alex_melan.strata.format.anvil.AnvilFormat.MAX_SECTOR;
 import static org.alex_melan.strata.format.anvil.AnvilFormat.SECTOR_BYTES;
 import static org.alex_melan.strata.format.anvil.AnvilFormat.SIDE;
+import static org.alex_melan.strata.format.anvil.AnvilFormat.VERSION_GZIP;
+import static org.alex_melan.strata.format.anvil.AnvilFormat.VERSION_LZ4;
 import static org.alex_melan.strata.format.anvil.AnvilFormat.VERSION_ZLIB;
 import static org.alex_melan.strata.format.anvil.AnvilFormat.index;
 import static org.alex_melan.strata.format.anvil.AnvilFormat.writeFully;
@@ -31,7 +33,9 @@ import java.util.zip.DeflaterOutputStream;
  * default) into 4 KiB sectors laid out one after the other from sector 2; the file is padded to a whole number of
  * sectors. As in vanilla ({@code RegionFile.write}), a chunk that needs 256 sectors or more is stored in a
  * {@code c.<chunkX>.<chunkZ>.mcc} file next to the region file and only a one-sector stub (stream length 1, version
- * {@code 2 | 128}) goes into the sectors.
+ * {@code 2 | 128}) goes into the sectors. {@link #writeStored} adds a chunk whose compressed stream is carried over as
+ * it is, with its compression named by its stub, for tools that replace a region file and must keep an external chunk
+ * readable at every step.
  *
  * <h2>Nothing is visible before {@link #close}</h2>
  *
@@ -39,8 +43,10 @@ import java.util.zip.DeflaterOutputStream;
  * {@link #close} order is: force and close the {@code .mca} temp file, move every {@code .mcc} temp file into place,
  * and move the {@code .mca} temp file into place last (all with {@code ATOMIC_MOVE}), so a region file never refers
  * to an external file that is not there yet. An existing {@code .mca} is replaced only by that last move. The writer
- * does not delete anything else: a previous {@code .mcc} that the new region file does not refer to stays (callers
- * that replace a region can use {@link AnvilRegionReader#externalFiles}).
+ * does not delete anything else: a previous {@code .mcc} that the new region file does not refer to stays. Callers
+ * that replace a region delete only those that the old region file's header lists as external
+ * ({@link AnvilRegionReader#storage}), and only after the new file is in place: a file that no slot refers to may be
+ * the only copy of a chunk whose header entry was damaged.
  *
  * <h2>Failure</h2>
  *
@@ -114,29 +120,70 @@ public final class AnvilRegionWriter implements AutoCloseable {
      * @throws IOException if writing fails; the writer is then failed (see the class comment)
      */
     public synchronized void write(int localX, int localZ, byte[] rawNbt, int timestamp) throws IOException {
-        int index = index(localX, localZ);
+        index(localX, localZ);
         Objects.requireNonNull(rawNbt, "rawNbt");
+        ensureWritable(localX, localZ);
+        byte[] compressed;
+        try {
+            compressed = deflate(rawNbt);
+        } catch (Throwable t) {
+            failed = true;
+            throw t;
+        }
+        store(localX, localZ, VERSION_ZLIB, compressed, timestamp);
+    }
+
+    /**
+     * Adds a chunk whose compressed stream is stored as it is, without decompressing and compressing it again: for a
+     * tool that carries a chunk over from another region file and must keep it readable with the compression its old
+     * stub names, for example while a {@code .mcc} file that the old region file also refers to is replaced. As in
+     * {@link #write}, a stream that needs 256 sectors or more goes to a {@code .mcc} file, and only a stub names its
+     * compression.
+     *
+     * @param version the compression of {@code stream}: 1 gzip, 2 zlib, 3 none, 4 lz4
+     * @param stream the compressed stream, exactly the bytes of the chunk's stream or of its {@code .mcc} file
+     * @param timestamp stored as is in the header
+     * @throws IllegalArgumentException if the local coordinates are outside 0..31 or the version is not one of those
+     * @throws IllegalStateException if the slot was already written, or the writer is closed or failed
+     * @throws IOException if writing fails; the writer is then failed (see the class comment)
+     */
+    public synchronized void writeStored(int localX, int localZ, int version, byte[] stream, int timestamp)
+            throws IOException {
+        Objects.requireNonNull(stream, "stream");
+        index(localX, localZ);
+        if (version < VERSION_GZIP || version > VERSION_LZ4) {
+            throw new IllegalArgumentException("compression version must be 1 (gzip), 2 (zlib), 3 (none) or 4 (lz4),"
+                    + " not " + version);
+        }
+        ensureWritable(localX, localZ);
+        store(localX, localZ, version, stream, timestamp);
+    }
+
+    private void ensureWritable(int localX, int localZ) {
         if (closed) {
             throw new IllegalStateException("writer for " + mca + " is closed");
         }
         if (failed) {
             throw new IllegalStateException("writer for " + mca + " has failed");
         }
-        if (entries[index] != 0) {
+        if (entries[index(localX, localZ)] != 0) {
             throw new IllegalStateException("chunk (" + localX + ", " + localZ + ") was already written to " + mca);
         }
+    }
+
+    private void store(int localX, int localZ, int version, byte[] compressed, int timestamp) throws IOException {
+        int index = index(localX, localZ);
         try {
-            byte[] compressed = deflate(rawNbt);
             int sectors = (CHUNK_HEADER_BYTES + compressed.length + SECTOR_BYTES - 1) / SECTOR_BYTES;
             ByteBuffer block;
             if (sectors >= EXTERNAL_SECTOR_THRESHOLD) {
                 writeExternal(localX, localZ, compressed);
                 sectors = 1;
                 block = ByteBuffer.allocate(SECTOR_BYTES);
-                block.putInt(1).put((byte) (VERSION_ZLIB | EXTERNAL_FLAG));
+                block.putInt(1).put((byte) (version | EXTERNAL_FLAG));
             } else {
                 block = ByteBuffer.allocate(sectors * SECTOR_BYTES);
-                block.putInt(compressed.length + 1).put((byte) VERSION_ZLIB).put(compressed);
+                block.putInt(compressed.length + 1).put((byte) version).put(compressed);
             }
             if (nextSector + sectors - 1 > MAX_SECTOR) {
                 throw new IOException("region file " + mca + " would exceed the 24-bit sector numbers");

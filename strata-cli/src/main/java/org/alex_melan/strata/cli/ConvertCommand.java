@@ -59,7 +59,10 @@ import picocli.CommandLine.ParameterException;
  * is the only thing that may remain, and the next run finishes the job. A {@code .strata} record that is corrupted or
  * does not decode, or an {@code .mca} chunk that cannot be read (covered by a record or not), is reported and the
  * region is left as it is. An {@code .mca} whose header lists no chunks is removed only if the file is empty
- * ({@link McaSafety}).
+ * ({@link McaSafety}). Only {@code .mcc} files that the header lists as external are deleted with the {@code .mca}: an
+ * {@code .mcc} that no slot refers to may be the only copy of a chunk whose header entry was damaged, so the region is
+ * reported and every file kept (not needed, and so not checked, with {@code --keep-original}). A {@code .strata} that
+ * already covers every chunk of the {@code .mca} is forced to disk before the {@code .mca} goes.
  *
  * <h2>The world guard</h2>
  *
@@ -95,6 +98,9 @@ final class ConvertCommand extends WorldCommand {
 
     /** For tests: called with the closed temporary file right before it is proven against the merged region. */
     Consumer<Path> beforeProof = tmp -> {};
+
+    /** For tests: how the {@code .strata} that replaces an {@code .mca} is forced to disk before that goes. */
+    Disk.FileSync sync = Disk::force;
 
     private final Set<StorageType> unusableDictionary = EnumSet.noneOf(StorageType.class);
     private int converted;
@@ -165,26 +171,40 @@ final class ConvertCommand extends WorldCommand {
         boolean emptyMca = false;
         boolean rewritten = false;
         int count = 0;
+        Set<String> referencedMcc = Set.of();
         try (MergedRegion view = MergedRegion.open(ctx, mca, strata, region.x(), region.z())) {
             if (view.mcaIndexes().length == 0) {
                 McaSafety.requireNoDataBehindEmptyHeader(ctx, mca, before);
                 emptyMca = true;
-            } else if (!view.hasUncoveredMcaChunks()) {
-                List<String> problems = view.validate().all();
-                if (!problems.isEmpty()) {
-                    throw new RegionFailure(problems);
-                }
-                count = view.chunkIndexes().length;
             } else {
-                ZstdDictionary dictionary = dictionaryFor(ctx, region.storage().type());
-                count = writeTemporary(ctx, region, view, tmp, dictionary);
-                beforeProof.accept(tmp);
-                List<String> problems =
-                        RegionProof.proveStrata(ctx, view, tmp, region.x(), region.z(), ctx.label(target));
-                if (!problems.isEmpty()) {
-                    throw new RegionFailure(problems);
+                if (!keepOriginal) {
+                    // Only the .mcc files that the header refers to go with the .mca; one that it does not refer to may
+                    // be the only copy of a chunk whose header entry was damaged.
+                    view.requireNoStrayMcc();
+                    referencedMcc = view.referencedMccNames();
                 }
-                rewritten = true;
+                if (!view.hasUncoveredMcaChunks()) {
+                    List<String> problems = view.validate().all();
+                    if (!problems.isEmpty()) {
+                        throw new RegionFailure(problems);
+                    }
+                    count = view.chunkIndexes().length;
+                    if (!keepOriginal) {
+                        // The records that replace the .mca may have been written by a plugin that did not force
+                        // them: they are on disk before the original goes.
+                        sync.force(strata);
+                    }
+                } else {
+                    ZstdDictionary dictionary = dictionaryFor(ctx, region.storage().type());
+                    count = writeTemporary(ctx, region, view, tmp, dictionary);
+                    beforeProof.accept(tmp);
+                    List<String> problems =
+                            RegionProof.proveStrata(ctx, view, tmp, region.x(), region.z(), ctx.label(target));
+                    if (!problems.isEmpty()) {
+                        throw new RegionFailure(problems);
+                    }
+                    rewritten = true;
+                }
             }
         } catch (Throwable t) {
             Disk.deleteQuietly(tmp, t);
@@ -213,7 +233,7 @@ final class ConvertCommand extends WorldCommand {
             completed++;
         }
         if (!keepOriginal) {
-            deleteOriginals(ctx, mca, before);
+            deleteOriginals(ctx, mca, before, referencedMcc);
         }
     }
 
@@ -303,12 +323,19 @@ final class ConvertCommand extends WorldCommand {
 
     /**
      * Deletes the {@code .mca} first and its {@code .mcc} files after it: a crash in between leaves {@code .mcc}
-     * files that nothing refers to, whereas the other order would leave an {@code .mca} that points to nothing.
-     * Failures are reported here, not thrown: the region itself was converted.
+     * files that nothing refers to, whereas the other order would leave an {@code .mca} that points to nothing. Only
+     * {@code .mcc} files that the header of the {@code .mca} refers to are deleted. Failures are reported here, not
+     * thrown: the region itself was converted.
      */
-    private void deleteOriginals(WorldContext ctx, Path mca, FileStates before) {
+    private void deleteOriginals(WorldContext ctx, Path mca, FileStates before, Set<String> referencedMcc) {
         try {
             before.requireUnchanged();
+            for (Path external : before.externals()) {
+                if (!referencedMcc.contains(String.valueOf(external.getFileName()))) {
+                    throw new IOException(external.getFileName() + " is not listed as external by the header of "
+                            + mca.getFileName() + ", so nothing was deleted");
+                }
+            }
             Files.delete(mca);
             for (Path external : before.externals()) {
                 Files.delete(external);

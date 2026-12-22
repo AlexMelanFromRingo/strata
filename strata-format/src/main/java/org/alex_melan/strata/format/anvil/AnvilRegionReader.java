@@ -149,6 +149,60 @@ public final class AnvilRegionReader implements AutoCloseable {
      * @throws IOException on an I/O failure
      */
     public byte @Nullable [] readRaw(int localX, int localZ) throws IOException {
+        Stub stub = readStub(localX, localZ);
+        if (stub == null) {
+            return null;
+        }
+        int sector = stub.sector();
+        int sectorCount = stub.sectorCount();
+        long start = (long) sector * SECTOR_BYTES;
+        int length = stub.length();
+        boolean external = stub.external();
+        int version = stub.version();
+
+        int streamLength = length - 1;
+        byte[] stream;
+        if (external) {
+            if (streamLength != 0) {
+                throw corrupt(localX, localZ, "chunk has both an internal and an external stream");
+            }
+            stream = readExternal(localX, localZ);
+        } else {
+            if ((long) length + 4 > (long) sectorCount * SECTOR_BYTES) {
+                throw corrupt(localX, localZ,
+                        "stream length " + streamLength + " overruns its " + sectorCount + " sector(s)");
+            }
+            stream = new byte[streamLength];
+            if (!readFully(channel, ByteBuffer.wrap(stream), start + CHUNK_HEADER_BYTES)) {
+                throw corrupt(localX, localZ, "stream is truncated: the file ends inside it (declared length "
+                        + streamLength + ", sector " + sector + ")");
+            }
+        }
+        return decompress(localX, localZ, version, stream);
+    }
+
+    /** How the stream of a chunk is stored; see {@link #storage}. */
+    public record Storage(int version, boolean external) {}
+
+    /**
+     * How a present chunk is stored, without reading or decompressing its stream: the compression version of its stub
+     * (1 gzip, 2 zlib, 3 none, 4 lz4, 127 custom) and whether the stream is in a {@code c.<x>.<z>.mcc} file. A tool
+     * that replaces region files uses it to know which {@code .mcc} files the header refers to, and with which
+     * compression.
+     *
+     * @return null if the slot is not present
+     * @throws StrataFormatException if the chunk's stub is damaged (the checks of {@link #readRaw} up to the stream)
+     * @throws IOException on an I/O failure
+     */
+    public @Nullable Storage storage(int localX, int localZ) throws IOException {
+        Stub stub = readStub(localX, localZ);
+        return stub == null ? null : new Storage(stub.version(), stub.external());
+    }
+
+    /** The validated entry and stub (length, compression id) of a slot. */
+    private record Stub(int sector, int sectorCount, int length, int version, boolean external) {}
+
+    private @Nullable Stub readStub(int localX, int localZ) throws IOException {
         int entry = entries[index(localX, localZ)];
         if (entry == 0) {
             return null;
@@ -183,26 +237,7 @@ public final class AnvilRegionReader implements AutoCloseable {
         if (!isKnownVersion(version)) {
             throw corrupt(localX, localZ, "unknown compression version " + version);
         }
-
-        int streamLength = length - 1;
-        byte[] stream;
-        if (external) {
-            if (streamLength != 0) {
-                throw corrupt(localX, localZ, "chunk has both an internal and an external stream");
-            }
-            stream = readExternal(localX, localZ);
-        } else {
-            if ((long) length + 4 > (long) sectorCount * SECTOR_BYTES) {
-                throw corrupt(localX, localZ,
-                        "stream length " + streamLength + " overruns its " + sectorCount + " sector(s)");
-            }
-            stream = new byte[streamLength];
-            if (!readFully(channel, ByteBuffer.wrap(stream), start + CHUNK_HEADER_BYTES)) {
-                throw corrupt(localX, localZ, "stream is truncated: the file ends inside it (declared length "
-                        + streamLength + ", sector " + sector + ")");
-            }
-        }
-        return decompress(localX, localZ, version, stream);
+        return new Stub(sector, sectorCount, length, version, external);
     }
 
     private static boolean isKnownVersion(int version) {

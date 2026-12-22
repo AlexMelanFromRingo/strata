@@ -1,12 +1,19 @@
 package org.alex_melan.strata.cli;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.stream.IntStream;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
+import org.alex_melan.strata.format.anvil.RegionCoords;
+import org.alex_melan.strata.format.anvil.RegionFileNames;
 import org.alex_melan.strata.format.codec.ChunkCodec;
 import org.alex_melan.strata.format.codec.EncodedChunk;
 import org.alex_melan.strata.format.container.ChunkEntry;
@@ -232,6 +239,105 @@ final class MergedRegion implements AutoCloseable {
             throw p;
         } catch (StrataFormatException e) {
             throw problem(Source.MCA, index, Text.chunkReason(e, mca, x, z), e);
+        }
+    }
+
+    /**
+     * How the {@code .mca} stores the chunk of a slot (its compression, and whether the stream is in a {@code .mcc}
+     * file), or null if its header does not list the slot.
+     *
+     * @throws ChunkProblem if the stub of the chunk is damaged
+     */
+    AnvilRegionReader.@Nullable Storage mcaStorage(int index) throws IOException {
+        AnvilRegionReader mcaReader = reader;
+        if (mcaReader == null || mca == null) {
+            return null;
+        }
+        try {
+            return mcaReader.storage(index & 31, index >> 5);
+        } catch (StrataFormatException e) {
+            throw problem(Source.MCA, index, Text.chunkReason(e, mca, index & 31, index >> 5), e);
+        }
+    }
+
+    /** The {@code .mcc} file of the chunk at a slot: {@code c.<chunkX>.<chunkZ>.mcc} next to the {@code .mca}. */
+    Path mccPath(int index) {
+        if (mca == null) {
+            throw new IllegalStateException("there is no .mca file");
+        }
+        RegionCoords region = RegionFileNames.parse(String.valueOf(mca.getFileName()), "mca").orElseThrow();
+        int chunkX = Math.addExact(Math.multiplyExact(region.x(), 32), index & 31);
+        int chunkZ = Math.addExact(Math.multiplyExact(region.z(), 32), index >> 5);
+        return mca.resolveSibling("c." + chunkX + "." + chunkZ + ".mcc");
+    }
+
+    /**
+     * The slots that the header of the {@code .mca} lists as external, with how they are stored. A slot whose stub is
+     * damaged is left out: reading it reports the damage, which stops the region before anything is replaced.
+     */
+    Map<Integer, AnvilRegionReader.Storage> externalSlots() throws IOException {
+        Map<Integer, AnvilRegionReader.Storage> external = new TreeMap<>();
+        for (int index : mcaIndexes()) {
+            try {
+                AnvilRegionReader.Storage storage = mcaStorage(index);
+                if (storage != null && storage.external()) {
+                    external.put(index, storage);
+                }
+            } catch (ChunkProblem p) {
+                // reported by the read of that chunk
+            }
+        }
+        return external;
+    }
+
+    /** The names of the {@code .mcc} files that the header of the {@code .mca} refers to (they may not exist). */
+    Set<String> referencedMccNames() throws IOException {
+        Set<String> names = new HashSet<>();
+        for (int index : externalSlots().keySet()) {
+            names.add(String.valueOf(mccPath(index).getFileName()));
+        }
+        return names;
+    }
+
+    /**
+     * Requires that every {@code c.<x>.<z>.mcc} file of the region (by its coordinates) is one that a slot of the
+     * {@code .mca} header lists as external. An {@code .mcc} that no slot refers to may be the only copy of a chunk
+     * whose header entry was damaged, so a command that would delete or replace the region's files reports it instead
+     * and keeps every file, as the plugin does. If a stub is damaged, nothing is decided here: reading the chunks,
+     * which every such command does before it changes anything, reports each damaged chunk and stops the region.
+     *
+     * @throws RegionFailure naming each such file
+     */
+    void requireNoStrayMcc() throws IOException {
+        if (mca == null) {
+            return;
+        }
+        Set<String> referenced = new HashSet<>();
+        for (int index : mcaIndexes()) {
+            try {
+                AnvilRegionReader.Storage storage = mcaStorage(index);
+                if (storage != null && storage.external()) {
+                    referenced.add(String.valueOf(mccPath(index).getFileName()));
+                }
+            } catch (ChunkProblem p) {
+                return;
+            }
+        }
+        List<String> lines = new ArrayList<>();
+        List<Path> files;
+        try {
+            files = AnvilRegionReader.externalFiles(mca);
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
+        }
+        for (Path mcc : files) {
+            if (!referenced.contains(String.valueOf(mcc.getFileName()))) {
+                lines.add(ctx.label(mcc) + ": no chunk of " + mca.getFileName() + " lists it as external in the"
+                        + " header (a damaged header?); it may be the only copy of a chunk, so nothing was changed");
+            }
+        }
+        if (!lines.isEmpty()) {
+            throw new RegionFailure(lines);
         }
     }
 

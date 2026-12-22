@@ -7,8 +7,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
@@ -39,14 +41,21 @@ import picocli.CommandLine.ParameterException;
  *       an {@code .mca} chunk that cannot be read (whether a record covers it or not), is reported and the region is
  *       left as it is. An {@code .mca} whose header lists no chunks is replaced only if the file is empty
  *       ({@link McaSafety}).
+ *   <li>An {@code .mcc} file that no slot of the existing {@code .mca} header lists as external is reported and the
+ *       region is left as it is: it may be the only copy of a chunk whose header entry was damaged (the plugin keeps
+ *       both files then, too).
  *   <li>If an existing {@code .mca} already holds exactly the merged chunks (an export that was interrupted before it
  *       removed the {@code .strata}, or {@code --keep-strata}), it is left as it is.
  *   <li>Otherwise the chunks are written with {@link AnvilRegionWriter} to a staging folder
  *       {@code r.<x>.<z>.export.tmp} next to the region file: nothing the world uses is touched yet. The new
  *       {@code .mca} is then read back from there and compared with the merged region it was made from.
  *   <li>Only then are the {@code .mcc} files and the {@code .mca} moved into the world ({@code ATOMIC_MOVE}, the
- *       {@code .mca} last, replacing the old one), the old {@code .mcc} files that the new {@code .mca} does not refer
- *       to are deleted, and the staging folder is removed.
+ *       {@code .mca} last, replacing the old one), the old {@code .mcc} files that the header of the old {@code .mca}
+ *       listed and the new {@code .mca} does not refer to are deleted, and the staging folder is removed. A chunk that
+ *       comes from the old {@code .mca} and is external there is carried over as it is, with its compression and its
+ *       {@code .mcc} bytes ({@link AnvilRegionWriter#writeStored}); so at every point of a crash each {@code .mcc} on
+ *       disk reads with the compression of the stub that refers to it. A chunk from the {@code .strata} that would
+ *       replace an old {@code .mcc} that is not zlib is refused (the region is reported and left as it is).
  *   <li>Last, the {@code .strata} is deleted (not with {@code --keep-strata}), if it is still as it was.
  * </ol>
  *
@@ -84,6 +93,12 @@ final class ExportCommand extends WorldCommand {
 
     /** For tests: called with the new {@code .mca} (in its staging folder) right before it is proven. */
     Consumer<Path> beforeProof = mca -> {};
+
+    /**
+     * For tests: called with the path of the {@code .mca} after the new {@code .mcc} files were moved into the world
+     * and before the {@code .mca} is: a throwing hook leaves the files of a crash at that point.
+     */
+    Consumer<Path> afterExternalsMoved = mca -> {};
 
     private final List<Selector> selectors = new ArrayList<>();
     private int exported;
@@ -183,10 +198,13 @@ final class ExportCommand extends WorldCommand {
         Throwable cleanup = new IOException("removing the staging folder");
         Disk.deleteTreeQuietly(staging, cleanup); // left by a run that crashed; nothing else ever writes this name
         try (MergedRegion view = MergedRegion.open(ctx, existing, strata, region.x(), region.z())) {
+            Set<String> referencedMcc = Set.of();
             if (existing != null) {
                 if (view.mcaIndexes().length == 0) {
                     McaSafety.requireNoDataBehindEmptyHeader(ctx, existing, before);
                 }
+                view.requireNoStrayMcc(); // an .mcc that no header slot refers to may be the only copy of a chunk
+                referencedMcc = view.referencedMccNames();
                 List<String> problems = view.validate().all();
                 if (!problems.isEmpty()) {
                     throw new RegionFailure(problems);
@@ -212,7 +230,8 @@ final class ExportCommand extends WorldCommand {
                         + " put in place; the .strata was kept");
                 throw new RegionFailure(lines);
             }
-            publish(ctx, staged, mca, before);
+            requireReadableAtEveryStep(ctx, view, staged);
+            publish(ctx, staged, mca, before, referencedMcc);
             exported++;
             chunks += count;
         } finally {
@@ -235,7 +254,16 @@ final class ExportCommand extends WorldCommand {
                     if (chunk == null) {
                         problems.add(label + " " + Text.chunk(index) + ": the chunk disappeared while it was read");
                     } else if (problems.isEmpty()) {
-                        writer.write(index & 31, index >> 5, chunk.raw(), chunk.timestamp());
+                        AnvilRegionReader.Storage storage =
+                                chunk.source() == MergedRegion.Source.MCA ? view.mcaStorage(index) : null;
+                        if (storage != null && storage.external()) {
+                            // Carried over as it is, with its own compression: its .mcc file is replaced by an
+                            // identical one, so that it reads correctly under the old stub and under the new one.
+                            writer.writeStored(index & 31, index >> 5, storage.version(),
+                                    Files.readAllBytes(view.mccPath(index)), chunk.timestamp());
+                        } else {
+                            writer.write(index & 31, index >> 5, chunk.raw(), chunk.timestamp());
+                        }
                     }
                 } catch (ChunkProblem p) {
                     problems.add(p.line());
@@ -252,11 +280,55 @@ final class ExportCommand extends WorldCommand {
     }
 
     /**
+     * The invariant of the publish: at every point of a crash, every {@code .mcc} file on disk reads correctly with
+     * the compression of the stub that refers to it. The new {@code .mcc} files are moved in before the {@code .mca}
+     * that refers to them, so one that replaces an old {@code .mcc} of the same chunk must read under the old stub
+     * too: it is a copy of it (a chunk carried over from the old {@code .mca}) or the old stub says zlib, which is
+     * what the writer uses for chunks that come from the {@code .strata}. Anything else, say an old lz4 chunk that a
+     * newer, again oversized record from the {@code .strata} replaces, would be unreadable (or read as garbage)
+     * between the moves, so the region is refused before anything is moved.
+     */
+    private static void requireReadableAtEveryStep(WorldContext ctx, MergedRegion view, Path staged)
+            throws IOException {
+        record Old(Path file, AnvilRegionReader.Storage storage) {}
+        Map<String, Old> old = new HashMap<>();
+        for (Map.Entry<Integer, AnvilRegionReader.Storage> slot : view.externalSlots().entrySet()) {
+            Path file = view.mccPath(slot.getKey());
+            old.put(String.valueOf(file.getFileName()), new Old(file, slot.getValue()));
+        }
+        List<String> lines = new ArrayList<>();
+        for (Path fresh : externalFiles(staged)) {
+            Old current = old.get(String.valueOf(fresh.getFileName()));
+            if (current == null || current.storage().version() == 2 || Files.mismatch(fresh, current.file()) == -1) {
+                continue;
+            }
+            lines.add(ctx.label(current.file()) + ": the new .mca needs this file for a chunk that comes from the"
+                    + " .strata, but the old .mca still refers to it as " + compressionName(current.storage().version())
+                    + "; replacing it before the .mca is in place would leave that chunk unreadable after a crash,"
+                    + " so the region was not exported");
+        }
+        if (!lines.isEmpty()) {
+            throw new RegionFailure(lines);
+        }
+    }
+
+    private static String compressionName(int version) {
+        return switch (version) {
+            case 1 -> "gzip";
+            case 2 -> "zlib";
+            case 3 -> "uncompressed";
+            case 4 -> "lz4";
+            default -> "compression " + version;
+        };
+    }
+
+    /**
      * Puts the proven files in the world: the new {@code .mcc} files first and the {@code .mca} last, so that the
      * {@code .mca} never refers to an external file that is not there yet, then the old {@code .mcc} files that the new
      * {@code .mca} does not refer to go (they are orphans now, and only now is it safe to delete them).
      */
-    private static void publish(WorldContext ctx, Path staged, Path mca, FileStates before) throws IOException {
+    private void publish(WorldContext ctx, Path staged, Path mca, FileStates before, Set<String> referencedMcc)
+            throws IOException {
         if (before != null) {
             before.requireUnchanged("exported");
         }
@@ -266,11 +338,13 @@ final class ExportCommand extends WorldCommand {
             newExternals.add(String.valueOf(external.getFileName()));
             Files.move(external, dir.resolve(external.getFileName()), StandardCopyOption.ATOMIC_MOVE);
         }
+        afterExternalsMoved.accept(mca);
         Files.move(staged, mca, StandardCopyOption.ATOMIC_MOVE);
         Disk.syncDirectory(dir);
         if (before != null) {
             for (Path old : before.externals()) {
-                if (!newExternals.contains(String.valueOf(old.getFileName()))) {
+                String name = String.valueOf(old.getFileName());
+                if (referencedMcc.contains(name) && !newExternals.contains(name)) {
                     try {
                         Files.deleteIfExists(old);
                     } catch (IOException e) {

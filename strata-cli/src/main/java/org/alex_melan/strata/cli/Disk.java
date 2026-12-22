@@ -23,6 +23,19 @@ final class Disk {
         }
     }
 
+    /** Forces the data of a file that someone else wrote (and may not have forced) to disk. */
+    static void force(Path file) throws IOException {
+        try (FileChannel channel = FileChannel.open(file, READ)) {
+            channel.force(true);
+        }
+    }
+
+    /** What forces a file to disk; a test seam of the commands. */
+    @FunctionalInterface
+    interface FileSync {
+        void force(Path file) throws IOException;
+    }
+
     /**
      * A fingerprint of a file as it is now (size and modification time), to see whether anyone wrote to it since:
      * {@code null} if there is no such file.
