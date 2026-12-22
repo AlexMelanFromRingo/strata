@@ -172,8 +172,9 @@ class AgentScenariosTest {
             server.kill9();
             assertThat(WorldGuard.isArmed(world)).as("the first level.dat").isTrue();
 
+            // "Preparing spawn area: n%" is only logged if that takes a while, "Prepared ..." always
             for (String moment : List.of("opens it through the Strata agent", "Preparing level",
-                    "Preparing spawn area|Preparing start region", "Done \\(")) {
+                    "Prepar(ing|ed) spawn area", "Done \\(")) {
                 server.start(true);
                 server.awaitLog(Pattern.compile(moment), START);
                 server.kill9();
