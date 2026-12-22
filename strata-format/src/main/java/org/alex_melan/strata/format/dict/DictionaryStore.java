@@ -271,7 +271,7 @@ public final class DictionaryStore implements DictionaryResolver {
         if (bundled == null || damaged != null && damaged.recordedHash() != null
                 && !damaged.recordedHash().equals(sha256(bundled.bytes()))) {
             if (damaged != null) {
-                throw damaged.why();
+                throw withAdvice(id, damaged);
             }
             return null;
         }
@@ -288,6 +288,25 @@ public final class DictionaryStore implements DictionaryResolver {
             reportStandIn(bundled.type(), dict, damaged);
         }
         return dict;
+    }
+
+    /** The damage of a dictionary that nothing here can replace, and what the owner of the world can do about it. */
+    private static StrataFormatException withAdvice(int id, Damaged damaged) {
+        String recorded = damaged.recordedHash();
+        boolean readable;
+        try {
+            parse(damaged.bytes(), id, damaged.file().toString());
+            readable = true;
+        } catch (StrataFormatException e) {
+            readable = false;
+        }
+        // Of a dictionary and a hash that do not match, either may be the damaged one.
+        String advice = readable && recorded != null && !recorded.equals(sha256(damaged.bytes()))
+                ? "; compare it with a backup of the world: if it differs, restore it from there; if the dictionary is"
+                        + " known to be good, its recorded SHA-256 is wrong: delete " + hashFile(damaged.file())
+                        + ", and a server with Strata writes it again"
+                : "; restore the file from a backup of the world";
+        return new StrataFormatException(damaged.why().getMessage() + advice, damaged.why());
     }
 
     /** The world's dictionary, if its content is the recorded one, or without a usable record the bundled one. */
