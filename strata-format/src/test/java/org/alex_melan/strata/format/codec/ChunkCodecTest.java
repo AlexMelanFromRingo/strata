@@ -368,6 +368,45 @@ class ChunkCodecTest {
         }
     }
 
+    /** A forged length must be refused before the array for it is allocated. */
+    @Test
+    void aFrameThatDoesNotNameItsSizeIsAnError() throws Exception {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        try (var out = new com.github.luben.zstd.ZstdOutputStream(bytes)) { // a stream cannot know its size up front
+            out.write(new byte[1000]);
+        }
+        byte[] body = bytes.toByteArray();
+        assertThat(com.github.luben.zstd.Zstd.getFrameContentSize(body)).isNegative();
+
+        for (int rawLength : new int[] {1000, Integer.MAX_VALUE}) {
+            EncodedChunk chunk = new EncodedChunk(CodecId.ZSTD, 0, rawLength, body);
+            assertThatThrownBy(() -> ChunkCodec.decode(chunk, NO_DICTIONARIES))
+                    .isInstanceOf(StrataFormatException.class)
+                    .hasMessageContaining("size");
+        }
+    }
+
+    @Test
+    void aFrameThatNamesMoreThanAChunkCanHoldIsAnError() {
+        // magic, descriptor (8-byte content size, single segment), content size 2^31 - 1, one empty last raw block
+        byte[] body = java.nio.ByteBuffer.allocate(16).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                .putInt(0xFD2FB528).put((byte) 0xE0).putLong(Integer.MAX_VALUE).put(new byte[] {1, 0, 0}).array();
+        assertThat(com.github.luben.zstd.Zstd.getFrameContentSize(body)).isEqualTo(Integer.MAX_VALUE);
+
+        EncodedChunk chunk = new EncodedChunk(CodecId.ZSTD, 0, Integer.MAX_VALUE, body);
+        assertThatThrownBy(() -> ChunkCodec.decode(chunk, NO_DICTIONARIES))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("500 MiB");
+    }
+
+    @Test
+    void whatCouldNotBeDecodedIsNotEncoded() {
+        ChunkCodec.requireEncodable(ChunkCodec.MAX_RAW_LENGTH);
+        assertThatThrownBy(() -> ChunkCodec.requireEncodable(ChunkCodec.MAX_RAW_LENGTH + 1))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("500 MiB");
+    }
+
     @Test
     void rawChunkClaimingADictionaryIsAnError() {
         EncodedChunk bad = new EncodedChunk(CodecId.RAW, 0x1234, 3, new byte[] {1, 2, 3});
