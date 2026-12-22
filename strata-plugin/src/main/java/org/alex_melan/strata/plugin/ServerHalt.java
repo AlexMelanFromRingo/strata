@@ -2,6 +2,7 @@ package org.alex_melan.strata.plugin;
 
 import java.util.logging.Handler;
 import java.util.logging.Logger;
+import org.apache.logging.log4j.LogManager;
 
 /**
  * Halts the JVM at once, while the server is still starting (ruling R15). The plugin passes {@link #now}; tests pass a
@@ -24,8 +25,26 @@ public interface ServerHalt {
      */
     void halt(String reason);
 
-    /** The real halt: logs, flushes what can be flushed, and halts the JVM with exit code 1. */
+    /**
+     * The real halt: logs, waits until the reason is written, and halts the JVM with exit code 1. A log that cannot be
+     * written (a console that nobody reads) holds that up for two seconds at most: until the halt, the rest of the
+     * server goes on.
+     */
     static void now(GuardLog log, String reason) {
+        try {
+            Thread report = new Thread(() -> report(log, reason), "Strata halt");
+            report.setDaemon(true);
+            report.start();
+            Thread.interrupted(); // also an interrupted thread waits
+            report.join(2_000);
+        } catch (Throwable t) {
+            // best effort: the halt must happen anyway
+        } finally {
+            Runtime.getRuntime().halt(1);
+        }
+    }
+
+    private static void report(GuardLog log, String reason) {
         log.severe(reason);
         for (Handler handler : Logger.getLogger("").getHandlers()) {
             try {
@@ -34,13 +53,15 @@ public interface ServerHalt {
                 // best effort
             }
         }
+        try {
+            // Paper's logs go through log4j, and a thread of an asynchronous appender writes them: stopping the context
+            // waits for it. It has to be named by the class loader of the server: LogManager.shutdown() looks for one
+            // of its caller's loader, which is the plugin's, finds none and does nothing.
+            LogManager.shutdown(LogManager.getContext(LogManager.class.getClassLoader(), false));
+        } catch (Throwable t) {
+            // best effort
+        }
         System.out.flush();
         System.err.flush();
-        try {
-            org.apache.logging.log4j.LogManager.shutdown(); // Paper's logs go through log4j: drain its appenders
-        } catch (Throwable t) {
-            // best effort: the halt must happen anyway
-        }
-        Runtime.getRuntime().halt(1);
     }
 }
