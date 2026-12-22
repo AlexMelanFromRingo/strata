@@ -29,6 +29,7 @@ import java.util.function.Consumer;
 import java.util.function.Predicate;
 import org.alex_melan.strata.format.AtomicMove;
 import org.alex_melan.strata.format.FolderSync;
+import org.alex_melan.strata.format.Links;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.nbt.CompoundTag;
 import org.alex_melan.strata.format.nbt.NbtIo;
@@ -410,7 +411,7 @@ public final class WorldGuard {
         } catch (NoSuchFileException gone) {
             return false;
         } catch (IOException e) {
-            if (!(e instanceof AccessDeniedException) && Files.isSymbolicLink(file)) {
+            if (!(e instanceof AccessDeniedException) && Links.isLink(file)) {
                 return false; // a link to itself
             }
             throw e;

@@ -20,6 +20,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
+import org.alex_melan.strata.format.Links;
 import org.alex_melan.strata.format.guard.WorldGuard;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -332,7 +333,7 @@ final class GuardKeeper implements Listener {
             return scan.holdsStrataData(folder) ? StrataData.FOUND : StrataData.NONE;
         } catch (IOException | RuntimeException e) {
             if (e instanceof java.nio.file.NoSuchFileException && Files.notExists(folder)
-                    && !Files.isSymbolicLink(folder)) {
+                    && !Links.isLink(folder)) {
                 return StrataData.NONE; // the folder itself is missing (a world that is being created)
             }
             log.warning(cannotScan(folder, e));

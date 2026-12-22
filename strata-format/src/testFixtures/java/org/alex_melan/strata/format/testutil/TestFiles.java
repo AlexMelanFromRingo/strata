@@ -1,5 +1,6 @@
 package org.alex_melan.strata.format.testutil;
 
+import java.io.File;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.AccessDeniedException;
@@ -48,12 +49,31 @@ public final class TestFiles {
         }
     }
 
-    /** Creates a symbolic link; skips the test if this user may not (Windows, without the developer mode). */
+    /**
+     * Creates a symbolic link to a folder. Windows allows that to administrators and in the developer mode only; anyone
+     * may create a junction, which leads to a folder in the same way. Skips the test where neither is possible.
+     */
     public static Path link(Path link, Path target) {
         try {
             return Files.createSymbolicLink(link, target);
         } catch (UnsupportedOperationException | IOException e) {
+            if (File.separatorChar == '\\' && junction(link, target)) {
+                return link;
+            }
             return Assumptions.abort("symbolic links are not available here: " + e);
+        }
+    }
+
+    private static boolean junction(Path link, Path target) {
+        try {
+            Process mklink = new ProcessBuilder("cmd.exe", "/c", "mklink", "/J", link.toString(), target.toString())
+                    .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+            return mklink.waitFor() == 0;
+        } catch (IOException e) {
+            return false;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
         }
     }
 

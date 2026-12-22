@@ -17,6 +17,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.stream.Stream;
+import org.alex_melan.strata.format.Links;
 import org.jspecify.annotations.Nullable;
 
 /** Small file operations the commands share. */
@@ -88,7 +89,7 @@ final class Disk {
 
     /** Deletes a file, or a folder with everything in it (links are not followed), if it exists. */
     static void deleteTree(Path path) throws IOException {
-        if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+        if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) || Links.isLink(path)) {
             Files.deleteIfExists(path);
             return;
         }
@@ -125,7 +126,7 @@ final class Disk {
         } catch (NoSuchFileException gone) {
             return null;
         } catch (IOException e) {
-            if (!(e instanceof AccessDeniedException) && Files.isSymbolicLink(path)) {
+            if (!(e instanceof AccessDeniedException) && Links.isLink(path)) {
                 return null;
             }
             throw e;

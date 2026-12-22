@@ -183,6 +183,7 @@ class WorldScannerTest {
         assertThat(export.exit()).as(export.all()).isZero();
         assertThat(TestWorlds.files(w, ".strata")).isEmpty();
         assertThat(WorldGuard.isArmed(w)).isFalse();
+        Files.delete(region); // the link: a junction would be read as a second folder here
         assertThat(TestWorlds.allRawChunks(w)).isEqualTo(recorded);
     }
 

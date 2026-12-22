@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.SortedSet;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
+import org.alex_melan.strata.format.Links;
 import org.alex_melan.strata.format.guard.WorldGuard;
 
 /**
@@ -69,11 +70,12 @@ final class DimensionFolders {
         find(folder.resolve("dimensions"));
     }
 
-    /** Fails if {@code path} is a symbolic link that leads nowhere. */
+    /** Fails if {@code path} is a link (a symbolic one, or a junction of Windows) that leads nowhere. */
     static void requireReachable(Path path) throws IOException {
-        if (Files.isSymbolicLink(path) && Files.notExists(path)) {
-            throw new FileSystemException(path.toString(), null, "this symbolic link leads nowhere ("
-                    + Files.readSymbolicLink(path) + " does not exist; a disk that is not mounted?)");
+        if (Links.isBroken(path)) {
+            String target = Files.isSymbolicLink(path) ? Files.readSymbolicLink(path).toString() : "its target";
+            throw new FileSystemException(path.toString(), null, "this link leads nowhere (" + target
+                    + " does not exist; a disk that is not mounted?)");
         }
     }
 
