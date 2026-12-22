@@ -370,9 +370,11 @@ public final class WorldGuard {
 
     /**
      * The most memory a {@code level.dat} may need. Real ones need less than a megabyte; without a limit, a few forged
-     * kilobytes of gzip would exhaust the memory of the server that is about to start.
+     * kilobytes of gzip would exhaust the memory of the server that is about to start. Whatever a server reads must
+     * pass: Minecraft's own limit for this file is 100 MiB, and {@link NbtIo} counts up to two and a half times as much
+     * for the same data (32 bytes for a byte tag in a list, where Minecraft counts 13).
      */
-    private static final long MAX_LEVEL_DAT_BYTES = 64L * 1024 * 1024;
+    private static final long MAX_LEVEL_DAT_BYTES = 256L * 1024 * 1024;
 
     private static CompoundTag readLevelFile(Path file) throws IOException {
         return NbtIo.readGzip(file, MAX_LEVEL_DAT_BYTES);

@@ -3,6 +3,7 @@ package org.alex_melan.strata.format.guard;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
@@ -13,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.stream.Stream;
+import java.util.zip.GZIPOutputStream;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.nbt.ArrayTags.IntArrayTag;
 import org.alex_melan.strata.format.nbt.ArrayTags.LongArrayTag;
@@ -611,15 +613,35 @@ class WorldGuardTest {
 
     @Test
     void aLevelDatThatWouldFillTheMemoryIsRefused(@TempDir Path w) throws IOException {
-        CompoundTag root = levelDat("main");
-        root.put("bomb", new LongArrayTag(new long[9 * 1024 * 1024])); // 72 MiB of zeros, about 70 KiB as gzip
-        NbtIo.writeGzipAtomic(w.resolve("level.dat"), root);
+        try (DataOutputStream out = new DataOutputStream(
+                new GZIPOutputStream(Files.newOutputStream(w.resolve("level.dat"))))) {
+            out.writeByte(10); // the root compound, without a name
+            out.writeUTF("");
+            for (String name : List.of("a", "b", "c", "d")) {
+                out.writeByte(12); // 72 MiB of zeros as a long array, about 70 KiB as gzip
+                out.writeUTF(name);
+                out.writeInt(9 * 1024 * 1024);
+                for (int i = 0; i < 72 * 1024 && !name.equals("d"); i++) {
+                    out.write(new byte[1024]);
+                }
+            }
+        }
 
         assertThatThrownBy(() -> WorldGuard.isArmed(w))
                 .isInstanceOf(StrataFormatException.class)
                 .hasMessageContaining("level.dat")
                 .hasMessageContaining("size budget");
         assertThatThrownBy(() -> WorldGuard.arm(w)).isInstanceOf(StrataFormatException.class);
+    }
+
+    /** A server reads up to 100 MiB, counted in its own way: a world that it opens must not be refused for its size. */
+    @Test
+    void aLevelDatThatAServerReadsIsNotTooBig(@TempDir Path w) throws IOException {
+        CompoundTag root = levelDat("main");
+        root.put("plugins", new LongArrayTag(new long[(100 * 1024 * 1024 - 8192) / Long.BYTES]));
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), root);
+
+        assertThat(WorldGuard.isArmed(w)).isFalse();
     }
 
     @Test
