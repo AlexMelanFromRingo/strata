@@ -13,18 +13,21 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.EnumMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import org.alex_melan.strata.cli.WorldScanner.StorageDir;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
 import org.alex_melan.strata.format.codec.ZstdDictionary;
 import org.alex_melan.strata.format.dict.DictionaryStore;
 
-/** What one command run knows about its world: where it is, its storage folders, its dictionaries, where to print. */
+/**
+ * What one command run knows about its world: where it is, its storage folders, its dictionaries, where to print.
+ * Several threads may read regions with it at a time.
+ */
 final class WorldContext {
 
     private final Path root;
@@ -35,7 +38,7 @@ final class WorldContext {
     /** The default dictionary of each storage type, resolved once per run: {@code defaultFor} re-reads its files. */
     private final Map<StorageType, Object> defaults = new EnumMap<>(StorageType.class);
     /** The {@code .mca} files whose header turned out to be damaged while their chunks were read (R24). */
-    private final Set<Path> damagedHeaders = new HashSet<>();
+    private final Set<Path> damagedHeaders = ConcurrentHashMap.newKeySet();
 
     private final ExternalFiles externalFiles = new ExternalFiles();
 

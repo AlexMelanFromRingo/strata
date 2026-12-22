@@ -5,7 +5,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-/** Prints data errors as they are found and counts them; a command exits with 1 if there was any. */
+/** Prints data errors as they are found and counts them; a command exits with 1 if there was any. Thread-safe. */
 final class Reporter {
 
     /** More problems than this in one region are summarized: one rotten file must not bury the rest of the output. */
@@ -19,13 +19,13 @@ final class Reporter {
         this.err = err;
     }
 
-    void error(String message) {
+    synchronized void error(String message) {
         errors++;
         err.println("error: " + message);
     }
 
     /** The problems of one region, each already a full line ({@code <file> chunk (x,z): <reason>}). */
-    void errors(List<String> lines) {
+    synchronized void errors(List<String> lines) {
         for (int i = 0; i < Math.min(lines.size(), MAX_LINES_PER_REGION); i++) {
             error(lines.get(i));
         }
@@ -35,27 +35,27 @@ final class Reporter {
         }
     }
 
-    void warning(String message) {
+    synchronized void warning(String message) {
         err.println("warning: " + message);
     }
 
     /** A warning that several passes over the same file would repeat. */
-    void warningOnce(String message) {
+    synchronized void warningOnce(String message) {
         if (warned.add(message)) {
             warning(message);
         }
     }
 
     /** A closing line of a failed run; it is not an error of its own. */
-    void failure(String message) {
+    synchronized void failure(String message) {
         err.println("FAILED: " + message);
     }
 
-    boolean hasErrors() {
+    synchronized boolean hasErrors() {
         return errors > 0;
     }
 
-    int errorCount() {
+    synchronized int errorCount() {
         return errors;
     }
 }

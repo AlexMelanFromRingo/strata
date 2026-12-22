@@ -27,7 +27,7 @@ final class ExternalFiles {
     private int listings;
 
     /** The {@code .mcc} files of the region whose {@code .mca} is (or would be) {@code mca}, sorted. */
-    List<Path> of(Path mca) throws IOException {
+    synchronized List<Path> of(Path mca) throws IOException {
         RegionCoords region = RegionFileNames.parse(String.valueOf(mca.getFileName()), "mca").orElseThrow();
         Path folder = mca.toAbsolutePath().getParent();
         Map<RegionCoords, List<Path>> byRegion = folders.get(folder);
@@ -39,7 +39,7 @@ final class ExternalFiles {
     }
 
     /** How often a folder was listed so far. */
-    int listings() {
+    synchronized int listings() {
         return listings;
     }
 

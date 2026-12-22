@@ -15,7 +15,7 @@ import picocli.CommandLine.ParameterException;
         description = "Stores the chunks in the .strata files of a world much more densely (the server must be"
                 + " stopped).",
         footer = {"",
-                "Such chunks take about a third of the space, and a millisecond or two more to load. Every chunk is"
+                "Such chunks take a quarter to a third of the space, and a millisecond or two more to load. Every chunk is"
                         + " decoded again and compared before it replaces the old one. The command can be interrupted"
                         + " and run again. Regions that are still .mca files are not touched: see convert --dense."})
 final class RecompressCommand extends WorldCommand {

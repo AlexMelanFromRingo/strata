@@ -2,10 +2,16 @@ package org.alex_melan.strata.cli;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.alex_melan.strata.cli.WorldScanner.RegionFiles;
 import org.alex_melan.strata.cli.WorldScanner.StorageDir;
 import picocli.CommandLine.Command;
+import picocli.CommandLine.Option;
 
 /**
  * {@code strata verify <world>}: reads every chunk of every region that has a {@code .strata} file (all storage
@@ -23,24 +29,55 @@ import picocli.CommandLine.Command;
                 + " the .mca, if any).")
 final class VerifyCommand extends ReadCommand {
 
+    @Option(names = "--threads", paramLabel = "<n>",
+            description = "How many regions to read at a time (default: the number of processors).")
+    int threads = Runtime.getRuntime().availableProcessors();
+
     private int regions;
     private int chunks;
     private int notConverted;
     private int bad;
 
+    /** A region whose chunks are being read. */
+    private record Job(Path strata, Future<Checked> result) {}
+
+    @Override
+    void checkArguments() {
+        RecompressCommand.requireThreads(this, threads);
+    }
+
     @Override
     void run(WorldContext ctx) {
-        for (StorageDir storage : ctx.storageDirs()) {
-            List<RegionFiles> files;
-            try {
-                files = WorldScanner.regions(storage);
-            } catch (IOException e) {
-                ctx.reporter().error(ctx.label(storage.dir()) + ": cannot list the folder: " + Text.message(e));
-                continue;
+        ExecutorService pool = Executors.newFixedThreadPool(threads, task -> {
+            Thread thread = new Thread(task, "strata-verify");
+            thread.setDaemon(true);
+            return thread;
+        });
+        try {
+            List<Job> jobs = new ArrayList<>();
+            for (StorageDir storage : ctx.storageDirs()) {
+                List<RegionFiles> files;
+                try {
+                    files = WorldScanner.regions(storage);
+                } catch (IOException e) {
+                    ctx.reporter().error(ctx.label(storage.dir()) + ": cannot list the folder: " + Text.message(e));
+                    continue;
+                }
+                for (RegionFiles region : files) {
+                    Path strata = region.strata();
+                    if (strata == null) {
+                        notConverted++;
+                    } else {
+                        jobs.add(new Job(strata,
+                                pool.submit(() -> ctx.startingOver(() -> check(ctx, region, strata)))));
+                    }
+                }
             }
-            for (RegionFiles region : files) {
-                verifyRegion(ctx, region);
+            for (Job job : jobs) {
+                report(ctx, job); // in the order of the regions
             }
+        } finally {
+            pool.shutdownNow();
         }
         if (bad > 0) {
             ctx.reporter().failure(bad + " of " + (regions + bad) + " regions have problems");
@@ -61,14 +98,9 @@ final class VerifyCommand extends ReadCommand {
         }
     }
 
-    private void verifyRegion(WorldContext ctx, RegionFiles region) {
-        Path strata = region.strata();
-        if (strata == null) {
-            notConverted++;
-            return;
-        }
+    private void report(WorldContext ctx, Job job) {
         try {
-            Checked checked = ctx.startingOver(() -> check(ctx, region, strata));
+            Checked checked = job.result().get();
             MergedRegion.Validation validation = checked.validation();
             for (String note : validation.notes()) {
                 ctx.reporter().warning(note + " (the .strata covers this chunk, so a server never reads it, but convert"
@@ -82,12 +114,15 @@ final class VerifyCommand extends ReadCommand {
                 bad++;
                 ctx.reporter().errors(validation.errors());
             }
-        } catch (RegionFailure f) {
+        } catch (ExecutionException e) {
             bad++;
-            ctx.reporter().errors(f.lines());
-        } catch (IOException | RuntimeException e) {
-            bad++;
-            ctx.reporter().error(ctx.label(strata) + ": " + Text.message(e));
+            if (e.getCause() instanceof RegionFailure f) {
+                ctx.reporter().errors(f.lines());
+            } else {
+                ctx.reporter().error(ctx.label(job.strata()) + ": " + Text.message(e.getCause()));
+            }
+        } catch (InterruptedException e) {
+            throw new IllegalStateException("interrupted", e);
         }
     }
 }
