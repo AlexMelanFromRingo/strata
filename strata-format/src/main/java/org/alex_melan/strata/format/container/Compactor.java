@@ -25,14 +25,21 @@ import org.alex_melan.strata.format.container.RegionContainer.ChannelFactory;
  * Writes the compacted copy of a region file for {@link RegionContainer#compact}: the given records, each checked
  * against the index on the way, then a checkpoint of them and a header pointing to it, all forced to disk. It reads
  * the region file and writes only the copy; replacing the region file with it is the caller's step.
+ *
+ * <p>The copy is a new file with a new nonce (ruling R33): every record's checksums are verified with the old nonce
+ * and computed anew with the new one while it is copied, so no block of the old file can ever pass for a record of
+ * the new one (after a crash, the disk may show freed blocks of the old file inside the new one).
  */
 final class Compactor {
 
-    /** A record to copy: the latest record of slot {@code index}, as the index describes it. */
+    /** A record to copy: the latest record of slot {@code index}, as the index describes it (old nonce). */
     record Source(int index, ChunkEntry entry, int bodyCrc) {}
 
-    /** The finished copy: its checkpoint's table (decoded as opening the copy would decode it), position and size. */
-    record Copy(CheckpointCodec.Table table, long checkpointOffset, long checkpointBytes) {}
+    /**
+     * The finished copy: its checkpoint's table (decoded as opening the copy would decode it), position and size, and
+     * the copy's nonce.
+     */
+    record Copy(CheckpointCodec.Table table, long checkpointOffset, long checkpointBytes, long nonce) {}
 
     /** A record to copy is damaged, or is not the record the index describes. The copy has been deleted. */
     static final class DamagedRecord extends IOException {
@@ -66,35 +73,35 @@ final class Compactor {
      *
      * @throws DamagedRecord if a source record fails its checks
      */
-    static Copy write(ChannelFactory channels, Path tmp, FileChannel src, int regionX, int regionZ,
+    static Copy write(ChannelFactory channels, Path tmp, FileChannel src, long srcNonce, int regionX, int regionZ,
             List<Source> sources) throws IOException {
         Files.deleteIfExists(tmp);
         FileChannel out = null;
+        long nonce = newNonce(srcNonce);
         try {
             out = channels.open(tmp, CREATE_NEW, READ, WRITE);
-            writeFully(out, RecordCodec.encodeFileHeader(regionX, regionZ, 0), 0);
+            writeFully(out, RecordCodec.encodeFileHeader(regionX, regionZ, 0, nonce), 0);
             ChunkEntry[] entries = new ChunkEntry[CHUNKS];
             int[] bodyCrcs = new int[CHUNKS];
             byte[] buffer = new byte[RecordIo.BUFFER_BYTES];
             long pos = FILE_HEADER_BYTES;
             for (Source s : sources) {
-                copyRecord(src, out, s, pos, buffer);
+                bodyCrcs[s.index()] = copyRecord(src, srcNonce, out, nonce, s, pos, buffer);
                 ChunkEntry e = s.entry();
                 entries[s.index()] = new ChunkEntry(s.index(), e.tombstone(), e.codec(), e.dictId(), e.rawLength(),
                         pos, e.bodyLength(), e.timestamp(), false);
-                bodyCrcs[s.index()] = s.bodyCrc();
                 pos += RECORD_HEADER_BYTES + e.bodyLength();
             }
             byte[] body = CheckpointCodec.encode(entries, bodyCrcs, 0);
-            byte[] header = CheckpointCodec.recordHeader(body);
+            byte[] header = CheckpointCodec.recordHeader(body, nonce);
             writeFully(out, header, pos);
             writeFully(out, body, pos + RECORD_HEADER_BYTES);
-            writeFully(out, RecordCodec.encodeFileHeader(regionX, regionZ, pos), 0);
-            CheckpointCodec.Table table = CheckpointCodec.decode(
-                    Objects.requireNonNull(RecordCodec.decodeRecordHeader(header), "own header is valid"), body, pos);
+            writeFully(out, RecordCodec.encodeFileHeader(regionX, regionZ, pos, nonce), 0);
+            CheckpointCodec.Table table = CheckpointCodec.decode(Objects.requireNonNull(
+                    RecordCodec.decodeRecordHeader(header, nonce), "own header is valid"), body, pos);
             out.force(true);
             out.close();
-            return new Copy(table, pos, header.length + body.length);
+            return new Copy(table, pos, header.length + body.length, nonce);
         } catch (Throwable t) {
             RecordIo.closeQuietly(out, t);
             RecordIo.deleteQuietly(tmp, t);
@@ -102,26 +109,44 @@ final class Compactor {
         }
     }
 
-    /** Copies one record from {@code src} to {@code dst} in {@code out}, checking it against the index on the way. */
-    private static void copyRecord(FileChannel src, FileChannel out, Source s, long dst, byte[] buffer)
-            throws IOException {
+    /** A nonce for the copy: new, and never the old file's. */
+    private static long newNonce(long old) {
+        long nonce;
+        do {
+            nonce = RecordCodec.newNonce();
+        } while (nonce == old);
+        return nonce;
+    }
+
+    /**
+     * Copies one record from {@code src} (nonce {@code srcNonce}) to {@code dst} in {@code out} (nonce {@code nonce}),
+     * checking it against the index on the way: its checksums are verified with the old nonce and computed with the
+     * new one; the header is written after the body.
+     *
+     * @return the record's body checksum in the copy
+     */
+    private static int copyRecord(FileChannel src, long srcNonce, FileChannel out, long nonce, Source s, long dst,
+            byte[] buffer) throws IOException {
         ChunkEntry e = s.entry();
         byte[] header = new byte[RECORD_HEADER_BYTES];
-        CRC32C crc = new CRC32C();
+        CRC32C oldCrc = RecordCodec.crcFor(srcNonce);
+        CRC32C newCrc = RecordCodec.crcFor(nonce);
+        RecordCodec.RecordHeader h;
         try {
             readFully(src, header, e.offset());
-            String damage = RecordIo.headerMismatch(s.index(), e, s.bodyCrc(), header);
+            String damage = RecordIo.headerMismatch(s.index(), e, s.bodyCrc(), header, srcNonce);
             if (damage != null) {
                 throw new DamagedRecord(s.index(), damage);
             }
-            writeFully(out, header, dst);
+            h = Objects.requireNonNull(RecordCodec.decodeRecordHeader(header, srcNonce), "checked above");
             long from = e.offset() + RECORD_HEADER_BYTES;
             long to = dst + RECORD_HEADER_BYTES;
             long remaining = e.bodyLength();
             while (remaining > 0) {
                 int n = (int) Math.min(buffer.length, remaining);
                 readFully(src, ByteBuffer.wrap(buffer, 0, n), from);
-                crc.update(buffer, 0, n);
+                oldCrc.update(buffer, 0, n);
+                newCrc.update(buffer, 0, n);
                 writeFully(out, ByteBuffer.wrap(buffer, 0, n), to);
                 from += n;
                 to += n;
@@ -130,8 +155,12 @@ final class Compactor {
         } catch (EOFException x) {
             throw new DamagedRecord(s.index(), "the record extends past the end of the file");
         }
-        if ((int) crc.getValue() != s.bodyCrc()) {
+        if ((int) oldCrc.getValue() != s.bodyCrc()) {
             throw new DamagedRecord(s.index(), "body checksum mismatch");
         }
+        int bodyCrc = (int) newCrc.getValue();
+        writeFully(out, RecordCodec.encodeRecordHeader(nonce, h.type(), h.codec(), h.index(), h.dictId(),
+                h.timestamp(), h.rawLength(), h.bodyLength(), bodyCrc), dst);
+        return bodyCrc;
     }
 }

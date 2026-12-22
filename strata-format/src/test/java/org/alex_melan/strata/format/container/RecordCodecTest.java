@@ -14,9 +14,19 @@ import org.junit.jupiter.api.Test;
 class RecordCodecTest {
 
     private static final byte[] BODY = {1, 2, 3, 4, 5, 6, 7};
+    private static final long NONCE = 0x0123_4567_89AB_CDEFL;
 
     private static byte[] header() {
-        return RecordCodec.encodeRecordHeader(RecordType.CHUNK, 1, 999, 0xCAFEBABE, 1_700_000_000, 4096, BODY);
+        return RecordCodec.encodeRecordHeader(NONCE, RecordType.CHUNK, 1, 999, 0xCAFEBABE, 1_700_000_000, 4096,
+                BODY);
+    }
+
+    /** CRC32C seeded with the file nonce (8 bytes, big-endian), then {@code bytes[off, off + len)}. */
+    private static int seeded(long nonce, byte[] bytes, int off, int len) {
+        CRC32C crc = new CRC32C();
+        crc.update(ByteBuffer.allocate(8).putLong(0, nonce).array());
+        crc.update(bytes, off, len);
+        return (int) crc.getValue();
     }
 
     @Test
@@ -33,13 +43,13 @@ class RecordCodecTest {
         assertThat(in.getInt(12)).isEqualTo(1_700_000_000);
         assertThat(in.getInt(16)).isEqualTo(4096);
         assertThat(in.getInt(20)).isEqualTo(BODY.length);
-        assertThat(in.getInt(24)).isEqualTo(crc32c(header, 0, 24));
-        assertThat(in.getInt(28)).isEqualTo(crc32c(BODY, 0, BODY.length));
+        assertThat(in.getInt(24)).isEqualTo(seeded(NONCE, header, 0, 24)); // R33: both checksums bind the file
+        assertThat(in.getInt(28)).isEqualTo(seeded(NONCE, BODY, 0, BODY.length));
     }
 
     @Test
     void decodeReturnsTheFields() {
-        RecordHeader h = RecordCodec.decodeRecordHeader(header());
+        RecordHeader h = RecordCodec.decodeRecordHeader(header(), NONCE);
 
         assertThat(h).isNotNull();
         assertThat(h.type()).isEqualTo(RecordType.CHUNK);
@@ -50,7 +60,27 @@ class RecordCodecTest {
         assertThat(h.rawLength()).isEqualTo(4096);
         assertThat(h.bodyLength()).isEqualTo(BODY.length);
         assertThat(h.recordBytes()).isEqualTo(32 + BODY.length);
-        assertThat(h.bodyCrc()).isEqualTo(crc32c(BODY, 0, BODY.length));
+        assertThat(h.bodyCrc()).isEqualTo(seeded(NONCE, BODY, 0, BODY.length));
+        assertThat(h.bodyCrc()).isEqualTo(RecordCodec.bodyCrc(NONCE, BODY, 0, BODY.length));
+    }
+
+    @Test
+    void aRecordHeaderOnlyDecodesWithTheNonceOfItsFile() {
+        assertThat(RecordCodec.decodeRecordHeader(header(), NONCE + 1)).isNull();
+        assertThat(RecordCodec.decodeRecordHeader(header(), 0)).isNull();
+        assertThat(RecordCodec.bodyCrc(NONCE + 1, BODY, 0, BODY.length))
+                .isNotEqualTo(RecordCodec.bodyCrc(NONCE, BODY, 0, BODY.length));
+    }
+
+    @Test
+    void newNoncesAreRandomAndNeverZero() {
+        java.util.Set<Long> seen = new java.util.HashSet<>();
+        for (int i = 0; i < 10_000; i++) {
+            long nonce = RecordCodec.newNonce();
+            assertThat(nonce).isNotZero();
+            seen.add(nonce);
+        }
+        assertThat(seen).hasSize(10_000);
     }
 
     @Test
@@ -59,7 +89,7 @@ class RecordCodecTest {
             for (int bit = 0; bit < 8; bit++) {
                 byte[] header = header();
                 header[i] ^= (byte) (1 << bit);
-                assertThat(RecordCodec.decodeRecordHeader(header)).as("byte %d bit %d", i, bit).isNull();
+                assertThat(RecordCodec.decodeRecordHeader(header, NONCE)).as("byte %d bit %d", i, bit).isNull();
             }
         }
     }
@@ -69,32 +99,52 @@ class RecordCodecTest {
         byte[] header = header();
         header[29] ^= 0x10;
 
-        RecordHeader h = RecordCodec.decodeRecordHeader(header);
+        RecordHeader h = RecordCodec.decodeRecordHeader(header, NONCE);
 
         assertThat(h).isNotNull();
-        assertThat(h.bodyCrc()).isNotEqualTo(crc32c(BODY, 0, BODY.length));
+        assertThat(h.bodyCrc()).isNotEqualTo(seeded(NONCE, BODY, 0, BODY.length));
     }
 
     @Test
     void checkpointRecordsUseTheReservedIndex() {
         byte[] checkpoint = RecordCodec.encodeRecordHeader(
-                RecordType.CHECKPOINT, 0, RecordCodec.CHECKPOINT_INDEX, 0, 0, 0, new byte[0]);
+                NONCE, RecordType.CHECKPOINT, 0, RecordCodec.CHECKPOINT_INDEX, 0, 0, 0, new byte[0]);
 
-        assertThat(RecordCodec.decodeRecordHeader(checkpoint)).isNotNull();
+        assertThat(RecordCodec.decodeRecordHeader(checkpoint, NONCE)).isNotNull();
     }
 
     @Test
     void fileHeaderRoundTrips() throws StrataFormatException {
-        FileHeader h = RecordCodec.decodeFileHeader(RecordCodec.encodeFileHeader(-7, 12, 123_456_789_012L));
+        FileHeader h = RecordCodec.decodeFileHeader(RecordCodec.encodeFileHeader(-7, 12, 123_456_789_012L, NONCE));
 
-        assertThat(h).isEqualTo(new FileHeader(-7, 12, 123_456_789_012L));
+        assertThat(h).isEqualTo(new FileHeader(-7, 12, 123_456_789_012L, NONCE));
+    }
+
+    @Test
+    void theNonceSitsInTheFileHeaderAndIsCoveredByItsChecksum() throws StrataFormatException {
+        byte[] header = RecordCodec.encodeFileHeader(1, 2, 0, NONCE);
+
+        assertThat(ByteBuffer.wrap(header).getLong(28)).isEqualTo(NONCE);
+        assertThat(RecordCodec.fileNonce(header)).isEqualTo(NONCE);
+        for (int i = 28; i < 36; i++) {
+            byte[] damaged = header.clone();
+            damaged[i] ^= 0x01;
+            assertThat(RecordCodec.decodeFileHeader(damaged)).as("byte %d", i).isNull();
+        }
+    }
+
+    @Test
+    void aHeaderWithoutANonceIsAPreReleaseFile() {
+        assertThatThrownBy(() -> RecordCodec.decodeFileHeader(withValidCrc(h -> h.putLong(28, 0))))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("pre-release");
     }
 
     @Test
     void fileHeaderChecksumIsCheckedBeforeAnyField() throws StrataFormatException {
-        byte[] newer = RecordCodec.encodeFileHeader(1, 2, 0);
+        byte[] newer = RecordCodec.encodeFileHeader(1, 2, 0, NONCE);
         newer[9] = 2; // version 1 -> 2 by damage: the checksum no longer matches
-        byte[] badMagic = RecordCodec.encodeFileHeader(1, 2, 0);
+        byte[] badMagic = RecordCodec.encodeFileHeader(1, 2, 0, NONCE);
         badMagic[0] = 'X';
 
         assertThat(RecordCodec.decodeFileHeader(newer)).isNull();
@@ -118,7 +168,7 @@ class RecordCodecTest {
     }
 
     private static byte[] withValidCrc(java.util.function.Consumer<ByteBuffer> patch) {
-        ByteBuffer header = ByteBuffer.wrap(RecordCodec.encodeFileHeader(0, 0, 0));
+        ByteBuffer header = ByteBuffer.wrap(RecordCodec.encodeFileHeader(0, 0, 0, NONCE));
         patch.accept(header);
         header.putInt(60, crc32c(header.array(), 0, 60));
         return header.array();

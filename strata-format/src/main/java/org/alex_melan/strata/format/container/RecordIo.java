@@ -51,18 +51,23 @@ final class RecordIo {
         }
     }
 
-    /** The header at {@code pos} if all of it is in the file and it is valid, else null. Fills {@code dst}. */
-    static @Nullable RecordHeader readValidHeader(FileChannel ch, long pos, long size, byte[] dst) throws IOException {
+    /**
+     * The header at {@code pos} if all of it is in the file and it is valid in the file with this nonce, else null.
+     * Fills {@code dst}.
+     */
+    static @Nullable RecordHeader readValidHeader(FileChannel ch, long pos, long size, byte[] dst, long nonce)
+            throws IOException {
         if (size - pos < RECORD_HEADER_BYTES) {
             return null;
         }
         readFully(ch, dst, pos);
-        return RecordCodec.decodeRecordHeader(dst);
+        return RecordCodec.decodeRecordHeader(dst, nonce);
     }
 
     /** Streams the body of the record at {@code pos}, which must lie in the file, through {@code bodyCrc}. */
-    static boolean bodyMatches(FileChannel ch, long pos, RecordHeader h, byte[] buffer) throws IOException {
-        CRC32C crc = new CRC32C();
+    static boolean bodyMatches(FileChannel ch, long pos, RecordHeader h, byte[] buffer, long nonce)
+            throws IOException {
+        CRC32C crc = RecordCodec.crcFor(nonce);
         long bodyPos = pos + RECORD_HEADER_BYTES;
         long remaining = h.bodyLength();
         while (remaining > 0) {
@@ -79,8 +84,8 @@ final class RecordIo {
      * Why {@code header}, read where the index places the latest record of slot {@code index}, is not that record
      * (described by {@code e} and the {@code bodyCrc} its header carries), or null if it is. Not for corrupted entries.
      */
-    static @Nullable String headerMismatch(int index, ChunkEntry e, int bodyCrc, byte[] header) {
-        RecordHeader h = RecordCodec.decodeRecordHeader(header);
+    static @Nullable String headerMismatch(int index, ChunkEntry e, int bodyCrc, byte[] header, long nonce) {
+        RecordHeader h = RecordCodec.decodeRecordHeader(header, nonce);
         if (h == null) {
             return "header checksum mismatch";
         }
@@ -101,8 +106,12 @@ final class RecordIo {
         return same ? null : "the record on disk is not the one the region's index points to";
     }
 
-    /** Offset of the first intact record starting at or after {@code from}, or -1. Slow; only for a damaged tail. */
-    static long findIntactRecord(FileChannel ch, long from, long size, byte[] buffer) throws IOException {
+    /**
+     * Offset of the first record starting at or after {@code from} that is intact in the file with this nonce, or -1.
+     * Slow; only for damage. A record image of another file never counts: its checksums are seeded with another nonce.
+     */
+    static long findIntactRecord(FileChannel ch, long from, long size, byte[] buffer, long nonce)
+            throws IOException {
         byte[] window = new byte[BUFFER_BYTES];
         byte[] header = new byte[RECORD_HEADER_BYTES];
         byte m0 = (byte) (RecordCodec.RECORD_MAGIC >>> 24);
@@ -115,8 +124,9 @@ final class RecordIo {
                     continue;
                 }
                 long candidate = base + i;
-                RecordHeader h = readValidHeader(ch, candidate, size, header);
-                if (h != null && candidate + h.recordBytes() <= size && bodyMatches(ch, candidate, h, buffer)) {
+                RecordHeader h = readValidHeader(ch, candidate, size, header, nonce);
+                if (h != null && candidate + h.recordBytes() <= size
+                        && bodyMatches(ch, candidate, h, buffer, nonce)) {
                     return candidate;
                 }
             }

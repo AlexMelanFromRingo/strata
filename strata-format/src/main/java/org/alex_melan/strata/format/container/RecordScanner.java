@@ -37,6 +37,15 @@ final class RecordScanner {
          * no slot from now on.
          */
         void skipped(long offset, long bytes);
+
+        /** Whether an intact chunk or tombstone record is older than the version its slot has at this point. */
+        boolean stale(RecordHeader h);
+
+        /**
+         * An intact record in the crash zone, found after the scan resynchronised, that is older than its slot's
+         * version (ruling R33): it is not applied. It belongs to no slot from now on.
+         */
+        void skippedStale(RecordHeader h, long offset);
     }
 
     /**
@@ -59,30 +68,33 @@ final class RecordScanner {
      * @param crashFrom damage that starts at or after this offset is crash damage (ruling R23): records written after
      *     the checkpoint the file header points to, which a crash may have left with holes; damage before it is bit
      *     rot (rules (a) and (c) of R6)
+     * @param nonce the file's nonce: records are intact only with it
      * @param file for messages only
      * @throws StrataFormatException under rule (a) before {@code crashFrom}, when an untrusted header is followed by
      *     an intact record
      */
-    static Result scan(Path file, FileChannel ch, long start, long size, long crashFrom, Visitor visitor)
+    static Result scan(Path file, FileChannel ch, long start, long size, long crashFrom, long nonce, Visitor visitor)
             throws IOException {
         byte[] header = new byte[RECORD_HEADER_BYTES];
         byte[] buffer = new byte[RecordIo.BUFFER_BYTES];
         List<Damaged> pending = new ArrayList<>();
         long intact = 0;
+        boolean resynced = false;
         long pos = start;
         while (pos < size) {
-            RecordHeader h = RecordIo.readValidHeader(ch, pos, size, header);
+            RecordHeader h = RecordIo.readValidHeader(ch, pos, size, header, nonce);
             if (h == null) { // (a): untrusted header
                 if (pos < crashFrom) {
-                    refuseIfIntactRecordFollows(file, ch, pos, size, buffer);
+                    refuseIfIntactRecordFollows(file, ch, pos, size, buffer, nonce);
                     return tail(pending, pos, intact);
                 }
-                long next = RecordIo.findIntactRecord(ch, pos + 1, size, buffer);
+                long next = RecordIo.findIntactRecord(ch, pos + 1, size, buffer, nonce);
                 if (next < 0) {
                     return tail(pending, pos, intact);
                 }
                 settle(pending, crashFrom, visitor); // followed by the intact record at next
                 visitor.skipped(pos, next - pos);
+                resynced = true;
                 pos = next;
                 continue;
             }
@@ -90,9 +102,14 @@ final class RecordScanner {
             if (next > size) { // (b): torn append
                 return tail(pending, pos, intact);
             }
-            if (RecordIo.bodyMatches(ch, pos, h, buffer)) {
+            if (RecordIo.bodyMatches(ch, pos, h, buffer, nonce)) {
                 settle(pending, crashFrom, visitor);
-                visitor.intact(h, pos);
+                if (resynced && h.type() != RecordCodec.RecordType.CHECKPOINT && visitor.stale(h)) {
+                    // R33: after a resync only the timestamp can tell an old image of this file from a real record
+                    visitor.skippedStale(h, pos);
+                } else {
+                    visitor.intact(h, pos);
+                }
                 intact++;
             } else {
                 pending.add(new Damaged(h, pos)); // (c), judged later
@@ -123,9 +140,9 @@ final class RecordScanner {
     }
 
     /** Rule (a): an intact record after an untrusted header means corruption in front of real data, not a tail. */
-    private static void refuseIfIntactRecordFollows(Path file, FileChannel ch, long pos, long size, byte[] buffer)
-            throws IOException {
-        long intact = RecordIo.findIntactRecord(ch, pos + 1, size, buffer);
+    private static void refuseIfIntactRecordFollows(Path file, FileChannel ch, long pos, long size, byte[] buffer,
+            long nonce) throws IOException {
+        long intact = RecordIo.findIntactRecord(ch, pos + 1, size, buffer, nonce);
         if (intact >= 0) {
             throw new StrataFormatException(file + ": damaged record header at offset " + pos
                     + " is followed by an intact record at offset " + intact

@@ -24,7 +24,7 @@ import org.jspecify.annotations.Nullable;
  *     [8..12)  u32 bodyLength            [12..16) u32 rawLength
  *     [16..20) u32 dictId                [20..24) u32 timestamp
  *     [24]     u8 codec                  [25]     u8 state: 0 none, 1 chunk, 2 tombstone, 3 corrupted
- *     [26..30) u32 bodyCrc stored in that record's header
+ *     [26..30) u32 bodyCrc stored in that record's header (seeded with the file nonce)
  *   then u64 garbageBytes: superseded bytes before this checkpoint, the checkpoint the file header pointed to until
  *   now included (this checkpoint, which the header points to next, is not garbage).
  * </pre>
@@ -87,9 +87,9 @@ final class CheckpointCodec {
         return Zstd.compress(table.array(), LEVEL);
     }
 
-    /** The 32-byte record header for a checkpoint with this body. */
-    static byte[] recordHeader(byte[] body) {
-        return RecordCodec.encodeRecordHeader(
+    /** The 32-byte record header for a checkpoint with this body, in the file with this nonce. */
+    static byte[] recordHeader(byte[] body, long nonce) {
+        return RecordCodec.encodeRecordHeader(nonce,
                 RecordType.CHECKPOINT, CodecId.ZSTD.id(), RecordCodec.CHECKPOINT_INDEX, 0, 0, TABLE_BYTES, body);
     }
 

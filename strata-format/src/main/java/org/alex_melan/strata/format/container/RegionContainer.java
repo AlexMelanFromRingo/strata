@@ -27,7 +27,7 @@ import java.util.Optional;
 import java.util.function.IntPredicate;
 import java.util.function.LongFunction;
 import java.util.stream.IntStream;
-import java.util.zip.CRC32C;
+import java.util.stream.Stream;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.codec.CodecId;
 import org.alex_melan.strata.format.codec.EncodedChunk;
@@ -116,7 +116,11 @@ import org.jspecify.annotations.Nullable;
  *       Otherwise, for bit rot, the bytes at {@code p} are corruption in front of real data, and cutting them off would
  *       lose chunks: {@link #open} throws {@link StrataFormatException} and leaves the file untouched. For crash
  *       damage the scan <em>resynchronises</em> at the next intact record and goes on there: the bytes in between are
- *       skipped.
+ *       skipped. A hole may show stale disk blocks; a record image of another file (another region, or this region's
+ *       file before a compaction, which writes a new file) is never intact here, since both record checksums are
+ *       seeded with the file's nonce ({@link RecordCodec}, ruling R33). And every intact chunk or tombstone record
+ *       after a resync whose timestamp is older than the version its slot already has is skipped as stale
+ *       ({@link #skippedStale}): an image of an older record of this file, not an append.
  *   <li><b>(b)</b> The header is valid but the body runs past the end of the file: a torn append. {@code p} starts the
  *       tail.
  *   <li>The record is intact: it is applied and the scan goes on at {@code next}. A chunk record whose codec id is
@@ -175,7 +179,8 @@ import org.jspecify.annotations.Nullable;
  * <h2>Compaction</h2>
  *
  * <p>{@link #compact} copies the latest record of every slot that holds a chunk, and the tombstones the caller asks
- * for, into {@code <file>.compact.tmp}, verifying each one on the way, then a checkpoint and a header pointing to it;
+ * for, into {@code <file>.compact.tmp}, a new file with a new nonce (each record verified with the old nonce and its
+ * checksums computed anew with the new one), then a checkpoint and a header pointing to it;
  * forces the copy to disk; and replaces the region file with it by an atomic rename. Until the rename the region file
  * is untouched, so a crash or an error leaves the original (a leftover {@code .compact.tmp} is deleted by the next
  * {@link #open}); after it, the copy is complete and forced. The in-memory index is then rebuilt from the copy's
@@ -253,6 +258,13 @@ public final class RegionContainer implements AutoCloseable {
     private boolean closed;
     /** What recovery on open skipped as crash damage; see {@link #skippedDamage}. */
     private final List<SkippedDamage> skipped = new ArrayList<>();
+    /** Records recovery on open skipped as stale after a resync; see {@link #skippedStale}. */
+    private final List<SkippedDamage> stale = new ArrayList<>();
+    /**
+     * The file's nonce (ruling R33): every record checksum is seeded with it. 0 while there is no file (or no usable
+     * header): the first append draws one.
+     */
+    private long nonce;
 
     private RegionContainer(Path file, int regionX, int regionZ, ContainerOptions options, ChannelFactory channels,
             boolean readOnly) {
@@ -354,7 +366,7 @@ public final class RegionContainer implements AutoCloseable {
         int index = index(localX, localZ);
         Objects.requireNonNull(chunk, "chunk");
         byte[] body = chunk.body();
-        byte[] header = RecordCodec.encodeRecordHeader(
+        byte[] header = RecordCodec.encodeRecordHeader(nonceForAppend(),
                 RecordType.CHUNK, chunk.codec().id(), index, chunk.dictId(), timestampSec, chunk.rawLength(), body);
         run(() -> appendSlotRecord(index, header, body, offset -> new ChunkEntry(
                 index, false, chunk.codec(), chunk.dictId(), chunk.rawLength(), offset, body.length, timestampSec,
@@ -368,7 +380,8 @@ public final class RegionContainer implements AutoCloseable {
     public synchronized void delete(int localX, int localZ, int timestampSec) throws IOException {
         requireWritable();
         int index = index(localX, localZ);
-        byte[] header = RecordCodec.encodeRecordHeader(RecordType.TOMBSTONE, 0, index, 0, timestampSec, 0, NO_BODY);
+        byte[] header = RecordCodec.encodeRecordHeader(nonceForAppend(), RecordType.TOMBSTONE, 0, index, 0,
+                timestampSec, 0, NO_BODY);
         run(() -> appendSlotRecord(index, header, NO_BODY,
                 offset -> new ChunkEntry(index, true, null, 0, 0, offset, 0, timestampSec, false)));
     }
@@ -410,21 +423,43 @@ public final class RegionContainer implements AutoCloseable {
     }
 
     /**
-     * A message for the operator if recovery on open skipped crash damage (see {@link #skippedDamage}): it names the
-     * file, the number of damaged places and their offsets. Callers log it as a warning.
+     * The intact records that recovery on open found after resynchronising past crash damage but did not apply,
+     * because they are older than the version their slot already had (ruling R33): images of this file's older
+     * records, not appends. In file order; empty if there were none.
+     */
+    public synchronized List<SkippedDamage> skippedStale() {
+        return List.copyOf(stale);
+    }
+
+    /**
+     * A message for the operator if recovery on open skipped crash damage or stale records (see
+     * {@link #skippedDamage}, {@link #skippedStale}): it names the file, what was skipped, where, and what it means
+     * for the chunks. Callers log it as a warning.
      */
     public synchronized Optional<String> recoveryWarning() {
-        if (skipped.isEmpty()) {
+        if (skipped.isEmpty() && stale.isEmpty()) {
             return Optional.empty();
         }
-        long bytes = skipped.stream().mapToLong(SkippedDamage::bytes).sum();
-        String offsets = String.join(", ", skipped.stream()
-                .map(d -> d.offset() + " (" + d.bytes() + " bytes)")
-                .toList());
-        return Optional.of(file + ": skipped " + skipped.size() + " damaged record(s) written after the region's last"
-                + " checkpoint, at offset(s) " + offsets + ", most likely left by a crash or power loss; each chunk"
-                + " they held keeps its previous version (or none). The " + bytes + " bytes stay in the file until"
-                + " it is compacted");
+        StringBuilder text = new StringBuilder(file.toString()).append(":");
+        if (!skipped.isEmpty()) {
+            text.append(" skipped ").append(skipped.size()).append(" damaged record(s) or unreadable range(s) after")
+                    .append(" the region's last checkpoint, at offset(s) ").append(places(skipped))
+                    .append(", most likely left by a crash or power loss. The records there are lost: a chunk whose")
+                    .append(" newest version was among them reads as the version before it (or as missing, if it had")
+                    .append(" none).");
+        }
+        if (!stale.isEmpty()) {
+            text.append(" Ignored ").append(stale.size()).append(" record(s) found after the damage, at offset(s) ")
+                    .append(places(stale)).append(": they are older than the version their chunk already had (left")
+                    .append(" over from earlier writes, not new ones).");
+        }
+        long bytes = Stream.concat(skipped.stream(), stale.stream()).mapToLong(SkippedDamage::bytes).sum();
+        return Optional.of(text.append(" The ").append(bytes).append(" bytes stay in the file until it is compacted")
+                .toString());
+    }
+
+    private static String places(List<SkippedDamage> list) {
+        return String.join(", ", list.stream().map(d -> d.offset() + " (" + d.bytes() + " bytes)").toList());
     }
 
     /** Logical size of the file: up to the end of the last record in the index; 0 while there is no file. */
@@ -501,13 +536,14 @@ public final class RegionContainer implements AutoCloseable {
             throw new StrataFormatException(file + ": " + e.getMessage(), e);
         }
         if (header == null) {
-            loadWithDamagedHeader(ch, size);
+            loadWithDamagedHeader(ch, size, headerBytes);
             return;
         }
         if (header.regionX() != regionX || header.regionZ() != regionZ) {
             throw new StrataFormatException(file + " holds region coordinates (" + header.regionX() + ", "
                     + header.regionZ() + "), expected (" + regionX + ", " + regionZ + ")");
         }
+        nonce = header.nonce();
         long pointer = header.checkpointOffset();
         if (pointer != 0 && loadCheckpoint(ch, pointer, size)) {
             long start = checkpointOffset + checkpointBytes;
@@ -524,8 +560,14 @@ public final class RegionContainer implements AutoCloseable {
     private void acceptPartialHeader(FileChannel ch, int size) throws IOException {
         byte[] existing = new byte[size];
         readFully(ch, existing, 0);
-        byte[] expected = RecordCodec.encodeFileHeader(regionX, regionZ, 0);
-        if (!Arrays.equals(existing, 0, size, expected, 0, size)) {
+        // The nonce (bytes 28..36) is random and the checksum (60..64) depends on it: only the rest can be compared.
+        byte[] expected = RecordCodec.encodeFileHeader(regionX, regionZ, 0, 1);
+        int fixed = Math.min(size, 28);
+        boolean prefix = Arrays.equals(existing, 0, fixed, expected, 0, fixed);
+        for (int i = 36; i < Math.min(size, 60) && prefix; i++) {
+            prefix = existing[i] == 0;
+        }
+        if (!prefix) {
             throw new StrataFormatException(file + ": corrupt header: the file is only " + size
                     + " bytes long and is not the beginning of this region's header");
         }
@@ -534,14 +576,17 @@ public final class RegionContainer implements AutoCloseable {
     }
 
     /** The header failed its checksum: accepted only if the file holds no records or at least one intact record. */
-    private void loadWithDamagedHeader(FileChannel ch, long size) throws IOException {
+    private void loadWithDamagedHeader(FileChannel ch, long size, byte[] headerBytes) throws IOException {
         if (size == FILE_HEADER_BYTES) {
             end = 0; // no records: the first write starts the file afresh
             tailPending = true;
             return;
         }
+        // A header torn while it was rewritten still holds the nonce: every rewrite keeps it. If the nonce bytes are
+        // damaged themselves, no record verifies and the file is refused below.
+        nonce = RecordCodec.fileNonce(headerBytes);
         // Which checkpoint the header pointed to is unknown: every record may have been written after it (R23).
-        if (scan(ch, FILE_HEADER_BYTES, size, FILE_HEADER_BYTES).intact() == 0) {
+        if (nonce == 0 || scan(ch, FILE_HEADER_BYTES, size, FILE_HEADER_BYTES).intact() == 0) {
             throw new StrataFormatException(file + ": corrupt header (checksum mismatch) and no intact record after"
                     + " it: not a Strata region file, or damaged beyond automatic repair (the file was not modified)");
         }
@@ -554,7 +599,7 @@ public final class RegionContainer implements AutoCloseable {
             return false;
         }
         byte[] header = new byte[RECORD_HEADER_BYTES];
-        RecordHeader h = RecordIo.readValidHeader(ch, offset, size, header);
+        RecordHeader h = RecordIo.readValidHeader(ch, offset, size, header, nonce);
         if (h == null
                 || h.type() != RecordType.CHECKPOINT
                 || h.bodyLength() > CheckpointCodec.MAX_BODY_BYTES
@@ -563,7 +608,7 @@ public final class RegionContainer implements AutoCloseable {
         }
         byte[] body = new byte[(int) h.bodyLength()];
         readFully(ch, body, offset + RECORD_HEADER_BYTES);
-        if (crc32c(body) != h.bodyCrc()) {
+        if (RecordCodec.bodyCrc(nonce, body, 0, body.length) != h.bodyCrc()) {
             return false;
         }
         CheckpointCodec.Table table;
@@ -592,7 +637,8 @@ public final class RegionContainer implements AutoCloseable {
      * after {@code crashFrom} is crash damage (skipped), damage before it bit rot.
      */
     private RecordScanner.Result scan(FileChannel ch, long start, long size, long crashFrom) throws IOException {
-        RecordScanner.Result result = RecordScanner.scan(file, ch, start, size, crashFrom, new RecordScanner.Visitor() {
+        RecordScanner.Result result = RecordScanner.scan(file, ch, start, size, crashFrom, nonce,
+                new RecordScanner.Visitor() {
             @Override
             public void intact(RecordHeader h, long offset) {
                 apply(h, offset);
@@ -608,10 +654,22 @@ public final class RegionContainer implements AutoCloseable {
                 garbage += bytes; // belongs to no slot; compaction drops it
                 skipped.add(new SkippedDamage(offset, bytes));
             }
+
+            @Override
+            public boolean stale(RecordHeader h) {
+                Slot slot = slots[h.index()];
+                return slot != null && Integer.compareUnsigned(h.timestamp(), slot.entry().timestamp()) < 0;
+            }
+
+            @Override
+            public void skippedStale(RecordHeader h, long offset) {
+                garbage += h.recordBytes(); // an image of an older record, not an append: never applied
+                stale.add(new SkippedDamage(offset, h.recordBytes()));
+            }
         });
         end = result.end();
         tailPending = result.tail();
-        if (!skipped.isEmpty() && !readOnly) {
+        if ((!skipped.isEmpty() || !stale.isEmpty()) && !readOnly) {
             modified = true; // the next checkpoint settles the rollback, and the next open no longer meets the damage
         }
         return result;
@@ -677,8 +735,8 @@ public final class RegionContainer implements AutoCloseable {
         try {
             readFully(ch, header, entry.offset());
             readFully(ch, body, entry.offset() + RECORD_HEADER_BYTES);
-            damage = RecordIo.headerMismatch(index, entry, slot.bodyCrc(), header);
-            if (damage == null && crc32c(body) != slot.bodyCrc()) {
+            damage = RecordIo.headerMismatch(index, entry, slot.bodyCrc(), header, nonce);
+            if (damage == null && RecordCodec.bodyCrc(nonce, body, 0, body.length) != slot.bodyCrc()) {
                 damage = "body checksum mismatch";
             }
         } catch (EOFException e) {
@@ -710,7 +768,7 @@ public final class RegionContainer implements AutoCloseable {
             writeCheckpoint();
         }
         long offset = append(header, body, options.sync());
-        RecordHeader h = Objects.requireNonNull(RecordCodec.decodeRecordHeader(header), "own header is valid");
+        RecordHeader h = Objects.requireNonNull(RecordCodec.decodeRecordHeader(header, nonce), "own header is valid");
         replace(index, new Slot(entryAt.apply(offset), h.bodyCrc(), null));
         sinceCheckpoint++;
         modified = true;
@@ -740,7 +798,7 @@ public final class RegionContainer implements AutoCloseable {
             }
         }
         byte[] body = CheckpointCodec.encode(entries, bodyCrcs, garbageAfter);
-        byte[] header = CheckpointCodec.recordHeader(body);
+        byte[] header = CheckpointCodec.recordHeader(body, nonce);
         long offset = append(header, body, true); // forced even without sync
         long bytes = header.length + body.length;
         garbage += bytes; // nothing points to it until the header does
@@ -756,7 +814,7 @@ public final class RegionContainer implements AutoCloseable {
     private void writeFileHeader(long checkpoint) throws IOException {
         FileChannel ch = Objects.requireNonNull(channel, "the file exists");
         headerStale = true; // until the rewrite has completed, the header on disk may be torn
-        writeFully(ch, RecordCodec.encodeFileHeader(regionX, regionZ, checkpoint), 0);
+        writeFully(ch, RecordCodec.encodeFileHeader(regionX, regionZ, checkpoint, nonce), 0);
         if (options.sync()) {
             ch.force(false);
         } else {
@@ -805,7 +863,8 @@ public final class RegionContainer implements AutoCloseable {
                 tailPending = false;
             }
             if (end == 0) {
-                writeFully(ch, RecordCodec.encodeFileHeader(regionX, regionZ, 0), 0);
+                // the header of a new file: the nonce the records about to be appended were encoded with
+                writeFully(ch, RecordCodec.encodeFileHeader(regionX, regionZ, 0, nonceForAppend()), 0);
                 if (options.sync()) {
                     ch.force(true);
                     if (created) {
@@ -854,7 +913,7 @@ public final class RegionContainer implements AutoCloseable {
         Path tmp = compactTmp(file);
         Compactor.Copy copy;
         try {
-            copy = Compactor.write(channels, tmp, src, regionX, regionZ, sources);
+            copy = Compactor.write(channels, tmp, src, nonce, regionX, regionZ, sources);
         } catch (Compactor.DamagedRecord d) {
             throw new StrataFormatException(markCorrupt(d.index(), d.damage()).getMessage()
                     + "; compaction stopped, the region file was not changed", d);
@@ -866,7 +925,8 @@ public final class RegionContainer implements AutoCloseable {
             RecordIo.deleteQuietly(tmp, t);
             throw t; // the region file is unchanged; the closed channel is reopened by the next call
         }
-        // The region file is the copy now: the index becomes the copy's checkpoint.
+        // The region file is the copy now: the index becomes the copy's checkpoint, the nonce the copy's.
+        nonce = copy.nonce();
         install(copy.table(), copy.checkpointOffset(), copy.checkpointBytes());
         end = copy.checkpointOffset() + copy.checkpointBytes();
         sinceCheckpoint = 0;
@@ -897,6 +957,7 @@ public final class RegionContainer implements AutoCloseable {
         RecordIo.syncDirectory(file);
         channel = null;
         Arrays.fill(slots, null);
+        nonce = 0; // the next file gets a new one
         end = 0;
         garbage = 0;
         checkpointOffset = 0;
@@ -987,6 +1048,19 @@ public final class RegionContainer implements AutoCloseable {
         return file.resolveSibling(file.getFileName() + COMPACT_TMP_SUFFIX);
     }
 
+    /**
+     * The nonce records are appended with: the file's, or a new one if no file (header) exists yet, which the header
+     * written by the first append then carries.
+     */
+    private long nonceForAppend() {
+        if (end == 0) {
+            if (nonce == 0) {
+                nonce = RecordCodec.newNonce();
+            }
+        }
+        return nonce;
+    }
+
     private static int index(int localX, int localZ) {
         if (localX < 0 || localX >= SIDE || localZ < 0 || localZ >= SIDE) {
             throw new IllegalArgumentException(
@@ -1017,9 +1091,4 @@ public final class RegionContainer implements AutoCloseable {
                 + why + " (record at offset " + entry.offset() + ")");
     }
 
-    private static int crc32c(byte[] bytes) {
-        CRC32C crc = new CRC32C();
-        crc.update(bytes);
-        return (int) crc.getValue();
-    }
 }

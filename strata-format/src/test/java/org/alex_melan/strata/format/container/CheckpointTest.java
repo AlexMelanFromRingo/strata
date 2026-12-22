@@ -135,7 +135,7 @@ class CheckpointTest {
     @Test
     void damagedHeaderWithoutAnyIntactRecordIsRefused(@TempDir Path dir) throws IOException {
         Path file = dir.resolve(RegionContainer.fileName(0, 0));
-        byte[] header = RecordCodec.encodeFileHeader(0, 0, 0);
+        byte[] header = RecordCodec.encodeFileHeader(0, 0, 0, RecordCodec.newNonce());
         header[40] ^= 0x55;
         byte[] junk = new byte[500];
         new Random(5).nextBytes(junk);
@@ -161,7 +161,7 @@ class CheckpointTest {
     @Test
     void damagedHeaderOfAHeaderOnlyFileIsAnEmptyRegion(@TempDir Path dir) throws IOException {
         Path file = dir.resolve(RegionContainer.fileName(4, 5));
-        byte[] header = RecordCodec.encodeFileHeader(4, 5, 0);
+        byte[] header = RecordCodec.encodeFileHeader(4, 5, 0, RecordCodec.newNonce());
         header[30] ^= 0x01;
         Files.write(file, header);
         EncodedChunk a = randomChunk(1, 100);
@@ -316,8 +316,9 @@ class CheckpointTest {
         assertThat(checkpoint).isEqualTo(HEADER + 2L * (RECORD_HEADER + 300));
 
         // A checkpoint record whose body is intact but is not a checkpoint table.
+        long nonce = RegionContainerTest.nonce(model);
         byte[] junkBody = new byte[50];
-        byte[] junkHeader = RecordCodec.encodeRecordHeader(
+        byte[] junkHeader = RecordCodec.encodeRecordHeader(nonce,
                 RecordCodec.RecordType.CHECKPOINT,
                 org.alex_melan.strata.format.codec.CodecId.ZSTD.id(),
                 RecordCodec.CHECKPOINT_INDEX,
@@ -342,7 +343,7 @@ class CheckpointTest {
             if (damage.appendJunk()) {
                 byte[] body = damage.name().equals("empty table") ? new byte[0] : junkBody;
                 byte[] recordHeader = damage.name().equals("empty table")
-                        ? RecordCodec.encodeRecordHeader(
+                        ? RecordCodec.encodeRecordHeader(nonce,
                                 RecordCodec.RecordType.CHECKPOINT,
                                 org.alex_melan.strata.format.codec.CodecId.ZSTD.id(),
                                 RecordCodec.CHECKPOINT_INDEX,
@@ -389,7 +390,7 @@ class CheckpointTest {
         entries[0] = new ChunkEntry(0, false, a.codec(), a.dictId(), a.rawLength(), HEADER, 300, 1, false);
         entries[1] = new ChunkEntry(1, false, b.codec(), b.dictId(), b.rawLength(), size + 500, 300, 1, false);
         byte[] body = CheckpointCodec.encode(entries, bodyCrcs, 0);
-        byte[] header = CheckpointCodec.recordHeader(body);
+        byte[] header = CheckpointCodec.recordHeader(body, RegionContainerTest.nonce(file));
         try (FileChannel ch = FileChannel.open(file, StandardOpenOption.APPEND)) {
             ch.write(new ByteBuffer[] {ByteBuffer.wrap(header), ByteBuffer.wrap(body)});
         }

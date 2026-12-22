@@ -651,6 +651,138 @@ class RegionContainerCrashTest {
         assertThat(Files.readAllBytes(p.file())).isEqualTo(before);
     }
 
+    // --- Ruling R33: a resync never applies a record image that belongs to another file or is older ----------------
+
+    private static EncodedChunk filled(char c, int n) {
+        byte[] body = new byte[n];
+        java.util.Arrays.fill(body, (byte) c);
+        return new EncodedChunk(org.alex_melan.strata.format.codec.CodecId.RAW, 0, n, body);
+    }
+
+    /** The bytes of the record of a slot as they are in {@code file} now. */
+    private static byte[] recordImage(Path file, ChunkEntry e) throws IOException {
+        byte[] all = Files.readAllBytes(file);
+        return java.util.Arrays.copyOfRange(all, (int) e.offset(), (int) e.offset() + RECORD_HEADER + e.bodyLength());
+    }
+
+    /** A crashed region file and the offset of slot 6's record, whose header the crash lost. */
+    private record Crash(Path file, long six) {
+        /** Puts {@code image} inside slot 6's body, as a hole of stale disk blocks may show it. */
+        void showInTheHole(byte[] image) throws IOException {
+            byte[] bytes = Files.readAllBytes(file);
+            System.arraycopy(image, 0, bytes, (int) six + 100, image.length);
+            Files.write(file, bytes);
+        }
+    }
+
+    /**
+     * {@code before} writes slot 5 (and may compact); a checkpoint follows; then slots 6 (2000 bytes) and 7 are
+     * appended without sync and the process dies, and slot 6's record header is lost.
+     */
+    private static Crash crashWithAHole(Path dir, IoConsumer<RegionContainer> before) throws IOException {
+        Files.createDirectories(dir);
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        byte[] snapshot;
+        long six;
+        try (RegionContainer v = RegionContainer.open(file, 0, 0, NO_SYNC)) {
+            before.accept(v);
+            v.flush(); // the checkpoint the header points to
+            v.write(6, 0, filled('X', 2000), 20);
+            v.write(7, 0, filled('Y', 100), 20);
+            six = v.entry(6, 0).orElseThrow().offset();
+            snapshot = Files.readAllBytes(file); // power lost: close() never writes its checkpoint
+        }
+        java.util.Arrays.fill(snapshot, (int) six, (int) six + RECORD_HEADER, (byte) 0);
+        Files.write(file, snapshot);
+        return new Crash(file, six);
+    }
+
+    @Test
+    void aRecordImageOfAnotherRegionFileInsideAHoleIsNotApplied(@TempDir Path dir) throws IOException {
+        // The re-review's probe (N1): another region's record of slot 5 inside the hole.
+        Path foreignFile = Files.createDirectories(dir.resolve("f")).resolve(RegionContainer.fileName(9, 9));
+        byte[] foreign;
+        try (RegionContainer f = RegionContainer.open(foreignFile, 9, 9, NO_SYNC)) {
+            f.write(5, 0, filled('F', 200), 30);
+            foreign = recordImage(foreignFile, f.entry(5, 0).orElseThrow());
+        }
+        Crash crash = crashWithAHole(dir.resolve("v"), v -> v.write(5, 0, filled('G', 200), 10));
+        crash.showInTheHole(foreign);
+
+        try (RegionContainer r = RegionContainer.openReadOnly(crash.file(), 0, 0)) {
+            assertThat((char) r.read(5, 0).body()[0]).as("the checkpointed version").isEqualTo('G');
+            assertThat(r.read(6, 0)).isNull();
+            assertThat((char) r.read(7, 0).body()[0]).isEqualTo('Y');
+            assertThat(r.skippedStale()).isEmpty(); // it does not even verify: another file's nonce
+            assertThat(r.skippedDamage()).singleElement().satisfies(d -> assertThat(d.offset()).isEqualTo(crash.six()));
+        }
+    }
+
+    @Test
+    void aRecordImageOfThePreCompactionFileInsideAHoleIsNotApplied(@TempDir Path dir) throws IOException {
+        byte[][] old = new byte[1][];
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        Crash crash = crashWithAHole(dir, v -> {
+            v.write(5, 0, filled('A', 200), 10);
+            old[0] = recordImage(file, v.entry(5, 0).orElseThrow()); // its blocks are freed by the compaction
+            v.write(5, 0, filled('B', 200), 11);
+            v.compact(i -> false); // a new file with a new nonce
+        });
+        crash.showInTheHole(old[0]);
+
+        try (RegionContainer r = RegionContainer.openReadOnly(crash.file(), 0, 0)) {
+            assertThat((char) r.read(5, 0).body()[0]).isEqualTo('B');
+            assertThat((char) r.read(7, 0).body()[0]).isEqualTo('Y');
+            assertThat(r.skippedStale()).isEmpty();
+        }
+    }
+
+    @Test
+    void anOlderVersionFoundAfterAResyncIsSkippedAsStale(@TempDir Path dir) throws IOException {
+        // Same file, same nonce: only the timestamp tells that the image is not the slot's newest version.
+        byte[][] older = new byte[1][];
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        Crash crash = crashWithAHole(dir, v -> {
+            v.write(5, 0, filled('A', 200), 10);
+            older[0] = recordImage(file, v.entry(5, 0).orElseThrow());
+            v.write(5, 0, filled('B', 200), 11);
+        });
+        crash.showInTheHole(older[0]);
+
+        try (RegionContainer r = RegionContainer.open(crash.file(), 0, 0, OPTS)) {
+            assertThat((char) r.read(5, 0).body()[0]).as("the newer, checkpointed version").isEqualTo('B');
+            assertThat((char) r.read(7, 0).body()[0]).isEqualTo('Y');
+            assertThat(r.skippedStale()).singleElement().satisfies(d -> {
+                assertThat(d.offset()).isEqualTo(crash.six() + 100);
+                assertThat(d.bytes()).isEqualTo(older[0].length);
+            });
+            assertThat(r.recoveryWarning()).hasValueSatisfying(w -> assertThat(w)
+                    .contains("1 record(s)").contains("older").contains(String.valueOf(crash.six() + 100)));
+        }
+    }
+
+    @Test
+    void aNewerVersionFoundAfterAResyncIsApplied(@TempDir Path dir) throws IOException {
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        byte[] snapshot;
+        long six;
+        try (RegionContainer v = RegionContainer.open(file, 0, 0, NO_SYNC)) {
+            v.write(5, 0, filled('A', 200), 10);
+            v.flush();
+            v.write(6, 0, filled('X', 2000), 20);
+            v.write(5, 0, filled('C', 200), 21); // a real, newer record right after the hole
+            six = v.entry(6, 0).orElseThrow().offset();
+            snapshot = Files.readAllBytes(file);
+        }
+        java.util.Arrays.fill(snapshot, (int) six, (int) six + RECORD_HEADER, (byte) 0);
+        Files.write(file, snapshot);
+
+        try (RegionContainer r = RegionContainer.openReadOnly(file, 0, 0)) {
+            assertThat((char) r.read(5, 0).body()[0]).isEqualTo('C');
+            assertThat(r.skippedStale()).isEmpty();
+        }
+    }
+
     @FunctionalInterface
     interface IoConsumer<T> {
         void accept(T t) throws IOException;

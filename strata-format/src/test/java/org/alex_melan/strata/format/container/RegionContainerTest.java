@@ -253,7 +253,7 @@ class RegionContainerTest {
             region.write(0, 0, a, 1);
         }
         byte[] checkpointBody = new byte[50];
-        byte[] checkpointHeader = RecordCodec.encodeRecordHeader(
+        byte[] checkpointHeader = RecordCodec.encodeRecordHeader(nonce(file),
                 RecordCodec.RecordType.CHECKPOINT, 0, RecordCodec.CHECKPOINT_INDEX, 0, 0, 0, checkpointBody);
         try (FileChannel ch = FileChannel.open(file, StandardOpenOption.APPEND)) {
             ch.write(new ByteBuffer[] {ByteBuffer.wrap(checkpointHeader), ByteBuffer.wrap(checkpointBody)});
@@ -268,6 +268,60 @@ class RegionContainerTest {
             assertThat(region.read(0, 0)).isEqualTo(a);
             assertThat(region.read(1, 0)).isEqualTo(b);
         }
+    }
+
+    // --- Ruling R33: the file nonce --------------------------------------------------------------------------------
+
+    static long nonce(Path file) throws IOException {
+        return RecordCodec.fileNonce(Arrays.copyOf(Files.readAllBytes(file), 64));
+    }
+
+    @Test
+    void everyFileHasItsOwnNonceAndCompactionDrawsANewOne(@TempDir Path dir) throws IOException {
+        Path a = dir.resolve(RegionContainer.fileName(0, 0));
+        Path b = dir.resolve(RegionContainer.fileName(1, 0));
+        EncodedChunk a1 = randomChunk(1, 300);
+        EncodedChunk a2 = randomChunk(2, 300);
+        try (RegionContainer ra = RegionContainer.open(a, 0, 0, OPTS);
+                RegionContainer rb = RegionContainer.open(b, 1, 0, OPTS)) {
+            ra.write(0, 0, a1, 1);
+            rb.write(0, 0, a1, 1);
+        }
+        long before = nonce(a);
+        assertThat(before).isNotZero().isNotEqualTo(nonce(b));
+        // identical records in two files differ on disk: their checksums bind them to their file
+        assertThat(Arrays.copyOfRange(Files.readAllBytes(a), 64, 96))
+                .isNotEqualTo(Arrays.copyOfRange(Files.readAllBytes(b), 64, 96));
+
+        try (RegionContainer ra = RegionContainer.open(a, 0, 0, OPTS)) {
+            ra.write(0, 0, a2, 2);
+            ra.write(1, 0, a1, 2);
+            ra.compact(i -> false);
+            assertThat(nonce(a)).isNotEqualTo(before).isNotZero();
+            assertThat(ra.read(0, 0)).isEqualTo(a2);
+            ra.write(2, 0, a1, 3); // appended with the new nonce
+        }
+        try (RegionContainer ra = RegionContainer.open(a, 0, 0, OPTS)) {
+            assertThat(ra.read(0, 0)).isEqualTo(a2);
+            assertThat(ra.read(1, 0)).isEqualTo(a1);
+            assertThat(ra.read(2, 0)).isEqualTo(a1);
+        }
+    }
+
+    @Test
+    void aFileOfAPreReleaseBuildWithoutANonceIsRefusedAndLeftUntouched(@TempDir Path dir) throws IOException {
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
+            region.write(0, 0, randomChunk(1, 300), 1);
+        }
+        patchHeader(file, h -> h.putLong(28, 0)); // what builds before the nonce wrote: reserved zeros
+        byte[] before = Files.readAllBytes(file);
+
+        assertThatThrownBy(() -> RegionContainer.open(file, 0, 0, OPTS))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("pre-release");
+        assertThatThrownBy(() -> RegionContainer.openReadOnly(file, 0, 0)).isInstanceOf(StrataFormatException.class);
+        assertThat(Files.readAllBytes(file)).isEqualTo(before); // never truncated as an unreadable tail
     }
 
     @Test
