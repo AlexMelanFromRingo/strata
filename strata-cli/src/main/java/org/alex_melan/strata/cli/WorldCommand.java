@@ -45,7 +45,7 @@ abstract class WorldCommand implements Callable<Integer> {
         try {
             WorldContext ctx;
             try {
-                ctx = WorldContext.open(world, out, err);
+                ctx = WorldContext.open(worldRoot(), out, err);
             } catch (NotAWorldException e) {
                 err.println("error: " + e.getMessage());
                 return EXIT_USAGE;
@@ -60,28 +60,40 @@ abstract class WorldCommand implements Callable<Integer> {
                     return EXIT_DATA_ERRORS;
                 }
                 try (lock) {
-                    ctx.reportUnreadableFolders();
-                    run(ctx);
+                    return runAndRate(ctx);
                 }
-                return ctx.reporter().hasErrors() ? EXIT_DATA_ERRORS : EXIT_OK;
             }
             Optional<String> inUse = ctx.inUse();
             if (inUse.isPresent()) {
                 if (!allowLive()) {
-                    err.println("error: " + inUse.get() + " (stop the server first, or use --allow-live to read it"
-                            + " anyway)");
+                    err.println("error: " + inUse.get() + " (stop the server first"
+                            + (this instanceof ReadCommand ? ", or use --allow-live to read it anyway)" : ")"));
                     return EXIT_DATA_ERRORS;
                 }
                 err.println("warning: " + inUse.get() + "; reading anyway (--allow-live). Nothing is changed, but a"
                         + " chunk that the server is writing right now may be reported as damaged");
             }
-            ctx.reportUnreadableFolders();
-            run(ctx);
-            return ctx.reporter().hasErrors() ? EXIT_DATA_ERRORS : EXIT_OK;
+            return runAndRate(ctx);
         } finally {
             out.flush();
             err.flush();
         }
+    }
+
+    private int runAndRate(WorldContext ctx) throws IOException {
+        ctx.reportUnreadableFolders();
+        try {
+            run(ctx);
+        } catch (NotAWorldException e) { // the argument turned out to be nothing the command can work on
+            spec.commandLine().getErr().println("error: " + e.getMessage());
+            return EXIT_USAGE;
+        }
+        return ctx.reporter().hasErrors() ? EXIT_DATA_ERRORS : EXIT_OK;
+    }
+
+    /** The world folder; for a command that takes something else in its place. */
+    Path worldRoot() throws NotAWorldException {
+        return world;
     }
 
     /** Validates the options beyond what picocli checks; throws {@link picocli.CommandLine.ParameterException}. */

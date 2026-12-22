@@ -14,6 +14,7 @@ import picocli.CommandLine.Command;
             ExportCommand.class,
             VerifyCommand.class,
             StatsCommand.class,
+            SalvageCommand.class,
             TrainDictCommand.class,
         })
 public final class StrataCli {

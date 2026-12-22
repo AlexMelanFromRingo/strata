@@ -22,7 +22,7 @@ import org.jspecify.annotations.Nullable;
  * the command goes on as if the unreadable data were not there. Nothing is deleted before the copy is complete.
  *
  * <p>Without any option, {@code export} keeps a copy here of a {@code .strata} from which a crash took data
- * ({@link #keepStrata}).
+ * ({@link #keepStrata}), and {@code salvage} one of every file it replaces ({@link #keepDamaged}).
  */
 final class McaQuarantine {
 
@@ -91,6 +91,22 @@ final class McaQuarantine {
                 + " were exported as their last intact versions:\n  " + dropped + "\n");
         ctx.out().println("info: " + ctx.label(strata) + ": a crash left data in it that cannot be read; copied to "
                 + copy + " before it is deleted");
+    }
+
+    /**
+     * Copies a damaged {@code .strata} into this run's quarantine folder, forced to disk, before {@code salvage}
+     * replaces it.
+     *
+     * @param report what is lost, line by line
+     * @return the name of the copy for messages
+     * @throws IOException if the copy cannot be completed; the caller must then keep the file
+     */
+    String keepDamaged(Path strata, List<String> report) throws IOException {
+        StringBuilder text = new StringBuilder("strata-cli " + command + " kept this copy of " + ctx.label(strata)
+                + " before it was replaced by a new file with the records of it that are intact."
+                + (report.isEmpty() ? " Nothing is known to be lost.\n" : " What is not in the new file:\n"));
+        report.forEach(line -> text.append("  ").append(line).append('\n'));
+        return copy(List.of(strata), text);
     }
 
     /** Copies the files and writes the note next to the first; returns the names of the copies for a message. */
