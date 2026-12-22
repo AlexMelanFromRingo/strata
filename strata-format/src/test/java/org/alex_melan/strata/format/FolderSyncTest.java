@@ -6,18 +6,18 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
 import java.nio.channels.ClosedByInterruptException;
-import java.nio.channels.FileChannel;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import org.alex_melan.strata.format.container.FailingForceChannel;
+import org.alex_melan.strata.format.testutil.TestFiles;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class FolderSyncTest {
 
     private static FolderSync.Opener failingWith(IOException e) {
-        return (p, o) -> new FailingForceChannel(FileChannel.open(p, o), e);
+        return (p, o) -> new FailingForceChannel(TestFiles.openFolder(p, o), e);
     }
 
     @Test
@@ -42,7 +42,7 @@ class FolderSyncTest {
     @Test
     void anyFailureIsReportedForAFolderThatWasForcedBefore(@TempDir Path dir) throws IOException {
         Path sub = Files.createDirectory(dir.resolve("sub"));
-        FolderSync.force(sub);
+        FolderSync.forceEntryOf(sub.resolve("a"), TestFiles::openFolder);
         // e.g. a message in another language
         assertThatThrownBy(() -> FolderSync.forceEntryOf(sub.resolve("a"), failingWith(new IOException("Fehler"))))
                 .isInstanceOf(IOException.class);

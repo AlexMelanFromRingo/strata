@@ -1,6 +1,5 @@
 package org.alex_melan.strata.format.anvil;
 
-import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
 import static java.nio.file.StandardOpenOption.CREATE;
 import static java.nio.file.StandardOpenOption.TRUNCATE_EXISTING;
 import static java.nio.file.StandardOpenOption.WRITE;
@@ -26,6 +25,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.zip.DeflaterOutputStream;
+import org.alex_melan.strata.format.AtomicMove;
 import org.alex_melan.strata.format.FolderSync;
 
 /**
@@ -41,7 +41,7 @@ import org.alex_melan.strata.format.FolderSync;
  *
  * <p>Everything is written to temporary files next to the target: {@code <mca>.tmp} and {@code <mcc>.tmp}. The
  * {@link #close} order is: force and close the {@code .mca} temp file, move every {@code .mcc} temp file into place,
- * force the folder, and move the {@code .mca} temp file into place last (all with {@code ATOMIC_MOVE}), so a region
+ * force the folder, and move the {@code .mca} temp file into place last (all with {@link AtomicMove}), so a region
  * file never refers to an external file that is not there yet, not even after a power loss. An existing {@code .mca} is
  * replaced only by that last move. The writer does not delete anything else: a previous {@code .mcc} that the new
  * region file does not refer to stays. Callers that replace a region delete only those that the old region file's
@@ -272,12 +272,12 @@ public final class AnvilRegionWriter implements AutoCloseable {
         channel.force(true);
         channel.close();
         for (External external : externals) {
-            Files.move(external.tmp(), external.target(), ATOMIC_MOVE);
+            AtomicMove.move(external.tmp(), external.target());
         }
         if (!externals.isEmpty()) {
             FolderSync.forceEntryOf(mca, folders); // or a power loss could keep the region file and lose these
         }
-        Files.move(tmp, mca, ATOMIC_MOVE);
+        AtomicMove.move(tmp, mca);
         FolderSync.forceEntryOf(mca, folders);
     }
 

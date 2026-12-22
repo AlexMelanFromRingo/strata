@@ -1,8 +1,6 @@
 package org.alex_melan.strata.format.guard;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
-import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
-import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
 import static java.nio.file.StandardOpenOption.CREATE;
 import static java.nio.file.StandardOpenOption.TRUNCATE_EXISTING;
 import static java.nio.file.StandardOpenOption.WRITE;
@@ -29,6 +27,7 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import org.alex_melan.strata.format.AtomicMove;
 import org.alex_melan.strata.format.FolderSync;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.nbt.CompoundTag;
@@ -619,7 +618,7 @@ public final class WorldGuard {
                 }
                 channel.force(true);
             }
-            Files.move(tmp, file, ATOMIC_MOVE, REPLACE_EXISTING);
+            AtomicMove.move(tmp, file);
         } catch (Throwable t) {
             try {
                 Files.deleteIfExists(tmp);

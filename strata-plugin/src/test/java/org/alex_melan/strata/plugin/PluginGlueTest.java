@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 import org.alex_melan.strata.format.StorageType;
+import org.alex_melan.strata.format.testutil.TestFiles;
 import org.alex_melan.strata.plugin.TestSupport.CapturedLog;
 import org.alex_melan.strata.plugin.TestSupport.FakeHalt;
 import org.alex_melan.strata.plugin.TestSupport.FakeShutdown;
@@ -124,19 +125,6 @@ class PluginGlueTest {
                 new StrataStop(StrataStop.serverStarted(worldsLoadedAtEnable, keeper), keeper, shutdown, halt);
         return new WorldInitListener(cfg, new RecordingAdapter(), backend, stop, log.logger(), keeper,
                 installed::add);
-    }
-
-    /** Makes {@code folder} unreadable; false where permissions do not apply (not POSIX, or running as root). */
-    static boolean lockOut(Path folder) throws IOException {
-        if (!folder.getFileSystem().supportedFileAttributeViews().contains("posix")) {
-            return false;
-        }
-        Files.setPosixFilePermissions(folder, java.nio.file.attribute.PosixFilePermissions.fromString("---------"));
-        return !Files.isReadable(folder);
-    }
-
-    static void unlock(Path folder) throws IOException {
-        Files.setPosixFilePermissions(folder, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
     }
 
     /** A world folder of its own (level.dat) that holds Strata data, so that its guard can be observed. */
@@ -247,7 +235,7 @@ class PluginGlueTest {
         Path locked = Files.createDirectories(tmp.resolve("arena/region"));
         GuardKeeper keeper = keeper();
         try {
-            org.junit.jupiter.api.Assumptions.assumeTrue(lockOut(locked), "permissions do not apply here");
+            org.junit.jupiter.api.Assumptions.assumeTrue(TestFiles.lockOut(locked), "permissions do not apply here");
 
             listener(cfg, backend, keeper).handle(world("arena"));
 
@@ -258,7 +246,7 @@ class PluginGlueTest {
             assertThat(log.messages(java.util.logging.Level.WARNING)).anySatisfy(m -> assertThat(m)
                     .contains(tmp.resolve("arena").toString()).contains("assumes it does"));
         } finally {
-            unlock(locked);
+            TestFiles.unlock(locked);
             keeper.close();
         }
     }
@@ -335,13 +323,13 @@ class PluginGlueTest {
         Files.writeString(world.resolve("level.dat"), "x");
         Path locked = Files.createDirectories(world.resolve("dimensions"));
         try {
-            org.junit.jupiter.api.Assumptions.assumeTrue(lockOut(locked), "permissions do not apply here");
+            org.junit.jupiter.api.Assumptions.assumeTrue(TestFiles.lockOut(locked), "permissions do not apply here");
 
             assertThat(StrataPlugin.worldsWithStrataData(container, null, guardLog))
                     .containsExactly(world.toAbsolutePath().normalize());
             assertThat(guardLog.warnings()).anySatisfy(m -> assertThat(m).contains(world.toString()));
         } finally {
-            unlock(locked);
+            TestFiles.unlock(locked);
         }
     }
 
@@ -349,7 +337,7 @@ class PluginGlueTest {
     void aWorldContainerThatCannotBeListedMayHoldStrataData() throws IOException {
         Path container = Files.createDirectories(tmp.resolve("server"));
         try {
-            org.junit.jupiter.api.Assumptions.assumeTrue(lockOut(container), "permissions do not apply here");
+            org.junit.jupiter.api.Assumptions.assumeTrue(TestFiles.lockOut(container), "permissions do not apply here");
 
             // which world the server opens is not known, and the worlds cannot be seen: never "no data" (T9/T12)
             assertThat(StrataPlugin.worldsWithStrataData(container, null, guardLog))
@@ -357,7 +345,7 @@ class PluginGlueTest {
             assertThat(guardLog.warnings()).anySatisfy(m -> assertThat(m).contains(container.toString())
                     .contains("assumes"));
         } finally {
-            unlock(container);
+            TestFiles.unlock(container);
         }
     }
 
@@ -413,7 +401,7 @@ class PluginGlueTest {
         }
         try {
             for (Path folder : locked) {
-                org.junit.jupiter.api.Assumptions.assumeTrue(lockOut(folder), "permissions do not apply here");
+                org.junit.jupiter.api.Assumptions.assumeTrue(TestFiles.lockOut(folder), "permissions do not apply here");
             }
 
             assertThat(StrataPlugin.worldsWithStrataData(container, world, guardLog)).isEmpty();
@@ -421,7 +409,7 @@ class PluginGlueTest {
             assertThat(guardLog.warnings()).isEmpty();
         } finally {
             for (Path folder : locked) {
-                unlock(folder);
+                TestFiles.unlock(folder);
             }
         }
     }

@@ -14,10 +14,15 @@ import org.alex_melan.strata.cli.WorldScanner.RegionFiles;
 import org.alex_melan.strata.cli.WorldScanner.StorageDir;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.guard.WorldGuard;
+import org.alex_melan.strata.format.testutil.TestFiles;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class WorldScannerTest {
+
+    private static String slashes(Path path) {
+        return path.toString().replace('\\', '/');
+    }
 
     @Test
     void findsStorageDirectoriesOfThe26xLayout(@TempDir Path w) throws IOException {
@@ -40,7 +45,7 @@ class WorldScannerTest {
         }
 
         assertThat(WorldScanner.scan(w).storageDirs())
-                .extracting(d -> w.relativize(d.dir()).toString() + ":" + d.type())
+                .extracting(d -> slashes(w.relativize(d.dir())) + ":" + d.type())
                 .containsExactly("DIM-1/region:CHUNK", "DIM1/entities:ENTITIES", "DIM1/region:CHUNK",
                         "entities:ENTITIES", "poi:POI", "region:CHUNK");
     }
@@ -75,7 +80,7 @@ class WorldScannerTest {
         Files.createDirectories(w.resolve("dimensions/ns/region/x/entities")); // the dimension ns:region/x
 
         assertThat(WorldScanner.scan(w).storageDirs())
-                .extracting(d -> w.relativize(d.dir()).toString() + ":" + d.type())
+                .extracting(d -> slashes(w.relativize(d.dir())) + ":" + d.type())
                 .contains("dimensions/ns/poi/region:CHUNK", "dimensions/ns/region/x/entities:ENTITIES");
     }
 
@@ -83,8 +88,8 @@ class WorldScannerTest {
     void aFolderThatSeveralLinksLeadToIsFoundOnce(@TempDir Path w) throws IOException {
         TestWorlds.writeLevelDat(w);
         Files.createDirectories(w.resolve("dimensions/minecraft/overworld/region"));
-        Files.createSymbolicLink(w.resolve("dimensions/minecraft/same"), w.resolve("dimensions/minecraft/overworld"));
-        Files.createSymbolicLink(w.resolve("dimensions/minecraft/overworld/up"), w);
+        TestFiles.link(w.resolve("dimensions/minecraft/same"), w.resolve("dimensions/minecraft/overworld"));
+        TestFiles.link(w.resolve("dimensions/minecraft/overworld/up"), w);
 
         assertThat(WorldScanner.scan(w).storageDirs())
                 .containsExactly(new StorageDir(w.resolve("dimensions/minecraft/overworld/region"), StorageType.CHUNK));
@@ -99,9 +104,9 @@ class WorldScannerTest {
                 TestWorlds.writeLevelDat(w);
                 Path overworld = Files.createDirectories(w.resolve(TestWorlds.OVERWORLD));
                 Files.createDirectories(overworld.resolve(target));
-                Files.createSymbolicLink(overworld.resolve(storage), overworld.resolve(target));
+                TestFiles.link(overworld.resolve(storage), overworld.resolve(target));
                 Files.createDirectories(w.resolve(target)); // the same at the top of the world
-                Files.createSymbolicLink(w.resolve(storage), w.resolve(target));
+                TestFiles.link(w.resolve(storage), w.resolve(target));
 
                 assertThat(WorldScanner.scan(w).storageDirs()).extracting(StorageDir::dir)
                         .containsExactly(overworld.resolve(storage), w.resolve(storage));
@@ -112,13 +117,14 @@ class WorldScannerTest {
     /** Whatever else at the top of the world leads there, a dimension is found as one. */
     @Test
     void linksAtTheTopOfTheWorldDoNotHideDimensions(@TempDir Path dir) throws IOException {
+        TestFiles.assumePosix(dir);
         for (String name : List.of("0", "DIM-1", "a", "backup", "zz")) {
             for (String target : List.of("dimensions", "dimensions/ns", "dimensions/ns/poi")) {
                 Path w = dir.resolve(name + "-" + target.replace('/', '-'));
                 TestWorlds.writeLevelDat(w);
                 Path region = Files.createDirectories(w.resolve("dimensions/ns/poi/region")); // of the dimension ns:poi
                 Path closed = Files.createDirectories(w.resolve("dimensions/ns/poi/b/region")); // of ns:poi/b
-                Files.createSymbolicLink(w.resolve(name), w.resolve(target));
+                TestFiles.link(w.resolve(name), w.resolve(target));
                 Files.setPosixFilePermissions(closed, Set.of());
                 try {
                     assumeFalse(Files.isReadable(closed), "running as a user that may read everything");
@@ -140,12 +146,13 @@ class WorldScannerTest {
 
     @Test
     void aClosedFolderIsAnErrorWhereADimensionMayBeWhateverElseLeadsToIt(@TempDir Path dir) throws IOException {
+        TestFiles.assumePosix(dir);
         for (String target : List.of("a", "z")) {
             Path w = dir.resolve(target);
             TestWorlds.writeLevelDat(w);
             Path closed = Files.createDirectories(w.resolve("dimensions/ns").resolve(target));
             Path region = Files.createDirectories(w.resolve("dimensions/ns/m/region"));
-            Files.createSymbolicLink(region.resolve("elsewhere"), closed);
+            TestFiles.link(region.resolve("elsewhere"), closed);
             Files.setPosixFilePermissions(closed, Set.of());
             try {
                 assumeFalse(Files.isReadable(closed), "running as a user that may read everything");
@@ -165,7 +172,7 @@ class WorldScannerTest {
         Path region = w.resolve(TestWorlds.OVERWORLD).resolve("region");
         Files.move(region, region.resolveSibling("nvme"));
         var recorded = TestWorlds.allRawChunks(w);
-        Files.createSymbolicLink(region, region.resolveSibling("nvme"));
+        TestFiles.link(region, region.resolveSibling("nvme"));
 
         CliRun convert = CliRun.of("convert", w);
         assertThat(convert.exit()).as(convert.all()).isZero();
@@ -181,6 +188,7 @@ class WorldScannerTest {
 
     @Test
     void aFolderThatCannotBeReadDoesNotHideTheRestOfTheWorld(@TempDir Path w) throws IOException {
+        TestFiles.assumePosix(w);
         TestWorlds.synthetic(w);
         List<Path> closed = List.of(w.resolve("lost+found"),
                 w.resolve(TestWorlds.OVERWORLD).resolve("region/lost+found"), w.resolve(TestWorlds.NETHER));
@@ -194,7 +202,7 @@ class WorldScannerTest {
 
             WorldScanner.Scan scan = WorldScanner.scan(w);
             assertThat(scan.storageDirs()).hasSize(3);
-            assertThat(scan.unreadable()).extracting(u -> w.relativize(u.dir()) + ":" + u.mayHoldRegions())
+            assertThat(scan.unreadable()).extracting(u -> slashes(w.relativize(u.dir())) + ":" + u.mayHoldRegions())
                     .containsExactlyInAnyOrder("lost+found:false", TestWorlds.OVERWORLD + "/region/lost+found:false",
                             TestWorlds.NETHER + ":true");
 
@@ -216,6 +224,7 @@ class WorldScannerTest {
     /** A folder with r but without x shows names, but not what they are: that must not look like an empty folder. */
     @Test
     void aStorageFolderThatMayBeListedButNotEnteredIsAnError(@TempDir Path w) throws IOException {
+        TestFiles.assumePosix(w);
         TestWorlds.synthetic(w);
         Path folder = w.resolve(TestWorlds.NETHER).resolve("region");
         Path parent = w.resolve(TestWorlds.OVERWORLD);

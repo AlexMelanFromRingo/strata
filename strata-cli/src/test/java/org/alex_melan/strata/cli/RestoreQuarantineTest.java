@@ -286,7 +286,7 @@ class RestoreQuarantineTest {
         Path txt = moved.resolve("strata/quarantine").resolve(REC.replace(".rec", ".txt"));
         String text = Files.readString(txt);
 
-        Files.writeString(txt, text.replace("minecraft/overworld", "mod/gone"));
+        Files.writeString(txt, text.replace(Path.of("minecraft/overworld").toString(), Path.of("mod/gone").toString()));
         CliRun gone = CliRun.of("restore-quarantine", moved, REC, "--apply");
         assertThat(gone.exit()).as(gone.all()).isEqualTo(1);
         assertThat(gone.err()).contains("dimensions/mod/gone/region");

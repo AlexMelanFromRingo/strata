@@ -1,5 +1,6 @@
 package org.alex_melan.strata.plugin;
 
+import static org.alex_melan.strata.format.testutil.TestFiles.OWN_THREAD;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -44,10 +45,11 @@ class ContainerRegistryTest {
             }
             return RegionBridge.open(backend.context(), type, backend.encoder(type), dir, x, z, sync);
         });
-        CompletableFuture<RegionBridge> slow = CompletableFuture.supplyAsync(() -> acquire(registry, 0));
+        CompletableFuture<RegionBridge> slow = CompletableFuture.supplyAsync(() -> acquire(registry, 0), OWN_THREAD);
         opening.await();
         try {
-            RegionBridge other = CompletableFuture.supplyAsync(() -> acquire(registry, 1)).get(5, TimeUnit.SECONDS);
+            RegionBridge other = CompletableFuture.supplyAsync(() -> acquire(registry, 1), OWN_THREAD)
+                    .get(5, TimeUnit.SECONDS);
             assertThat(registry.openCount()).isEqualTo(1);
             registry.release(other);
         } finally {
@@ -169,7 +171,7 @@ class ContainerRegistryTest {
         holder.start();
         held.await();
         try {
-            assertThat(CompletableFuture.supplyAsync(registry::openCount).get(5, TimeUnit.SECONDS)).isZero();
+            assertThat(CompletableFuture.supplyAsync(registry::openCount, OWN_THREAD).get(5, TimeUnit.SECONDS)).isZero();
         } finally {
             done.countDown();
             holder.join();

@@ -3,7 +3,6 @@ package org.alex_melan.strata.cli;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -13,6 +12,7 @@ import java.util.function.Consumer;
 import org.alex_melan.strata.cli.WorldScanner.NotAWorldException;
 import org.alex_melan.strata.cli.WorldScanner.RegionFiles;
 import org.alex_melan.strata.cli.WorldScanner.StorageDir;
+import org.alex_melan.strata.format.AtomicMove;
 import org.alex_melan.strata.format.FolderSync;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
@@ -294,7 +294,7 @@ final class SalvageCommand extends WorldCommand {
                 throw new IOException("changed while it was being salvaged (is a server running on this world?);"
                         + " nothing was replaced");
             }
-            Files.move(tmp, strata, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            AtomicMove.move(tmp, strata);
         } catch (Throwable t) {
             Disk.deleteQuietly(tmp, t);
             throw t;

@@ -13,6 +13,7 @@ import org.alex_melan.strata.format.guard.WorldGuard;
 import org.alex_melan.strata.format.nbt.CompoundTag;
 import org.alex_melan.strata.format.nbt.NbtIo;
 import org.alex_melan.strata.format.nbt.StringTag;
+import org.alex_melan.strata.format.testutil.TestFiles;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -243,7 +244,7 @@ class StrataBootstrapTest {
         Path locked = Files.createDirectories(world.resolve("dimensions/minecraft/the_end"));
         Files.writeString(config, "mode: OFF\n");
         try {
-            org.junit.jupiter.api.Assumptions.assumeTrue(PluginGlueTest.lockOut(locked), "permissions do not apply");
+            org.junit.jupiter.api.Assumptions.assumeTrue(TestFiles.lockOut(locked), "permissions do not apply");
 
             StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD);
 
@@ -251,7 +252,7 @@ class StrataBootstrapTest {
                     .contains("assumes it does"));
             assertStaysArmed(handover, "'mode' is OFF");
         } finally {
-            PluginGlueTest.unlock(locked);
+            TestFiles.unlock(locked);
         }
     }
 
@@ -261,14 +262,14 @@ class StrataBootstrapTest {
         Files.delete(world.resolve("dimensions/minecraft/overworld/region/r.0.0.strata"));
         Path lostAndFound = Files.createDirectories(world.resolve("lost+found"));
         try {
-            org.junit.jupiter.api.Assumptions.assumeTrue(PluginGlueTest.lockOut(lostAndFound), "permissions");
+            org.junit.jupiter.api.Assumptions.assumeTrue(TestFiles.lockOut(lostAndFound), "permissions");
 
             bootstrap(TESTED_BUILD);
 
             assertThat(WorldGuard.isArmed(world)).isFalse();
             assertThat(log.warnings()).isEmpty();
         } finally {
-            PluginGlueTest.unlock(lostAndFound);
+            TestFiles.unlock(lostAndFound);
         }
     }
 
@@ -300,7 +301,7 @@ class StrataBootstrapTest {
     void aDimensionBehindABrokenLinkIsNotAReasonToDropTheGuard() throws IOException {
         // the disk with the nether is not mounted: "no Strata data" would be a guess, and the guard would go for good
         Files.delete(world.resolve("dimensions/minecraft/overworld/region/r.0.0.strata"));
-        Files.createSymbolicLink(world.resolve("dimensions/minecraft/the_nether"), server.resolve("not-mounted"));
+        TestFiles.link(world.resolve("dimensions/minecraft/the_nether"), server.resolve("not-mounted"));
         Files.writeString(config, "mode: OFF\n");
 
         StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD);

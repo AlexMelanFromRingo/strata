@@ -1,6 +1,5 @@
 package org.alex_melan.strata.format.dict;
 
-import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
 import static java.nio.file.StandardOpenOption.CREATE_NEW;
 import static java.nio.file.StandardOpenOption.WRITE;
 
@@ -31,6 +30,7 @@ import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import org.alex_melan.strata.format.AtomicMove;
 import org.alex_melan.strata.format.FolderSync;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.StrataFormatException;
@@ -416,7 +416,7 @@ public final class DictionaryStore implements DictionaryResolver {
             return null;
         }
         Path aside = asideName(damaged.file());
-        Files.move(damaged.file(), aside, ATOMIC_MOVE);
+        AtomicMove.move(damaged.file(), aside);
         FolderSync.forceEntryOf(aside);
         return aside;
     }
@@ -614,7 +614,7 @@ public final class DictionaryStore implements DictionaryResolver {
                 }
                 ch.force(true);
             }
-            Files.move(tmp, target, ATOMIC_MOVE);
+            AtomicMove.move(tmp, target);
         } catch (Throwable t) {
             try {
                 Files.deleteIfExists(tmp);

@@ -19,6 +19,7 @@ import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
 import org.alex_melan.strata.format.anvil.AnvilRegionWriter;
 import org.alex_melan.strata.format.container.ChunkEntry;
+import org.alex_melan.strata.format.testutil.TestFiles;
 import org.alex_melan.strata.plugin.TestSupport.CapturedLog;
 import org.alex_melan.strata.plugin.TestSupport.FakeShutdown;
 import org.junit.jupiter.api.AfterEach;
@@ -171,7 +172,7 @@ class OnlineToolsTest {
     @Test
     void verifyFollowsLinksToDimensionsAndRefusesToGuessBehindABrokenOne(@TempDir Path disk) throws IOException {
         Path entities = Files.createDirectories(disk.resolve("the_end/entities"));
-        Files.createSymbolicLink(dir("dimensions/minecraft").resolve("the_end"), entities.getParent());
+        TestFiles.link(dir("dimensions/minecraft").resolve("the_end"), entities.getParent());
         backend(Mode.LAZY);
         RegionBridge bridge = backend.acquire(StorageType.ENTITIES,
                 world.resolve("dimensions/minecraft/the_end/entities"), 0, 0, false);

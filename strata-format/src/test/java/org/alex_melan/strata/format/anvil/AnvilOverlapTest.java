@@ -28,6 +28,7 @@ import org.alex_melan.strata.format.nbt.NbtIo;
 import org.alex_melan.strata.format.nbt.NumericTags.IntTag;
 import org.alex_melan.strata.format.nbt.NumericTags.LongTag;
 import org.alex_melan.strata.format.nbt.StringTag;
+import org.alex_melan.strata.format.testutil.TestFiles;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
@@ -641,7 +642,7 @@ class AnvilOverlapTest {
                 } catch (IOException e) {
                     throw new RuntimeException(e);
                 }
-            }).get()).isEqualTo(b);
+            }, TestFiles.OWN_THREAD).get()).isEqualTo(b);
             assertThat(r.readRaw(0, 0)).isEqualTo(chunkAt(0, 0));
             assertThat(r.storage(1, 0)).isNotNull();
         }

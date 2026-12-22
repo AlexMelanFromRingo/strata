@@ -1,9 +1,13 @@
 name: release
 
-# A tag v1.2.3 publishes a release with the jars that this workflow has built from it.
+# Publishes a release for a tag that exists already, with the jars that this workflow has built from it. Started by hand:
+# Actions, release, Run workflow. The notes are in .github/releases/<tag>.md.
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The tag to release, such as v1.2.3"
+        required: true
 
 permissions:
   contents: write
@@ -14,6 +18,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
@@ -22,15 +28,15 @@ jobs:
         with:
           cache-disabled: true
       - name: Build and test
-        run: ./gradlew build --stacktrace
+        run: ./gradlew build
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag }}
         run: |
           version="${TAG#v}"
           plugin="strata-plugin/build/libs/strata-$version.jar"
           cli="strata-cli/build/libs/strata-cli-$version.jar"
           mkdir release && cp "$plugin" "$cli" release/
           (cd release && sha256sum *.jar > SHA256SUMS)
-          gh release create "$TAG" release/* --title "Strata $version" --notes-file ".github/releases/$TAG.md"
+          gh release create "$TAG" release/* --verify-tag --title "Strata $version" --notes-file ".github/releases/$TAG.md"

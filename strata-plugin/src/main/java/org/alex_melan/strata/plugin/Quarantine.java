@@ -1,6 +1,5 @@
 package org.alex_melan.strata.plugin;
 
-import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
 import static java.nio.file.StandardOpenOption.CREATE_NEW;
 import static java.nio.file.StandardOpenOption.READ;
 import static java.nio.file.StandardOpenOption.WRITE;
@@ -21,6 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongSupplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import org.alex_melan.strata.format.AtomicMove;
 import org.alex_melan.strata.format.MissingDictionaryException;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.codec.CodecId;
@@ -311,7 +311,7 @@ final class Quarantine {
             if (Files.exists(target)) {
                 throw new FileAlreadyExistsException(target.toString());
             }
-            Files.move(tmp, target, ATOMIC_MOVE);
+            AtomicMove.move(tmp, target);
         } finally {
             Files.deleteIfExists(tmp);
         }

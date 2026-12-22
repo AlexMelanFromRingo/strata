@@ -3,7 +3,6 @@ package org.alex_melan.strata.cli;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
@@ -15,6 +14,7 @@ import org.alex_melan.strata.cli.MergedRegion.Chunk;
 import org.alex_melan.strata.cli.MergedRegion.ChunkProblem;
 import org.alex_melan.strata.cli.WorldScanner.RegionFiles;
 import org.alex_melan.strata.cli.WorldScanner.StorageDir;
+import org.alex_melan.strata.format.AtomicMove;
 import org.alex_melan.strata.format.FolderSync;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.codec.ChunkCodec;
@@ -52,7 +52,7 @@ import picocli.CommandLine.ParameterException;
  *       readers: a chunk that cannot be read in full stops the region, never becomes "no chunk".
  *   <li>The temporary file is closed (forced to disk), opened again with new readers and compared with the merged
  *       region it was made from: the same slots, byte-identical chunks, the same timestamps.
- *   <li>{@code ATOMIC_MOVE} it over the {@code .strata} (if the old one is still as it was) and sync the folder.
+ *   <li>{@link AtomicMove} it over the {@code .strata} (if the old one is still as it was) and sync the folder.
  *   <li>Only then delete the {@code .mca} and after it its {@code .mcc} files (not with {@code --keep-original}), and
  *       only if they are still as they were when the region was read. Each deletion is forced to disk before the next
  *       kind of file goes.
@@ -363,7 +363,7 @@ final class ConvertCommand extends WorldCommand {
                 if (strata != null && dropped != null) {
                     Objects.requireNonNull(quarantine).keepStrata(strata, dropped);
                 }
-                Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
+                AtomicMove.move(tmp, target);
                 folderSync.force(region.storage().dir());
             } catch (Throwable t) {
                 Disk.deleteQuietly(tmp, t);

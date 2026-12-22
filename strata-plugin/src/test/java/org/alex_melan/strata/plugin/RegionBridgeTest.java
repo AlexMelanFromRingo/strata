@@ -34,6 +34,7 @@ import org.alex_melan.strata.format.container.RegionContainer;
 import org.alex_melan.strata.format.nbt.CompoundTag;
 import org.alex_melan.strata.format.nbt.NbtIo;
 import org.alex_melan.strata.format.nbt.NumericTags.IntTag;
+import org.alex_melan.strata.format.testutil.TestFiles;
 import org.alex_melan.strata.plugin.TestSupport.CapturedLog;
 import org.alex_melan.strata.plugin.TestSupport.FakeShutdown;
 import org.junit.jupiter.api.AfterEach;
@@ -187,7 +188,7 @@ class RegionBridgeTest {
                 .matches("(region|entities|poi)-r\\.(-?\\d{1,9})\\.(-?\\d{1,9})-(\\d{1,4})-\\d+(-\\d+)?\\.rec");
         String text = Files.readString(rec.resolveSibling(rec.getFileName().toString().replace(".rec", ".txt")));
         assertThat(text).containsPattern("(?m)^file: " + java.util.regex.Pattern.quote(
-                strataFile().toAbsolutePath().toString()) + "$");
+                strataFile().toRealPath().toString()) + "$");
         java.util.regex.Matcher written = java.util.regex.Pattern
                 .compile("(?m)^codec: .*, written at: (\\S+)$").matcher(text);
         assertThat(written.find()).isTrue();
@@ -450,7 +451,7 @@ class RegionBridgeTest {
         assertThatThrownBy(() -> bridge.openRead(2, 0).read()).isInstanceOf(IOException.class);
 
         assertThat(shutdown.reasons).singleElement().satisfies(r -> assertThat(r).contains("11111111")
-                .contains("dictionar").contains("on-corrupt-chunk").contains("strata/dicts"));
+                .contains("dictionar").contains("on-corrupt-chunk").contains(Path.of("strata/dicts").toString()));
     }
 
     @Test
@@ -562,7 +563,7 @@ class RegionBridgeTest {
             assertThat(c.garbageBytes()).isZero();
         }
         assertThat(log.messages(Level.INFO)).anySatisfy(m -> assertThat(m)
-                .matches("Compacted region/r\\.0\\.0\\.strata: \\d+ -> \\d+ bytes"));
+                .matches("Compacted region[/\\\\]r\\.0\\.0\\.strata: \\d+ -> \\d+ bytes"));
     }
 
     @Test
@@ -894,7 +895,7 @@ class RegionBridgeTest {
     @Test
     void twoPathsToOneFolderShareTheBridge() throws IOException {
         backend(config(Mode.LAZY));
-        Path link = Files.createSymbolicLink(world.resolve("link"), regionDir());
+        Path link = TestFiles.link(world.resolve("link"), regionDir());
         RegionBridge first = backend.acquire(CHUNK, regionDir(), 0, 0, false);
         RegionBridge second = backend.acquire(CHUNK, link, 0, 0, false);
 

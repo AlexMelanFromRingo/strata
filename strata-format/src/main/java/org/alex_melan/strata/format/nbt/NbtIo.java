@@ -1,7 +1,5 @@
 package org.alex_melan.strata.format.nbt;
 
-import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
-import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
 import static java.nio.file.StandardOpenOption.CREATE_NEW;
 import static java.nio.file.StandardOpenOption.READ;
 import static java.nio.file.StandardOpenOption.WRITE;
@@ -34,6 +32,7 @@ import java.util.Set;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 import java.util.zip.ZipException;
+import org.alex_melan.strata.format.AtomicMove;
 import org.alex_melan.strata.format.FolderSync;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.nbt.ArrayTags.ByteArrayTag;
@@ -453,7 +452,7 @@ public final class NbtIo {
     /**
      * Writes {@code root} (with the empty root name, as Minecraft does) gzip-compressed to {@code file}: into a new
      * temporary file of this call's own ({@code <file>.<random>.strata.tmp}, created exclusively), forced to disk, then
-     * moved over {@code file} with {@code ATOMIC_MOVE} and {@code REPLACE_EXISTING}. A reader sees the old file or the
+     * moved over {@code file} in one step ({@link AtomicMove}). A reader sees the old file or the
      * new one, never a mix; on any failure up to the move the temporary file is deleted and {@code file} is left as it
      * was. If forcing the folder fails afterwards, {@code file} is the new one but a power loss may bring the old one
      * back; that is thrown, too. Writers that share no lock (the plugin's classes loaded twice after {@code /reload})
@@ -488,7 +487,7 @@ public final class NbtIo {
             if (replaced != null) {
                 copyOwnership(replaced, tmp);
             }
-            Files.move(tmp, file, ATOMIC_MOVE, REPLACE_EXISTING);
+            AtomicMove.move(tmp, file);
         } catch (Throwable t) {
             try {
                 Files.deleteIfExists(tmp);

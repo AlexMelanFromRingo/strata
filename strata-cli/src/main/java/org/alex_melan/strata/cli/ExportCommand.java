@@ -6,7 +6,6 @@ import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -22,6 +21,7 @@ import org.alex_melan.strata.cli.MergedRegion.Chunk;
 import org.alex_melan.strata.cli.MergedRegion.ChunkProblem;
 import org.alex_melan.strata.cli.WorldScanner.RegionFiles;
 import org.alex_melan.strata.cli.WorldScanner.StorageDir;
+import org.alex_melan.strata.format.AtomicMove;
 import org.alex_melan.strata.format.FolderSync;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
@@ -59,7 +59,7 @@ import picocli.CommandLine.ParameterException;
  *       {@code r.<x>.<z>.export.tmp} next to the region file: nothing the world uses is touched yet. The new
  *       {@code .mca} is then read back from there and compared with the merged region it was made from.
  *   <li>Only then, and if the old {@code .mca} (or its absence) and the {@code .strata} are still as they were, are the
- *       {@code .mcc} files and the {@code .mca} moved into the world ({@code ATOMIC_MOVE}, the
+ *       {@code .mcc} files and the {@code .mca} moved into the world ({@link AtomicMove}, the
  *       {@code .mca} last, replacing the old one), the old {@code .mcc} files that the new {@code .mca} does not refer
  *       to are deleted (the ones the old header listed, and dead data, each of which gets an {@code info:} line), and
  *       the staging folder is removed. A chunk that
@@ -572,11 +572,11 @@ final class ExportCommand extends WorldCommand {
         for (Path external : externalFiles(staged)) {
             newExternals.add(String.valueOf(external.getFileName()));
             Path target = dir.resolve(external.getFileName());
-            Files.move(external, target, StandardCopyOption.ATOMIC_MOVE);
+            AtomicMove.move(external, target);
             afterExternalMoved.accept(target);
         }
         afterExternalsMoved.accept(mca);
-        Files.move(staged, mca, StandardCopyOption.ATOMIC_MOVE);
+        AtomicMove.move(staged, mca);
         folderSync.force(dir);
         afterMcaMoved.accept(mca);
         return newExternals;

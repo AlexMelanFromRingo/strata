@@ -1,7 +1,5 @@
 package org.alex_melan.strata.format.container;
 
-import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
-import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
 import static java.nio.file.StandardOpenOption.CREATE_NEW;
 import static java.nio.file.StandardOpenOption.READ;
 import static java.nio.file.StandardOpenOption.WRITE;
@@ -27,6 +25,7 @@ import java.util.Optional;
 import java.util.function.IntPredicate;
 import java.util.function.LongFunction;
 import java.util.stream.IntStream;
+import org.alex_melan.strata.format.AtomicMove;
 import org.alex_melan.strata.format.FolderSync;
 import org.alex_melan.strata.format.NewerFormatException;
 import org.alex_melan.strata.format.StrataFormatException;
@@ -232,7 +231,7 @@ public final class RegionContainer implements AutoCloseable {
 
         /** Puts {@code from} in the place of {@code to} in one step. */
         default void replace(Path from, Path to) throws IOException {
-            Files.move(from, to, ATOMIC_MOVE, REPLACE_EXISTING);
+            AtomicMove.move(from, to);
         }
     }
 

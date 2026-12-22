@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import org.alex_melan.strata.format.testutil.TestFiles;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -58,16 +59,16 @@ class DimensionFoldersTest {
         Path sub = folder("minecraft/overworld/region/sub");
         Path region = folder("ns/poi/region");
         try {
-            Assumptions.assumeTrue(PluginGlueTest.lockOut(sub), "permissions do not apply here");
+            Assumptions.assumeTrue(TestFiles.lockOut(sub), "permissions do not apply here");
             assertThat(DimensionFolders.find(dimensions())).containsExactly(
                     dimensions().resolve("minecraft/overworld"), dimensions().resolve("ns/poi"));
 
-            PluginGlueTest.lockOut(region); // the region files of ns:poi may be in there
+            TestFiles.lockOut(region); // the region files of ns:poi may be in there
             assertThatThrownBy(() -> DimensionFolders.find(dimensions())).isInstanceOf(IOException.class)
                     .hasMessageContaining("ns/poi/region");
         } finally {
-            PluginGlueTest.unlock(sub);
-            PluginGlueTest.unlock(region);
+            TestFiles.unlock(sub);
+            TestFiles.unlock(region);
         }
     }
 
@@ -75,9 +76,9 @@ class DimensionFoldersTest {
     void linksAreFollowedAndALinkBackUpIsSkipped() throws IOException {
         Path disk = Files.createDirectories(tmp.resolve("disk/the_end/region"));
         Path minecraft = folder("minecraft");
-        Files.createSymbolicLink(minecraft.resolve("the_end"), disk.getParent());
-        Files.createSymbolicLink(minecraft.resolve("loop"), dimensions());
-        Files.createSymbolicLink(folder("minecraft/overworld/region").resolve("up"), dimensions());
+        TestFiles.link(minecraft.resolve("the_end"), disk.getParent());
+        TestFiles.link(minecraft.resolve("loop"), dimensions());
+        TestFiles.link(folder("minecraft/overworld/region").resolve("up"), dimensions());
 
         assertThat(DimensionFolders.find(dimensions())).containsExactly(
                 minecraft.resolve("overworld"), minecraft.resolve("the_end"));
@@ -86,7 +87,7 @@ class DimensionFoldersTest {
     @Test
     void aLinkThatLeadsNowhereIsNotAMissingDimension() throws IOException {
         // the disk with the nether is not mounted: whether there is Strata data cannot be told
-        Files.createSymbolicLink(folder("minecraft").resolve("the_nether"), tmp.resolve("disk/the_nether"));
+        TestFiles.link(folder("minecraft").resolve("the_nether"), tmp.resolve("disk/the_nether"));
 
         assertThatThrownBy(() -> DimensionFolders.find(dimensions())).isInstanceOf(IOException.class)
                 .hasMessageContaining("the_nether").hasMessageContaining("leads nowhere");
@@ -100,19 +101,19 @@ class DimensionFoldersTest {
         DimensionFolders.requireNoBrokenLink(world); // nothing there: nothing is broken
         Path gone = tmp.resolve("gone");
         for (String link : new String[] {"region", "poi", "DIM-1", "DIM1", "dimensions"}) {
-            Files.createSymbolicLink(world.resolve(link), gone);
+            TestFiles.link(world.resolve(link), gone);
             assertThatThrownBy(() -> DimensionFolders.requireNoBrokenLink(world)).as(link)
                     .isInstanceOf(IOException.class).hasMessageContaining(link);
             Files.delete(world.resolve(link));
         }
-        Files.createSymbolicLink(Files.createDirectories(world.resolve("DIM1")).resolve("entities"), gone);
+        TestFiles.link(Files.createDirectories(world.resolve("DIM1")).resolve("entities"), gone);
         assertThatThrownBy(() -> DimensionFolders.requireNoBrokenLink(world)).isInstanceOf(IOException.class)
                 .hasMessageContaining("entities");
         Files.delete(world.resolve("DIM1/entities"));
 
         // a link that no server reads region files through does not matter
-        Files.createSymbolicLink(world.resolve("backups"), gone);
-        Files.createSymbolicLink(folder("minecraft/overworld/region").resolve("old-copy"), gone);
+        TestFiles.link(world.resolve("backups"), gone);
+        TestFiles.link(folder("minecraft/overworld/region").resolve("old-copy"), gone);
         DimensionFolders.requireNoBrokenLink(world);
     }
 

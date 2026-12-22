@@ -28,6 +28,7 @@ import org.alex_melan.strata.format.nbt.NumericTags.IntTag;
 import org.alex_melan.strata.format.nbt.NumericTags.LongTag;
 import org.alex_melan.strata.format.nbt.StringTag;
 import org.alex_melan.strata.format.nbt.Tag;
+import org.alex_melan.strata.format.testutil.TestFiles;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -326,7 +327,7 @@ class WorldGuardTest {
 
     @Test
     void armKeepsThePermissionsOfLevelDat(@TempDir Path w) throws IOException {
-        Assumptions.assumeTrue(w.getFileSystem().supportedFileAttributeViews().contains("posix"));
+        TestFiles.assumePosix(w);
         Path levelDat = w.resolve("level.dat");
         NbtIo.writeGzipAtomic(levelDat, levelDat("main"));
         Files.setPosixFilePermissions(levelDat, PosixFilePermissions.fromString("rw-------")); // as Paper leaves it
@@ -368,11 +369,7 @@ class WorldGuardTest {
         Path disk = Files.createDirectories(elsewhere.resolve("disk2/poi"));
         Files.write(disk.resolve("r.5.5.strata"), new byte[1]);
         Files.createDirectories(other.resolve("dimensions/minecraft/the_end"));
-        try {
-            Files.createSymbolicLink(other.resolve("dimensions/minecraft/the_end/poi"), disk);
-        } catch (UnsupportedOperationException | IOException e) {
-            Assumptions.abort("symbolic links are not available here: " + e);
-        }
+        TestFiles.link(other.resolve("dimensions/minecraft/the_end/poi"), disk);
         assertThat(WorldGuard.hasStrataData(other)).isTrue(); // hosts move dimension folders to other disks
     }
 
@@ -423,13 +420,13 @@ class WorldGuardTest {
         }
         try {
             for (Path folder : locked) {
-                Assumptions.assumeTrue(lockOut(folder), "permissions do not apply here");
+                Assumptions.assumeTrue(TestFiles.lockOut(folder), "permissions do not apply here");
             }
 
             assertThat(WorldGuard.hasStrataData(w)).isFalse();
         } finally {
             for (Path folder : locked) {
-                unlock(folder);
+                TestFiles.unlock(folder);
             }
         }
     }
@@ -461,11 +458,11 @@ class WorldGuardTest {
         for (String place : List.of("dimensions/minecraft/overworld/poi", "dimensions/minecraft", "DIM1", "strata")) {
             Path folder = Files.createDirectories(w.resolve(place));
             try {
-                Assumptions.assumeTrue(lockOut(folder), "permissions do not apply here");
+                Assumptions.assumeTrue(TestFiles.lockOut(folder), "permissions do not apply here");
 
                 assertThatThrownBy(() -> WorldGuard.hasStrataData(w)).as(place).isInstanceOf(IOException.class);
             } finally {
-                unlock(folder);
+                TestFiles.unlock(folder);
             }
         }
     }
@@ -500,12 +497,12 @@ class WorldGuardTest {
         }
         Path unreadable = w.resolve("dimensions/ns/poi/region");
         try {
-            Assumptions.assumeTrue(lockOut(unreadable), "permissions do not apply here");
+            Assumptions.assumeTrue(TestFiles.lockOut(unreadable), "permissions do not apply here");
 
             assertThatThrownBy(() -> WorldGuard.hasStrataData(w))
                     .as("named like a storage folder: Strata data may be there").isInstanceOf(IOException.class);
         } finally {
-            unlock(unreadable);
+            TestFiles.unlock(unreadable);
         }
     }
 
@@ -517,12 +514,12 @@ class WorldGuardTest {
         for (String place : List.of("dimensions/ns/a/region", "dimensions/ns")) {
             Path folder = w.resolve(place);
             try {
-                Assumptions.assumeTrue(lockOut(folder), "permissions do not apply here");
+                Assumptions.assumeTrue(TestFiles.lockOut(folder), "permissions do not apply here");
                 Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("r--------")); // names only
 
                 assertThatThrownBy(() -> WorldGuard.hasStrataData(w)).as(place).isInstanceOf(IOException.class);
             } finally {
-                unlock(folder);
+                TestFiles.unlock(folder);
             }
         }
     }
@@ -531,14 +528,10 @@ class WorldGuardTest {
     void linksThatLeadBackUpEndTheScan(@TempDir Path w) throws IOException {
         NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
         Path region = Files.createDirectories(w.resolve("dimensions/ns/a/region"));
-        try {
-            Files.createSymbolicLink(region.resolve("up"), w.resolve("dimensions"));
-            Files.createSymbolicLink(w.resolve("dimensions/ns/again"), w.resolve("dimensions/ns"));
-            Files.createSymbolicLink(w.resolve("dimensions/ns/nowhere"), w.resolve("missing"));
-            Files.createSymbolicLink(w.resolve("dimensions/ns/itself"), w.resolve("dimensions/ns/itself"));
-        } catch (UnsupportedOperationException | IOException e) {
-            Assumptions.abort("no symbolic links here");
-        }
+        TestFiles.link(region.resolve("up"), w.resolve("dimensions"));
+        TestFiles.link(w.resolve("dimensions/ns/again"), w.resolve("dimensions/ns"));
+        TestFiles.link(w.resolve("dimensions/ns/nowhere"), w.resolve("missing"));
+        TestFiles.link(w.resolve("dimensions/ns/itself"), w.resolve("dimensions/ns/itself"));
         assertThat(WorldGuard.hasStrataData(w)).isFalse();
 
         Files.createDirectories(w.resolve("dimensions/ns/z/region"));
@@ -565,7 +558,7 @@ class WorldGuardTest {
                     if (parent.endsWith("region")) {
                         link = Files.createDirectories(w.resolve("dimensions/ns/b")).resolve(storage);
                     }
-                    link(link, disk);
+                    TestFiles.link(link, disk);
                     assertThat(WorldGuard.hasStrataData(w)).as(as).isFalse();
 
                     Files.write(disk.resolve("r.0.0.strata"), new byte[1]);
@@ -584,25 +577,17 @@ class WorldGuardTest {
                 Path w = dir.resolve(target + "-" + inside);
                 Path folder = Files.createDirectories(w.resolve("dimensions/ns").resolve(target));
                 Path region = Files.createDirectories(w.resolve("dimensions/ns/m/region"));
-                link(region.resolve("elsewhere"), folder);
+                TestFiles.link(region.resolve("elsewhere"), folder);
                 Path closed = inside ? Files.createDirectories(folder.resolve("b")) : folder;
                 try {
-                    Assumptions.assumeTrue(lockOut(closed), "permissions do not apply here");
+                    Assumptions.assumeTrue(TestFiles.lockOut(closed), "permissions do not apply here");
 
                     assertThatThrownBy(() -> WorldGuard.hasStrataData(w)).as(w.toString())
                             .isInstanceOf(IOException.class);
                 } finally {
-                    unlock(closed);
+                    TestFiles.unlock(closed);
                 }
             }
-        }
-    }
-
-    private static void link(Path link, Path target) {
-        try {
-            Files.createSymbolicLink(link, target);
-        } catch (UnsupportedOperationException | IOException e) {
-            Assumptions.abort("no symbolic links here");
         }
     }
 
@@ -661,11 +646,11 @@ class WorldGuardTest {
         Path inside = Files.createDirectories(region.resolve("old"));
         Files.write(inside.resolve("r.0.0.strata"), new byte[1]); // not a storage folder of a dimension
         try {
-            Assumptions.assumeTrue(lockOut(inside), "permissions do not apply here");
+            Assumptions.assumeTrue(TestFiles.lockOut(inside), "permissions do not apply here");
 
             assertThat(WorldGuard.hasStrataData(w)).isFalse(); // neither walked into nor failed on
         } finally {
-            unlock(inside);
+            TestFiles.unlock(inside);
         }
         Files.write(region.resolve("r.0.0.strata"), new byte[1]);
         assertThat(WorldGuard.hasStrataData(w)).isTrue();
@@ -676,11 +661,11 @@ class WorldGuardTest {
         NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
         Path folder = Files.createDirectories(w.resolve("dimensions/foo/bar/baz"));
         try {
-            Assumptions.assumeTrue(lockOut(folder), "permissions do not apply here");
+            Assumptions.assumeTrue(TestFiles.lockOut(folder), "permissions do not apply here");
 
             assertThatThrownBy(() -> WorldGuard.hasStrataData(w)).isInstanceOf(IOException.class);
         } finally {
-            unlock(folder);
+            TestFiles.unlock(folder);
         }
     }
 
@@ -691,18 +676,6 @@ class WorldGuardTest {
         Files.write(region.resolve("r.0.0.strata"), new byte[1]);
         assertThat(WorldGuard.storageFolderHoldsStrataData(region)).isTrue();
         assertThat(WorldGuard.storageFolderHoldsStrataData(w.resolve("missing"))).isFalse();
-    }
-
-    private static boolean lockOut(Path folder) throws IOException {
-        if (!folder.getFileSystem().supportedFileAttributeViews().contains("posix")) {
-            return false;
-        }
-        Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("---------"));
-        return !Files.isReadable(folder);
-    }
-
-    private static void unlock(Path folder) throws IOException {
-        Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("rwx------"));
     }
 
     @Test

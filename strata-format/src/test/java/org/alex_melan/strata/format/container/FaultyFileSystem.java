@@ -14,6 +14,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.function.IntPredicate;
+import org.alex_melan.strata.format.testutil.TestFiles;
 
 /**
  * A {@link RegionContainer.ChannelFactory} for tests: its channels count the bytes they read, log every write and
@@ -189,7 +190,7 @@ final class FaultyFileSystem implements RegionContainer.ChannelFactory {
                 opensBeforeFailure -= opensBeforeFailure > 0 ? 1 : 0;
             }
         }
-        return new FaultyChannel(FileChannel.open(p, o), folder);
+        return new FaultyChannel(folder ? TestFiles.openFolder(p, o) : FileChannel.open(p, o), folder);
     }
 
     @Override

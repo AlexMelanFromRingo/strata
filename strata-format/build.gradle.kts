@@ -12,4 +12,7 @@ dependencies {
     // Provided by Paper at runtime in the plugin; bundled by the CLI. Tests read Anvil lz4 data.
     compileOnly("at.yawk.lz4:lz4-java:1.10.1")
     testImplementation("at.yawk.lz4:lz4-java:1.10.1")
+
+    testFixturesImplementation(platform("org.junit:junit-bom:6.1.3"))
+    testFixturesImplementation("org.junit.jupiter:junit-jupiter-api")
 }

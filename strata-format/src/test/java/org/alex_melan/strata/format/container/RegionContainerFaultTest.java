@@ -18,6 +18,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.codec.EncodedChunk;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 /** I/O operations that fail one at a time: what the container promises holds, and the next call goes on. */
@@ -310,6 +312,7 @@ class RegionContainerFaultTest {
     }
 
     @Test
+    @DisabledOnOs(value = OS.WINDOWS, disabledReason = "a file that is open cannot be replaced there")
     void aFileReplacedWhileItWasOpenIsReportedAsThatNotAsDamage(@TempDir Path dir) throws Exception {
         // verify --allow-live while the server compacts: after an interrupt the old index would meet the new file.
         Path file = dir.resolve(RegionContainer.fileName(0, 0));

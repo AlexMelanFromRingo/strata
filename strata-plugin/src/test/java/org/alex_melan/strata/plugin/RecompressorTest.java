@@ -1,5 +1,6 @@
 package org.alex_melan.strata.plugin;
 
+import static org.alex_melan.strata.format.testutil.TestFiles.OWN_THREAD;
 import static org.alex_melan.strata.plugin.TestSupport.NOW;
 import static org.alex_melan.strata.plugin.TestSupport.config;
 import static org.alex_melan.strata.plugin.TestSupport.corruptBody;
@@ -531,7 +532,7 @@ class RecompressorTest {
                 } catch (IOException e) {
                     throw new UncheckedIOException(e);
                 }
-            });
+            }, OWN_THREAD);
             try {
                 assertThat(theirs.get(20, TimeUnit.SECONDS)).isSameAs(ours);
             } finally {
