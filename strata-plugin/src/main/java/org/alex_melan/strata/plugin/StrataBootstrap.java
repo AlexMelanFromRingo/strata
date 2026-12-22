@@ -53,7 +53,10 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>A world another server holds ({@link SessionLock}: its {@code session.lock} is locked, or cannot be checked) is
  * left exactly as it is, armed or not, with a warning: Paper then refuses it on its own lock (ruling R18). Otherwise
- * the bootstrapper holds that lock while it reads and writes {@code level.dat}, and releases it before Paper takes it.
+ * the bootstrapper holds that lock while it reads and writes {@code level.dat}, and releases it before returning. Paper
+ * takes it only later in {@code Main} (26.3 lines 98 to 175, 26.1.2 lines 97 to 170: {@code Bootstrap.bootStrap()},
+ * the EULA check, {@code Services.create} and, in 26.3, {@code JsonRpc.create} run in between, probably seconds); a
+ * server started on the world in that gap finds the guard lifted, a gap ruling T12-a accepts.
  *
  * <p><b>Known limits (accepted, ruling T12-a).</b> From here until the server has started, {@code level.dat} is
  * unarmed on disk: a {@code kill -9} or power loss then leaves the world openable without Strata (see
@@ -131,7 +134,8 @@ public final class StrataBootstrap implements PluginBootstrap {
             return new Handover(exitGuard, launch, null); // a new world: nothing is protected
         }
         // R18: never touch the level.dat of a world another server holds. The probe keeps session.lock while the
-        // guard is decided and written, and releases it before returning: Paper takes it right after the bootstrappers.
+        // guard is decided and written, and releases it before returning, so that Paper can take it later in Main
+        // (after Bootstrap.bootStrap, the EULA check, Services.create: probably seconds; that gap is accepted, T12-a).
         try (SessionLock lock = SessionLock.probe(root)) {
             if (lock.inUse()) {
                 log.warning(world + " is in use by another process (" + lock.describe() + "). Strata leaves its"

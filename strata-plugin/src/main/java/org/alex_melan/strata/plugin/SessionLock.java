@@ -16,16 +16,21 @@ import org.jspecify.annotations.Nullable;
 /**
  * Whether a server holds a world, told by its {@code session.lock} (ruling R18). A server keeps an exclusive lock on
  * that file for as long as it has the world open (Paper's {@code DirectoryLock}: a {@code WRITE} channel and
- * {@code tryLock()}, taken in {@code Main} right after the plugin bootstrappers). Strata must not write the
- * {@code level.dat} of a world that another server holds: that server rewrites the file on every save, and a copy
- * written in between would replace its newer one, or lift its guard.
+ * {@code tryLock()}, taken in {@code Main} by {@code validateAndCreateAccess}, after the plugin bootstrappers).
+ * Strata must not write the {@code level.dat} of a world that another server holds: that server rewrites the file on
+ * every save, and a copy written in between would replace its newer one, or lift its guard.
+ *
+ * <p>Between the bootstrappers and that lock, {@code Main} runs {@code Bootstrap.bootStrap()}, the EULA check,
+ * {@code Services.create} and (26.3) {@code JsonRpc.create}: Paper 26.3 {@code Main} lines 98 to 175, 26.1.2 lines 97
+ * to 170, probably seconds. A server started on the world in that gap meets no lock and finds the guard lifted;
+ * ruling T12-a accepts that gap.
  *
  * <p>{@link #probe} opens the file with {@code WRITE} (never creating it: a missing file means no server has opened the
  * world, the first start) and tries the same lock:
  *
  * <ul>
  *   <li>{@link State#FREE}: the lock is taken, and held until {@link #close()}, so that no server opens the world while
- *       the guard is written; then released, before Paper takes it.
+ *       the guard is written; then released, so that Paper can take it (see the gap above).
  *   <li>{@link State#HELD_ELSEWHERE}: another process holds it.
  *   <li>{@link State#HELD_IN_THIS_JVM}: a channel of this JVM holds it ({@code OverlappingFileLockException}). The
  *       probe's channel is then deliberately never closed: on Linux (POSIX record locks) closing <i>any</i> channel of

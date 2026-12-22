@@ -215,6 +215,70 @@ class GuardKeeperTest {
     }
 
     @Test
+    void atExitWithoutAServerAWorldThisJvmHoldsIsArmedAndKeepsItsLock(@TempDir Path scratch) throws Exception {
+        // Paper took session.lock in Main, then returned before creating the server (e.g. datapacks failed)
+        serverCreated.set(false);
+        ExitGuard bootstrapOnly = exitGuard(Duration.ofSeconds(30));
+        bootstrapOnly.add(world);
+        Path lockFile = Files.write(world.resolve("session.lock"), new byte[3]);
+        try (java.nio.channels.FileChannel paper = java.nio.channels.FileChannel.open(lockFile,
+                java.nio.file.StandardOpenOption.WRITE);
+                java.nio.channels.FileLock held = paper.lock()) {
+
+            bootstrapOnly.run();
+
+            assertThat(WorldGuard.isArmed(world)).isTrue();
+            assertThat(held.isValid()).isTrue();
+            assertThat(OtherProcessLock.heldForOthers(lockFile, scratch)).isTrue();
+        }
+    }
+
+    // ---- R18 on the path where the server was created: /stop releases session.lock before the exit hook runs -------
+
+    /** The /stop case: the plugin was disabled, then Paper's final save wrote level.dat (unarmed). */
+    private void serverStoppedAfterItsFinalSave(long time) throws IOException {
+        keeper.protect(world);
+        keeper.activate();
+        keeper.disable();
+        keeper.close(); // no watcher: only the exit hook is left
+        paperSave(world, time);
+    }
+
+    @Test
+    void atExitAWorldAnotherServerHoldsByNowIsLeftAsItIs(@TempDir Path scratch) throws Exception {
+        serverStoppedAfterItsFinalSave(7);
+        Path lockFile = Files.write(world.resolve("session.lock"), new byte[3]);
+        byte[] levelDat = Files.readAllBytes(world.resolve("level.dat"));
+
+        // Paper closed the world (storageSource.close released session.lock) before System.exit ran the hook, and
+        // another server opened it in between
+        try (OtherProcessLock other = OtherProcessLock.hold(lockFile, scratch)) {
+            exit.run();
+        }
+
+        assertThat(world.resolve("level.dat")).hasBinaryContent(levelDat);
+        assertThat(log.warnings()).anySatisfy(m -> assertThat(m).contains("in use by another process")
+                .contains("unprotected"));
+    }
+
+    @Test
+    void atExitAWorldThisJvmStillHoldsIsArmedAndKeepsItsLock(@TempDir Path scratch) throws Exception {
+        serverStoppedAfterItsFinalSave(8);
+        Path lockFile = Files.write(world.resolve("session.lock"), new byte[3]);
+        // a SIGTERM: Paper's world is still open while the hook runs
+        try (java.nio.channels.FileChannel paper = java.nio.channels.FileChannel.open(lockFile,
+                java.nio.file.StandardOpenOption.WRITE);
+                java.nio.channels.FileLock held = paper.lock()) {
+
+            exit.run();
+
+            assertThat(WorldGuard.isArmed(world)).isTrue();
+            assertThat(held.isValid()).isTrue();
+            assertThat(OtherProcessLock.heldForOthers(lockFile, scratch)).as("no other server gets in").isTrue();
+        }
+    }
+
+    @Test
     void atExitTheGuardWaitsForTheServersFinalSave() throws Exception {
         keeper.protect(world);
         keeper.activate();

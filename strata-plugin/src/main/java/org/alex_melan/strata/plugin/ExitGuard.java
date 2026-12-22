@@ -39,9 +39,12 @@ import org.jspecify.annotations.Nullable;
  * arms at once. Whatever happened, every world is armed in the end. A {@code kill -9} runs no hook: see
  * {@link GuardKeeper}.
  *
- * <p>When a server was created, it never probes {@code session.lock}: on Linux, closing any channel of that file in the
- * server's JVM would release the server's own lock on it. When none was created, this JVM may never have held the
- * world, and a world another server holds by then is left alone ({@link SessionLock}, ruling R18).
+ * <p>Before it arms a world, the hook always probes its {@code session.lock} ({@link SessionLock}, ruling R18): when it
+ * runs, this JVM may no longer hold the world (after {@code /stop}, {@code stopServer} closes the world storage, which
+ * releases the lock, before {@code DedicatedServer.onServerExit} calls {@code System.exit}) or may never have held it
+ * (Paper stopped before it took the lock). A world another process holds by then is left exactly as it is, with a
+ * warning that it is unprotected. Probing a lock this JVM still holds (a signal while the server is stopping) is
+ * safe: the probe keeps its own channel open, so it never releases the holder's lock.
  */
 final class ExitGuard {
 
@@ -117,26 +120,25 @@ final class ExitGuard {
             created = true;
         }
         for (Path root : roots) {
-            if (created) {
-                // This server opened these worlds and held their session.lock: no probe, which on Linux would release
-                // a lock the server may still hold (see SessionLock).
-                GuardKeeper.armSaved(root, log);
-            } else {
-                armUnlessHeldElsewhere(root);
-            }
+            armUnlessHeldElsewhere(root);
         }
     }
 
     /**
-     * No server was created, so this JVM may never have held the world (Paper stopped before it took
-     * {@code session.lock}) while another server has opened it since: such a world is left alone (ruling R18). Held
-     * by this JVM (Paper took the lock, then stopped) or free, it is armed while the lock is held.
+     * Arms {@code root} unless another process holds it (ruling R18). By the time the hook runs, this JVM may no
+     * longer hold the world (after {@code /stop}, Paper closed it, releasing {@code session.lock}, before
+     * {@code System.exit}) or may never have held it (Paper stopped before it took the lock), and another server may
+     * have opened it since: its {@code level.dat} is left exactly as it is. Free, absent or still held by this JVM (a
+     * signal while the server still has the world open), it is armed while the probe holds or leaves that lock.
      */
     private void armUnlessHeldElsewhere(Path root) {
         try (SessionLock lock = SessionLock.probe(root)) {
             if (lock.state() == SessionLock.State.HELD_ELSEWHERE || lock.state() == SessionLock.State.UNKNOWN) {
-                log.warning("World " + root + " is in use by another process (" + lock.describe() + "); Strata leaves"
-                        + " its level.dat as it is");
+                log.warning("World " + root + " is in use by another process (" + lock.describe() + "), so Strata"
+                        + " leaves its level.dat as it is. Strata lifted this world's protection against servers"
+                        + " without Strata for this run, so the world is now unprotected: once that process has let it"
+                        + " go, protect it again (start the server with Strata and stop it, or run 'strata-cli"
+                        + " convert' on it)");
                 return;
             }
             GuardKeeper.armSaved(root, log);
