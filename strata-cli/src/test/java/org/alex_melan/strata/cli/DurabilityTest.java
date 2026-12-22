@@ -273,16 +273,14 @@ class DurabilityTest {
         Files.createDirectories(w.resolve(REGION));
         Path strata = file(w, REGION, 0, 0, "strata");
         byte[] raw = TestWorlds.payload(1);
+        byte[] beforeClose;
         try (RegionContainer container = RegionContainer.open(strata, 0, 0, NO_SYNC)) {
             container.delete(1, 1, NEWER);
             container.flush();
             container.write(1, 1, ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, null), NEWER + 1);
+            beforeClose = Files.readAllBytes(strata);
         }
-        try (RegionContainer container = RegionContainer.openReadOnly(strata, 0, 0)) {
-            assertThat(container.entry(1, 1).orElseThrow().tombstone()).isFalse();
-        }
-        ConvertExportTest.dropCheckpoint(strata, 0, 0);
-        byte[] torn = java.util.Arrays.copyOf(Files.readAllBytes(strata), (int) Files.size(strata) - 100);
+        byte[] torn = java.util.Arrays.copyOf(beforeClose, beforeClose.length - 100);
         Files.write(strata, torn);
 
         CliRun export = CliRun.of("export", w);

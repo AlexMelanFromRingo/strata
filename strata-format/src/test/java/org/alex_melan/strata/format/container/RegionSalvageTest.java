@@ -272,6 +272,37 @@ class RegionSalvageTest {
     }
 
     /** The record is intact, and this build cannot say so: copying the rest would throw it away. */
+    /** What is missing leaves nothing behind that could name it, so at least that something is missing is said. */
+    @Test
+    void aFileThatEndsBeforeItsCheckpointIsNeverComplete(@TempDir Path dir) throws IOException {
+        Path file = dir.resolve("r.0.0.strata");
+        long[] at = fiveRecords(file, new History(), true);
+        byte[] whole = Files.readAllBytes(file);
+        long checkpoint = CheckpointTest.checkpointOffset(file);
+
+        for (long end : new long[] {at[3], checkpoint}) {
+            Files.write(file, Arrays.copyOf(whole, (int) end));
+            RegionSalvage salvage = RegionSalvage.examine(file, 0, 0);
+            assertThat(salvage.complete()).as("cut at %d", end).isFalse();
+            assertThat(salvage.cutShort().orElseThrow()).contains("ends at offset " + end, "offset " + checkpoint);
+            assertThat(outcomes(salvage).values()).containsOnly(Outcome.INTACT);
+            assertThat(salvage.unidentified()).isEmpty();
+        }
+
+        Files.write(file, Arrays.copyOf(whole, HEADER));
+        assertThatThrownBy(() -> RegionSalvage.examine(file, 0, 0)).isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("holds no record").hasMessageContaining("offset " + checkpoint);
+
+        byte[] zeroed = whole.clone();
+        Arrays.fill(zeroed, (int) at[3], zeroed.length, (byte) 0);
+        Files.write(file, zeroed);
+        RegionSalvage salvage = RegionSalvage.examine(file, 0, 0);
+        assertThat(salvage.complete()).isFalse();
+        assertThat(salvage.cutShort()).isEmpty();
+        assertThat(salvage.unidentified()).containsExactly(new RegionSalvage.Unidentified(at[3], whole.length - at[3]));
+        assertThat(salvage.notes()).singleElement().asString().contains("checkpoint at offset " + checkpoint);
+    }
+
     @Test
     void aRecordOfANewerCodecStopsTheSalvage(@TempDir Path dir) throws IOException {
         Path file = dir.resolve("r.0.0.strata");

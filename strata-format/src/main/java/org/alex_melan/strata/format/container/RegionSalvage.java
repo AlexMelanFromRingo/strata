@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.codec.CodecId;
 import org.alex_melan.strata.format.codec.EncodedChunk;
@@ -76,6 +77,9 @@ public final class RegionSalvage {
     private final int regionZ;
     private final ChannelFactory channels;
     private long nonce;
+    /** The checkpoint that the file header points to; 0 if there is none, or the header is damaged. */
+    private long pointer;
+    private @Nullable String cutShort;
     private final List<String> notes = new ArrayList<>();
     private final List<Unidentified> unidentified = new ArrayList<>();
     /** The newest intact version of each slot that the walk has met so far. */
@@ -104,9 +108,8 @@ public final class RegionSalvage {
     static RegionSalvage examine(Path file, int regionX, int regionZ, ChannelFactory channels) throws IOException {
         RegionSalvage salvage = new RegionSalvage(file, regionX, regionZ, channels);
         try (FileChannel ch = channels.open(file, READ)) {
-            long size = ch.size();
-            salvage.nonce = salvage.findNonce(ch, size);
-            salvage.walk(ch, size);
+            salvage.nonce = salvage.findNonce(ch, ch.size());
+            salvage.walk(ch, ch.size());
         }
         return salvage;
     }
@@ -136,20 +139,29 @@ public final class RegionSalvage {
         return List.copyOf(unidentified);
     }
 
-    /** What else is worth knowing about the file: a damaged header, records that are not its own. */
+    /**
+     * That the file ended before the checkpoint its header points to, if it did, for the report: chunks may be missing
+     * of which nothing is left that could name them, neither in {@link #slots} nor in {@link #unidentified}. Says where
+     * the file ends and where that checkpoint was.
+     */
+    public Optional<String> cutShort() {
+        return Optional.ofNullable(cutShort);
+    }
+
+    /** What else is worth knowing about the file: a damaged header or checkpoint, records that are not its own. */
     public List<String> notes() {
         return List.copyOf(notes);
     }
 
     /** Whether the newest version of every slot is intact, as far as the file tells. */
     public boolean complete() {
-        return unidentified.isEmpty() && Arrays.stream(damage).allMatch(Objects::isNull);
+        return cutShort == null && unidentified.isEmpty() && Arrays.stream(damage).allMatch(Objects::isNull);
     }
 
     // --- Examining ---------------------------------------------------------------------------------------------------
 
     private long findNonce(FileChannel ch, long size) throws IOException {
-        if (size <= FILE_HEADER_BYTES) {
+        if (size < FILE_HEADER_BYTES) {
             throw new StrataFormatException(file + ": the file holds no record (it is " + size + " bytes long)");
         }
         byte[] bytes = new byte[FILE_HEADER_BYTES];
@@ -166,7 +178,21 @@ public final class RegionSalvage {
                         + header.regionX() + ", " + header.regionZ() + ") and not to (" + regionX + ", " + regionZ
                         + "): it was renamed or put into the wrong place");
             }
+            pointer = header.checkpointOffset();
+            long length = ch.size(); // after the header: a server may be appending
+            if (pointer >= length) {
+                cutShort = "the file ends at offset " + length + ", but its header points to a checkpoint at offset "
+                        + pointer + ", which was on disk with everything before it";
+            }
+            if (length == FILE_HEADER_BYTES) {
+                throw new StrataFormatException(file + ": the file holds no record (it is " + length + " bytes long)"
+                        + (cutShort == null ? "" : "; " + cutShort + ": it was cut short, and nothing is left of its"
+                                + " chunks"));
+            }
             return header.nonce();
+        }
+        if (size == FILE_HEADER_BYTES) {
+            throw new StrataFormatException(file + ": the file holds no record (it is " + size + " bytes long)");
         }
         notes.add("the file header is damaged; which region the file belongs to is taken from its name");
         long own = RecordCodec.fileNonce(bytes);
@@ -199,6 +225,7 @@ public final class RegionSalvage {
         byte[] header = new byte[RECORD_HEADER_BYTES];
         byte[] buffer = new byte[RecordIo.BUFFER_BYTES];
         long pos = FILE_HEADER_BYTES;
+        boolean foundPointer = false;
         while (pos < size) {
             RecordHeader h = RecordIo.readValidHeader(ch, pos, size, header, nonce);
             if (h == null) {
@@ -216,7 +243,12 @@ public final class RegionSalvage {
             } else if (matches) {
                 takeTable(ch, h, pos, size, buffer);
             }
+            foundPointer |= pos == pointer && matches && h.type() == RecordType.CHECKPOINT;
             pos = whole ? pos + h.recordBytes() : nextHeader(ch, pos + 1, size, header);
+        }
+        if (pointer != 0 && !foundPointer && cutShort == null) {
+            notes.add("the checkpoint at offset " + pointer + " that the file header points to is damaged; it was on"
+                    + " disk with everything before it, so the damage is not from a crash");
         }
     }
 

@@ -59,7 +59,9 @@ import org.jspecify.annotations.Nullable;
  * {@code sync} creates the file, checkpoints it or compacts it, that is, at the moments when everything in the file is
  * on disk and everything later will be; opening a file with {@code sync} does not set it, since records after the
  * checkpoint may stem from a session without. A session without {@code sync} rewrites and forces the header without the
- * flag before its first unforced append.
+ * flag before its first unforced append. A session in which a force of the file has failed takes the flag back in the
+ * same way and does not set it again: the system may drop what it could not write and report success from the next
+ * force on.
  *
  * <h2>Checkpoints</h2>
  *
@@ -107,7 +109,12 @@ import org.jspecify.annotations.Nullable;
  *       rejected as "unsupported format version"), no unknown flag set and the region coordinates this container's.
  *       Then, if {@code checkpointOffset} points to a valid CHECKPOINT record (complete, both checksums matching, a
  *       table that decodes and refers only to records before it), the chunk table is taken from it and only the records
- *       after it are scanned. Otherwise every record is scanned from offset 64, as if there were no checkpoint.
+ *       after it are scanned. If it is 0, every record is scanned from offset 64.
+ *   <li><b>Checksum matches, but the checkpoint is not there</b>: it was forced to disk before the header pointed to
+ *       it, so no crash does that. A file that ends in front of it was cut short: it is refused, because nothing tells
+ *       which chunks are missing. Otherwise every record is scanned from offset 64; if the tail (see below) starts in
+ *       front of the checkpoint, records are missing, too, and the file is refused. If only the checkpoint is damaged,
+ *       the region opens with a {@link #recoveryWarning}, and the first append writes a new one.
  * </ul>
  *
  * <p>Records are scanned by the rules of controller rulings R6 and R23. A record header is <em>valid</em> if all 32
@@ -155,12 +162,16 @@ import org.jspecify.annotations.Nullable;
  * only version), and it is physically truncated just before the next append. Skipped crash damage is ignored the same
  * way, so each slot whose record lay there rolls back too, but it stays in the file as garbage until compaction:
  * records after it are intact. {@link #skippedDamage} lists it and {@link #recoveryWarning} describes it for the log;
- * the next checkpoint settles the rollback ({@link #close} writes one).
+ * the next checkpoint settles the rollback ({@link #close} writes one). Records found corrupt are settled the same way
+ * before the first append: a session that does not force its appends takes the flag back, and without it the next open
+ * would skip them as crash damage.
  *
  * <p>Accepted limitations:
  *
  * <ul>
- *   <li>Damage to the last record of the file looks exactly like a torn append, so that slot rolls back.
+ *   <li>Damage to the last record of the file looks exactly like a torn append, so that slot rolls back. The same goes
+ *       for a file that lost its end behind the checkpoint that the header points to: what was appended after a
+ *       {@link #flush} and never followed by another checkpoint.
  *   <li>Without {@code sync}, bit rot of a record written after the last checkpoint looks exactly like crash damage, so
  *       that slot rolls back (logged) instead of reading as corrupt. Rollback still beats regeneration, which is what
  *       Paper does with a chunk whose read fails. The same goes for bit rot in the body of such a record followed only
@@ -288,8 +299,30 @@ public final class RegionContainer implements AutoCloseable {
     /** The header on disk may carry that flag: an unforced append must wait until a header without it is forced. */
     private boolean flagOnDisk;
     private boolean closed;
+    /**
+     * The checkpoint that the header on disk points to is damaged: before anything is cut off or written over there,
+     * the header must stop pointing to it. A crash would otherwise leave a pointer past the end of the file, or to a
+     * record that may be the crash's.
+     */
+    private boolean pointerStale;
+    /**
+     * Whether {@link #checkpointOffset} is known to be on disk: not if it was found by a search, which finds what is in
+     * the page cache, too. A header may name it only after a force.
+     */
+    private boolean checkpointForced = true;
+    /** What the next open would judge anew, and differently: a checkpoint has to come before the first append. */
+    private boolean unsettled;
+    /**
+     * A force of the file failed in this session: what it was to write may be missing on the disk although a later one
+     * succeeds, so nothing is said to have been forced any more.
+     */
+    private boolean forceFailed;
     /** What was wrong with the file header that {@link #open} found, if it did not trust it; for the log. */
     private @Nullable String headerDamage;
+    /** What was wrong with the checkpoint that the file header points to; for the log. */
+    private @Nullable String checkpointDamage;
+    /** That the file ends before its first record, without an intact header that says so; for the log. */
+    private @Nullable String noRecords;
     /** What recovery on open skipped as crash damage; see {@link #skippedDamage}. */
     private final List<SkippedDamage> skipped = new ArrayList<>();
     /**
@@ -455,15 +488,23 @@ public final class RegionContainer implements AutoCloseable {
     }
 
     /**
-     * A message for the operator if opening the file found a damaged file header, or skipped crash damage (see
-     * {@link #skippedDamage}): it names the file, what was found or skipped, where, and what it means for the chunks.
-     * Callers log it as a warning.
+     * A message for the operator if opening the file found a damaged or incomplete file header or a damaged checkpoint,
+     * or skipped crash damage (see {@link #skippedDamage}): it names the file, what was found or skipped, where, and
+     * what it means for the chunks. Callers log it as a warning.
      */
     public synchronized Optional<String> recoveryWarning() {
         List<String> warnings = new ArrayList<>();
+        if (noRecords != null) {
+            warnings.add(file + ": " + noRecords);
+        }
         if (headerDamage != null) {
             warnings.add(file + ": the file header " + headerDamage + "; the region was read from its records, and the"
                     + " next write rewrites the header");
+        }
+        if (checkpointDamage != null) {
+            warnings.add(file + ": " + checkpointDamage + "; the region was read from its records. If the damage goes"
+                    + " on after the checkpoint, a chunk written after it reads as its version before (or as missing,"
+                    + " if it had none)");
         }
         if (!skipped.isEmpty()) {
             warnings.add(skippedWarning());
@@ -565,21 +606,44 @@ public final class RegionContainer implements AutoCloseable {
             throw new StrataFormatException(file + " holds region coordinates (" + header.regionX() + ", "
                     + header.regionZ() + "), expected (" + regionX + ", " + regionZ + ")");
         }
+        // Once more: a server that has the region open may have appended the checkpoint since, and then the header.
+        size = ch.size();
         nonce = header.nonce();
         appendsForced = header.appendsForced();
         flagOnDisk = appendsForced;
         long pointer = header.checkpointOffset();
-        if (pointer != 0 && loadCheckpoint(ch, pointer, size)) {
+        if (pointer == 0) { // the whole file was written since
+            scan(ch, FILE_HEADER_BYTES, size, appendsForced ? Long.MAX_VALUE : FILE_HEADER_BYTES);
+        } else if (loadCheckpoint(ch, pointer, size)) {
             long start = checkpointOffset + checkpointBytes;
             // What was appended after the checkpoint may hold crash damage (R23), unless each append was forced.
             scan(ch, start, size, appendsForced ? Long.MAX_VALUE : start);
         } else {
-            // No checkpoint: the whole file was written since. An unusable one: what lies before it was forced to
-            // disk before the header pointed to it, so damage there is bit rot; what starts after it may be a crash's.
-            long crashFrom = appendsForced || pointer >= size ? Long.MAX_VALUE
-                    : pointer <= 0 ? FILE_HEADER_BYTES : pointer + 1;
-            scan(ch, FILE_HEADER_BYTES, size, crashFrom);
+            loadWithoutItsCheckpoint(ch, pointer, size);
         }
+    }
+
+    /**
+     * The checkpoint that the intact header points to cannot be used. It was forced to disk, and everything before it,
+     * before the header pointed to it: damage up to there is bit rot, what starts after it may be a crash's. And a file
+     * of which nothing is left from some place before it on has lost records, of which nothing is known.
+     */
+    private void loadWithoutItsCheckpoint(FileChannel ch, long pointer, long size) throws IOException {
+        if (pointer >= size) {
+            throw RecordScanner.refusal(file, "the file ends at offset " + size + ", but its header points to a"
+                    + " checkpoint at offset " + pointer + ": it was cut short, and what is missing");
+        }
+        RecordScanner.Result result = scan(ch, FILE_HEADER_BYTES, size,
+                appendsForced ? Long.MAX_VALUE : Math.max(pointer, FILE_HEADER_BYTES) + 1);
+        if (result.tail() && result.end() < pointer) {
+            throw RecordScanner.refusal(file, "nothing is intact from offset " + result.end() + " to the end of the"
+                    + " file, but its header points to a checkpoint at offset " + pointer + ": what was before that");
+        }
+        checkpointDamage = "the checkpoint at offset " + pointer + " that the file header points to is damaged (it was"
+                + " on disk, so not by a crash)";
+        pointerStale = true;
+        unsettled = true;
+        modified |= !readOnly; // the next checkpoint takes its place
     }
 
     /** A file shorter than its header: fine if a crash cut short its creation, corrupt otherwise. */
@@ -602,6 +666,12 @@ public final class RegionContainer implements AutoCloseable {
         }
         end = 0;
         tailPending = size > 0;
+        noRecords = holdsNoRecords(size);
+    }
+
+    private static String holdsNoRecords(int size) {
+        return "holds no chunk: it is only " + size + " bytes long, without an intact header. A crash or power loss"
+                + " while the file was being created leaves that; so does a copy that was cut short";
     }
 
     /** The header failed its checksum: accepted only if the file holds no records or at least one intact record. */
@@ -609,6 +679,7 @@ public final class RegionContainer implements AutoCloseable {
         if (size == FILE_HEADER_BYTES) {
             end = 0; // no records: the first write starts the file afresh
             tailPending = true;
+            noRecords = holdsNoRecords(FILE_HEADER_BYTES);
             return;
         }
         // A header torn while it was rewritten still holds the nonce: every rewrite keeps it. If no record verifies
@@ -634,6 +705,7 @@ public final class RegionContainer implements AutoCloseable {
         // The last checkpoint was forced to disk after everything before it: it stands in for the one that the header
         // pointed to, and what it lists and the disk no longer has is damage, not a rollback.
         if (last.offset > 0 && loadCheckpoint(ch, last.offset, size)) {
+            checkpointForced = false;
             long start = checkpointOffset + checkpointBytes;
             scan(ch, start, size, start);
         } else {
@@ -721,6 +793,7 @@ public final class RegionContainer implements AutoCloseable {
             @Override
             public void corrupt(RecordHeader h, long offset) {
                 applyCorrupt(h, offset, "body checksum mismatch");
+                unsettled = true; // without the flag "appends forced", the next open would skip it as crash damage
             }
 
             @Override
@@ -838,7 +911,7 @@ public final class RegionContainer implements AutoCloseable {
 
     private void appendSlotRecord(int index, byte[] header, byte[] body, LongFunction<ChunkEntry> entryAt)
             throws IOException {
-        if (sinceCheckpoint >= options.checkpointEvery()) {
+        if (sinceCheckpoint >= options.checkpointEvery() || unsettled) {
             writeCheckpoint();
         }
         long offset = append(header, body, options.sync());
@@ -854,8 +927,7 @@ public final class RegionContainer implements AutoCloseable {
         }
         FileChannel ch = channel;
         if (ch != null && unsynced) {
-            ch.force(false);
-            unsynced = false;
+            force(ch, false);
         }
     }
 
@@ -876,13 +948,40 @@ public final class RegionContainer implements AutoCloseable {
         long offset = append(header, body, true); // forced even without sync, and everything before it with it
         long bytes = header.length + body.length;
         garbage += bytes; // nothing points to it until the header does
-        appendsForced = options.sync(); // nothing was appended after it yet; this session forces what will be, or not
-        writeFileHeader(offset);
+        boolean before = appendsForced;
+        appendsForced = forcesAppends(); // nothing was appended after it yet; this session forces what will be, or not
+        try {
+            writeFileHeader(offset);
+        } catch (Throwable t) {
+            // The old checkpoint stays the one that counts, and the flag speaks of what was appended since that one.
+            appendsForced = before && !forceFailed;
+            throw t;
+        }
         garbage = garbageAfter;
         checkpointOffset = offset;
         checkpointBytes = bytes;
+        checkpointForced = true;
+        pointerStale = false;
+        unsettled = false;
         sinceCheckpoint = 0;
         modified = false;
+    }
+
+    /** Whether this session forces every append before the next one, and every force has succeeded so far. */
+    private boolean forcesAppends() {
+        return options.sync() && !forceFailed;
+    }
+
+    private void force(FileChannel ch, boolean metaData) throws IOException {
+        try {
+            ch.force(metaData);
+        } catch (Throwable t) {
+            // The system may drop what it could not write and report success from the next force on.
+            forceFailed = true;
+            appendsForced = false;
+            throw t;
+        }
+        unsynced = false;
     }
 
     /** Rewrites the file header in place, pointing to the checkpoint at {@code checkpoint} (0 for none). */
@@ -892,8 +991,8 @@ public final class RegionContainer implements AutoCloseable {
         boolean clearsFlag = flagOnDisk && !appendsForced;
         flagOnDisk |= appendsForced;
         writeFully(ch, RecordCodec.encodeFileHeader(regionX, regionZ, checkpoint, nonce, appendsForced), 0);
-        if (options.sync() || clearsFlag) {
-            ch.force(false);
+        if (options.sync() || clearsFlag || pointerStale) {
+            force(ch, false);
             flagOnDisk = appendsForced;
         } else {
             unsynced = true;
@@ -913,8 +1012,7 @@ public final class RegionContainer implements AutoCloseable {
             writeFully(ch, header, offset);
             writeFully(ch, body, offset + header.length);
             if (force) {
-                ch.force(false);
-                unsynced = false;
+                force(ch, false);
             } else {
                 unsynced = true;
             }
@@ -936,6 +1034,10 @@ public final class RegionContainer implements AutoCloseable {
             folderStale = true;
         }
         try {
+            if (pointerStale && end > 0) {
+                writeFileHeader(0);
+                pointerStale = false;
+            }
             if (tailPending) {
                 ch.truncate(end);
                 tailPending = false;
@@ -945,10 +1047,10 @@ public final class RegionContainer implements AutoCloseable {
                 // forced at once whatever sync says (R37): without it, a power loss before the first checkpoint could
                 // lose the header (and so the nonce) while later records reached the disk, and no record could be
                 // verified. One fsync (and one of the directory) per new region file.
-                appendsForced = options.sync();
+                appendsForced = forcesAppends();
                 flagOnDisk |= appendsForced;
                 writeFully(ch, RecordCodec.encodeFileHeader(regionX, regionZ, 0, nonceForAppend(), appendsForced), 0);
-                ch.force(true);
+                force(ch, true);
                 flagOnDisk = appendsForced;
                 forceFolderEntry();
                 end = FILE_HEADER_BYTES;
@@ -956,6 +1058,10 @@ public final class RegionContainer implements AutoCloseable {
             } else {
                 forceFolderEntry();
                 if (headerStale || flagOnDisk && !appendsForced) {
+                    if (!checkpointForced) {
+                        force(ch, false);
+                        checkpointForced = true;
+                    }
                     writeFileHeader(checkpointOffset); // that checkpoint, if any, is valid and on disk
                 }
             }
@@ -1005,7 +1111,7 @@ public final class RegionContainer implements AutoCloseable {
         Path tmp = compactTmp(file);
         Compactor.Copy copy;
         try {
-            copy = Compactor.write(channels, tmp, src, nonce, regionX, regionZ, options.sync(), sources);
+            copy = Compactor.write(channels, tmp, src, nonce, regionX, regionZ, forcesAppends(), sources);
         } catch (Compactor.DamagedRecord d) {
             String stopped = "; compaction stopped, the region file was not changed";
             try {
@@ -1030,7 +1136,10 @@ public final class RegionContainer implements AutoCloseable {
         sinceCheckpoint = 0;
         modified = false;
         headerStale = false;
-        appendsForced = options.sync();
+        checkpointForced = true;
+        pointerStale = false;
+        unsettled = false;
+        appendsForced = forcesAppends();
         flagOnDisk = appendsForced;
         tailPending = false;
         unsynced = false; // the copy was forced before the rename
@@ -1065,6 +1174,9 @@ public final class RegionContainer implements AutoCloseable {
         sinceCheckpoint = 0;
         modified = false;
         headerStale = false;
+        checkpointForced = true;
+        pointerStale = false;
+        unsettled = false;
         appendsForced = false;
         flagOnDisk = false;
         folderStale = false;

@@ -180,10 +180,18 @@ final class RecordScanner {
 
     /** Rule (a): an intact record after an untrusted header means corruption in front of real data, not a tail. */
     private StrataFormatException refusal(long pos, long intact) {
-        return new StrataFormatException(file + ": damaged record header at offset " + pos
-                + " is followed by an intact record at offset " + intact
-                + "; the records there had been forced to disk, so the damage is not from a crash;"
-                + " refusing to discard them (the file was not modified). 'strata-cli salvage' copies every intact"
-                + " record of such a file into a new one");
+        return refusal(file, "damaged record header at offset " + pos + " is followed by an intact record at offset "
+                + intact + "; the records there");
+    }
+
+    /**
+     * The error for a file whose damage may hide the loss of chunks, so that it must not open.
+     *
+     * @param damage what was found; the last words name the records that are gone
+     */
+    static StrataFormatException refusal(Path file, String damage) {
+        return new StrataFormatException(file + ": " + damage + " had been forced to disk, so the damage is not from a"
+                + " crash, and chunks may be missing: the file does not open (it was not modified). 'strata-cli"
+                + " salvage' copies every intact record of such a file into a new one");
     }
 }

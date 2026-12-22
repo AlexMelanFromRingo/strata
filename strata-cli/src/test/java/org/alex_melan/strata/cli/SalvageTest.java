@@ -15,6 +15,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 import java.util.stream.Stream;
@@ -24,6 +25,7 @@ import org.alex_melan.strata.format.codec.ChunkCodec;
 import org.alex_melan.strata.format.codec.CodecId;
 import org.alex_melan.strata.format.codec.EncodedChunk;
 import org.alex_melan.strata.format.container.RegionContainer;
+import org.alex_melan.strata.format.guard.WorldGuard;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -173,6 +175,49 @@ class SalvageTest {
         assertThat(CliRun.of("verify", w).exit()).isZero();
         try (RegionContainer region = RegionContainer.openReadOnly(strata, 0, 0)) {
             assertThat(region.read(4, 0)).isEqualTo(chunk(4));
+        }
+    }
+
+    /** A copy or a backup that was cut short: what is missing has no name any more, but nobody may miss that. */
+    @Test
+    void aFileThatWasCutShortStopsEveryCommandAndIsNeverCalledIntact(@TempDir Path dir) throws IOException {
+        for (boolean bareHeader : new boolean[] {false, true}) {
+            Path w = dir.resolve("bare-" + bareHeader);
+            TestWorlds.writeLevelDat(w);
+            TestWorlds.writeMca(file(w, REGION, 0, 0, "mca").getParent(), 0, 0, 40, 1, false);
+            assertThat(CliRun.of("convert", w).exit()).isZero();
+            Path strata = file(w, REGION, 0, 0, "strata");
+            byte[] whole = Files.readAllBytes(strata);
+            byte[] cut = Arrays.copyOf(whole, bareHeader ? 64 : whole.length / 2);
+            Files.write(strata, cut);
+
+            CliRun verify = CliRun.of("verify", w);
+            assertThat(verify.exit()).as(verify.all()).isEqualTo(1);
+            assertThat(verify.err()).contains("r.0.0.strata", "ends at offset " + cut.length, "strata-cli salvage");
+            CliRun export = CliRun.of("export", w);
+            assertThat(export.exit()).as(export.all()).isEqualTo(1);
+            assertThat(export.err()).contains("ends at offset " + cut.length);
+            assertThat(strata).hasBinaryContent(cut);
+            assertThat(file(w, REGION, 0, 0, "mca")).doesNotExist();
+            assertThat(WorldGuard.isArmed(w)).isTrue();
+
+            for (Object target : List.of(w, strata)) {
+                CliRun dry = CliRun.of("salvage", target);
+                assertThat(dry.exit()).as(dry.all()).isEqualTo(1);
+                assertThat(dry.err()).contains("ends at offset " + cut.length, "cut short");
+                assertThat(dry.out()).doesNotContain("nothing to salvage", "nothing is lost");
+            }
+            CliRun apply = CliRun.of("salvage", w, "--apply");
+            assertThat(apply.exit()).as(apply.all()).isEqualTo(1);
+            if (bareHeader) {
+                assertThat(strata).as("there is nothing to put in its place").hasBinaryContent(cut);
+                continue;
+            }
+            assertThat(quarantined(w, "r.0.0.strata")).singleElement()
+                    .satisfies(kept -> assertThat(kept).hasBinaryContent(cut));
+            assertThat(quarantined(w, "r.0.0.strata.txt")).singleElement()
+                    .satisfies(note -> assertThat(note).content().contains("ends at offset " + cut.length));
+            assertThat(CliRun.of("verify", w).exit()).isZero();
         }
     }
 

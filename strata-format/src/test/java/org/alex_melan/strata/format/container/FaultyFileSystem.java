@@ -110,6 +110,12 @@ final class FaultyFileSystem implements RegionContainer.ChannelFactory {
         return journal.size();
     }
 
+    /** Makes {@link #powerLossImage} start from a file that exists already and is on the disk. */
+    synchronized void startFrom(byte[] contents) {
+        journal.add(new Op(0, contents.clone(), -1));
+        journal.add(Op.FORCE);
+    }
+
     /** How many of the first {@code upTo} operations are certainly on the disk: those before the last force. */
     synchronized int durable(int upTo) {
         for (int i = upTo - 1; i >= 0; i--) {
