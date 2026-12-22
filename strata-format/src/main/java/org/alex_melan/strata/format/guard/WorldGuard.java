@@ -214,9 +214,12 @@ public final class WorldGuard {
      * move dimension folders to other disks); temporary files ({@code *.strata.tmp}, {@code *.compact.tmp}) do not
      * count. Files that vanish while the scan runs are skipped.
      *
-     * <p>Nothing else in the folder counts, and nothing else can fail the scan: a backup copy, {@code lost+found} or
-     * {@code .snapshots} of the file system, Strata's own folder {@code <world>/strata} (its quarantine). A server
-     * never reads region files there, so a world is not protected, and a stop is not decided, because of them.
+     * <p>Nothing else in the folder counts: a backup copy, {@code lost+found} or {@code .snapshots} in the world folder,
+     * Strata's own folder {@code <world>/strata} (its quarantine). A server never reads region files there, so a world
+     * is not protected, and a stop is not decided, because of them, and they cannot fail the scan. Below
+     * {@code dimensions/} it is different: every folder there may lead to a storage folder, so one that cannot be read
+     * (even the {@code lost+found} of a disk that a dimension folder links to) fails the scan — "Strata data may be
+     * there". Storage folders themselves are listed, not walked into (R37).
      *
      * @throws java.nio.file.NoSuchFileException if {@code worldRoot} itself does not exist: the only failure that
      *     means "no Strata data"

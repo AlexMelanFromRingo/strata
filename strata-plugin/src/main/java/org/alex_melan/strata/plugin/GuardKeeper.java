@@ -233,8 +233,9 @@ final class GuardKeeper implements Listener {
      * Whether {@code folder} (a world or one of its dimension folders) holds Strata data ({@link WorldGuard#hasStrataData}:
      * only the storage folders a server with Strata writes count, ruling R27). Only a folder that does not exist holds
      * none; any other failure of the scan of those paths (an unreadable storage folder...) is logged and taken to mean
-     * that it does, so that a world is never opened without Strata because its data could not be seen. Folders Strata
-     * never writes ({@code lost+found}, {@code .snapshots}, backups) are not looked at.
+     * that it does, so that a world is never opened without Strata because its data could not be seen. Folders of the
+     * world folder that Strata never writes ({@code lost+found}, {@code .snapshots}, backups) are not looked at; below
+     * {@code dimensions/} any unreadable folder counts as "may hold data".
      */
     static boolean holdsStrataData(Path folder, GuardLog log) {
         return holdsStrataData(folder, log, WorldGuard::hasStrataData);
