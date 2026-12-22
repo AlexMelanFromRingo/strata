@@ -196,7 +196,7 @@ final class ConvertCommand extends WorldCommand {
      * the {@code .strata} knows nothing about may be the only copy of a chunk and stops the region.
      */
     private void settleStrataOnly(WorldContext ctx, RegionFiles region, Path strata) throws IOException {
-        if (MergedRegion.externalFiles(region.mcaPath()).isEmpty()) {
+        if (ctx.externalFiles(region.mcaPath()).isEmpty()) {
             alreadyConverted++;
             return;
         }
@@ -224,7 +224,7 @@ final class ConvertCommand extends WorldCommand {
             throws IOException {
         Path target = region.strataPath();
         Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
-        FileStates before = FileStates.of(mca);
+        FileStates before = FileStates.of(mca, ctx.externalFiles(mca));
         String strataBefore = strata == null ? null : Disk.stamp(strata);
         Files.deleteIfExists(tmp); // left by a run that crashed; nothing else ever writes this name
 

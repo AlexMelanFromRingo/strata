@@ -2,11 +2,14 @@ package org.alex_melan.strata.cli;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
+import java.util.Set;
 import org.alex_melan.strata.cli.WorldScanner.RegionFiles;
 import org.alex_melan.strata.cli.WorldScanner.StorageDir;
 import org.alex_melan.strata.format.StorageType;
@@ -19,7 +22,7 @@ class WorldScannerTest {
     void findsStorageDirectoriesOfThe26xLayout(@TempDir Path w) throws IOException {
         TestWorlds.synthetic(w);
 
-        List<StorageDir> dirs = WorldScanner.scan(w);
+        List<StorageDir> dirs = WorldScanner.scan(w).storageDirs();
 
         assertThat(dirs).containsExactly(
                 new StorageDir(w.resolve("dimensions/minecraft/overworld/entities"), StorageType.ENTITIES),
@@ -35,7 +38,7 @@ class WorldScannerTest {
             Files.createDirectories(w.resolve(dir));
         }
 
-        assertThat(WorldScanner.scan(w))
+        assertThat(WorldScanner.scan(w).storageDirs())
                 .extracting(d -> w.relativize(d.dir()).toString() + ":" + d.type())
                 .containsExactly("DIM-1/region:CHUNK", "DIM1/entities:ENTITIES", "DIM1/region:CHUNK",
                         "entities:ENTITIES", "poi:POI", "region:CHUNK");
@@ -51,7 +54,8 @@ class WorldScannerTest {
         Files.createDirectories(w.resolve("datapacks/pack/data/minecraft/loot_table/entities"));
         Files.createDirectories(w.resolve("strata/region"));
 
-        assertThat(WorldScanner.scan(w)).containsExactly(new StorageDir(w.resolve("region"), StorageType.CHUNK));
+        assertThat(WorldScanner.scan(w).storageDirs())
+                .containsExactly(new StorageDir(w.resolve("region"), StorageType.CHUNK));
     }
 
     @Test
@@ -59,7 +63,100 @@ class WorldScannerTest {
         TestWorlds.writeLevelDat(w);
         Files.createDirectories(w.resolve("region/poi"));
 
-        assertThat(WorldScanner.scan(w)).containsExactly(new StorageDir(w.resolve("region"), StorageType.CHUNK));
+        assertThat(WorldScanner.scan(w).storageDirs())
+                .containsExactly(new StorageDir(w.resolve("region"), StorageType.CHUNK));
+    }
+
+    @Test
+    void dimensionsNamedLikeAStorageFolderAreFound(@TempDir Path w) throws IOException {
+        TestWorlds.writeLevelDat(w);
+        Files.createDirectories(w.resolve("dimensions/ns/poi/region")); // the dimension ns:poi
+        Files.createDirectories(w.resolve("dimensions/ns/region/x/entities")); // the dimension ns:region/x
+
+        assertThat(WorldScanner.scan(w).storageDirs())
+                .extracting(d -> w.relativize(d.dir()).toString() + ":" + d.type())
+                .contains("dimensions/ns/poi/region:CHUNK", "dimensions/ns/region/x/entities:ENTITIES");
+    }
+
+    @Test
+    void aFolderThatSeveralLinksLeadToIsFoundOnce(@TempDir Path w) throws IOException {
+        TestWorlds.writeLevelDat(w);
+        Files.createDirectories(w.resolve("dimensions/minecraft/overworld/region"));
+        Files.createSymbolicLink(w.resolve("dimensions/minecraft/same"), w.resolve("dimensions/minecraft/overworld"));
+        Files.createSymbolicLink(w.resolve("dimensions/minecraft/overworld/up"), w);
+
+        assertThat(WorldScanner.scan(w).storageDirs())
+                .containsExactly(new StorageDir(w.resolve("dimensions/minecraft/overworld/region"), StorageType.CHUNK));
+    }
+
+    @Test
+    void aFolderThatCannotBeReadDoesNotHideTheRestOfTheWorld(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        List<Path> closed = List.of(w.resolve("lost+found"),
+                w.resolve(TestWorlds.OVERWORLD).resolve("region/lost+found"), w.resolve(TestWorlds.NETHER));
+        Files.createDirectories(closed.get(0));
+        Files.createDirectories(closed.get(1));
+        for (Path folder : closed) {
+            Files.setPosixFilePermissions(folder, Set.of());
+        }
+        try {
+            assumeFalse(Files.isReadable(closed.get(0)), "running as a user that may read everything");
+
+            WorldScanner.Scan scan = WorldScanner.scan(w);
+            assertThat(scan.storageDirs()).hasSize(3);
+            assertThat(scan.unreadable()).extracting(u -> w.relativize(u.dir()) + ":" + u.mayHoldRegions())
+                    .containsExactlyInAnyOrder("lost+found:false", TestWorlds.OVERWORLD + "/region/lost+found:false",
+                            TestWorlds.NETHER + ":true");
+
+            CliRun convert = CliRun.of("convert", w);
+            assertThat(convert.exit()).as(convert.all()).isEqualTo(1);
+            assertThat(convert.err()).contains("error: " + TestWorlds.NETHER + ": cannot be read")
+                    .contains("warning: lost+found: cannot be read");
+            assertThat(convert.out()).contains("Converted 7 regions");
+        } finally {
+            for (Path folder : closed) {
+                Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("rwxr-xr-x"));
+            }
+        }
+        // what was out of reach is converted by the next run
+        assertThat(CliRun.of("convert", w).exit()).isZero();
+        assertThat(TestWorlds.files(w, ".mca")).isEmpty();
+    }
+
+    /** A folder with r but without x shows names, but not what they are: that must not look like an empty folder. */
+    @Test
+    void aStorageFolderThatMayBeListedButNotEnteredIsAnError(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        Path folder = w.resolve(TestWorlds.NETHER).resolve("region");
+        Path parent = w.resolve(TestWorlds.OVERWORLD);
+        Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("r--r--r--"));
+        Files.setPosixFilePermissions(parent, PosixFilePermissions.fromString("r--r--r--"));
+        try {
+            assumeFalse(Files.isRegularFile(folder.resolve("r.0.0.mca")), "running as a user that may read everything");
+
+            CliRun stats = CliRun.of("stats", w);
+
+            assertThat(stats.exit()).as(stats.all()).isEqualTo(1);
+            assertThat(stats.err()).contains("error: " + TestWorlds.NETHER + "/region: cannot list the folder")
+                    .contains("error: " + TestWorlds.OVERWORLD + ": cannot be read");
+        } finally {
+            Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("rwxr-xr-x"));
+            Files.setPosixFilePermissions(parent, PosixFilePermissions.fromString("rwxr-xr-x"));
+        }
+    }
+
+    /** With many .mcc files a listing takes longer than the region it is made for. */
+    @Test
+    void eachFolderIsListedOnceForItsExternalFiles(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        int folders = WorldScanner.scan(w).storageDirs().size();
+        WorldContext[] used = new WorldContext[1];
+        for (String command : List.of("convert", "verify", "export", "convert", "convert", "stats")) {
+            CliRun run = CliRun.with(cli -> CliRun.command(cli, command, WorldCommand.class).opened =
+                    ctx -> used[0] = ctx, command, w);
+            assertThat(run.exit()).as(run.all()).isZero();
+            assertThat(used[0].externalFileListings()).as(command).isLessThanOrEqualTo(folders);
+        }
     }
 
     @Test

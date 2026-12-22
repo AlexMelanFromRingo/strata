@@ -5,11 +5,15 @@ import static java.nio.file.StandardOpenOption.WRITE;
 
 import java.io.IOException;
 import java.nio.channels.FileChannel;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.FileSystemException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Comparator;
 import java.util.stream.Stream;
+import org.jspecify.annotations.Nullable;
 
 /** Small file operations the commands share. */
 final class Disk {
@@ -86,6 +90,35 @@ final class Disk {
             }
         } catch (IOException e) {
             primary.addSuppressed(e);
+        }
+    }
+
+    /**
+     * Whether {@code path} is a file (links followed). Unlike {@link Files#isRegularFile}, an answer that the system
+     * refuses is an error: a folder that may be listed but not entered would otherwise look empty.
+     */
+    static boolean isFile(Path path) throws IOException {
+        BasicFileAttributes attributes = attributes(path);
+        return attributes != null && attributes.isRegularFile();
+    }
+
+    /** Whether {@code path} is a folder (links followed); see {@link #isFile}. */
+    static boolean isFolder(Path path) throws IOException {
+        BasicFileAttributes attributes = attributes(path);
+        return attributes != null && attributes.isDirectory();
+    }
+
+    /** Null if there is nothing: no such file, or a link that leads nowhere or to itself. */
+    private static @Nullable BasicFileAttributes attributes(Path path) throws IOException {
+        try {
+            return Files.readAttributes(path, BasicFileAttributes.class);
+        } catch (NoSuchFileException gone) {
+            return null;
+        } catch (IOException e) {
+            if (!(e instanceof AccessDeniedException) && Files.isSymbolicLink(path)) {
+                return null;
+            }
+            throw e;
         }
     }
 

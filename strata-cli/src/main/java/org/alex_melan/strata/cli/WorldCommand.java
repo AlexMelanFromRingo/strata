@@ -5,6 +5,7 @@ import java.io.PrintWriter;
 import java.nio.file.Path;
 import java.util.Optional;
 import java.util.concurrent.Callable;
+import java.util.function.Consumer;
 import org.alex_melan.strata.cli.WorldScanner.NotAWorldException;
 import picocli.CommandLine.Model.CommandSpec;
 import picocli.CommandLine.Parameters;
@@ -33,6 +34,9 @@ abstract class WorldCommand implements Callable<Integer> {
             description = "The world folder: the one that holds level.dat.")
     Path world;
 
+    /** For tests: sees the context of the run before anything is done. */
+    Consumer<WorldContext> opened = ctx -> {};
+
     @Override
     public final Integer call() throws Exception {
         checkArguments(); // a ParameterException here is a usage error (exit code 2)
@@ -46,6 +50,7 @@ abstract class WorldCommand implements Callable<Integer> {
                 err.println("error: " + e.getMessage());
                 return EXIT_USAGE;
             }
+            opened.accept(ctx);
             if (!readOnly()) {
                 AutoCloseable lock;
                 try {
@@ -55,6 +60,7 @@ abstract class WorldCommand implements Callable<Integer> {
                     return EXIT_DATA_ERRORS;
                 }
                 try (lock) {
+                    ctx.reportUnreadableFolders();
                     run(ctx);
                 }
                 return ctx.reporter().hasErrors() ? EXIT_DATA_ERRORS : EXIT_OK;
@@ -69,6 +75,7 @@ abstract class WorldCommand implements Callable<Integer> {
                 err.println("warning: " + inUse.get() + "; reading anyway (--allow-live). Nothing is changed, but a"
                         + " chunk that the server is writing right now may be reported as damaged");
             }
+            ctx.reportUnreadableFolders();
             run(ctx);
             return ctx.reporter().hasErrors() ? EXIT_DATA_ERRORS : EXIT_OK;
         } finally {

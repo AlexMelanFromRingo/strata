@@ -272,7 +272,9 @@ final class ExportCommand extends WorldCommand {
         Throwable cleanup = new IOException("removing the staging folder");
         Disk.deleteTreeQuietly(staging, cleanup); // left by a run that crashed; nothing else ever writes this name
         try {
-            FileStates before = existing == null ? null : FileStates.of(existing);
+            FileStates before = existing == null
+                    ? null
+                    : FileStates.of(existing, ctx.externalFiles(existing));
             // An .mca whose header is cut short (and that has no .mcc file) holds nothing that can be read: with
             // --quarantine-unreadable it is kept in the quarantine and the region is exported as if it were not there.
             Path truncated = null;

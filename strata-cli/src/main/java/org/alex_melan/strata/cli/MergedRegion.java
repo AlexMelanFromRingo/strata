@@ -1,7 +1,6 @@
 package org.alex_melan.strata.cli;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -10,8 +9,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import java.util.stream.IntStream;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
@@ -328,15 +325,6 @@ final class MergedRegion implements AutoCloseable {
         return external;
     }
 
-    /** The {@code c.<x>.<z>.mcc} files of the region whose {@code .mca} is (or would be) {@code mcaName}. */
-    static List<Path> externalFiles(Path mcaName) throws IOException {
-        try {
-            return AnvilRegionReader.externalFiles(mcaName);
-        } catch (UncheckedIOException e) {
-            throw e.getCause();
-        }
-    }
-
     /** What an {@code .mcc} file of the region is (ruling R17-c). */
     enum MccKind {
         /** The header of the {@code .mca} lists its slot as external: in use, and goes with the {@code .mca}. */
@@ -383,25 +371,18 @@ final class MergedRegion implements AutoCloseable {
         }
     }
 
-    private static final Pattern MCC_NAME = Pattern.compile("c\\.(-?\\d+)\\.(-?\\d+)\\.mcc");
-
-    /** The slot ({@code localZ * 32 + localX}) of the chunk that an {@code .mcc} file is named after, or -1. */
+    /** The slot ({@code localZ * 32 + localX}) of the chunk that an {@code .mcc} file is named after. */
     private static int slotOf(Path mcc) {
-        Matcher m = MCC_NAME.matcher(String.valueOf(mcc.getFileName()));
-        if (!m.matches()) {
-            return -1;
-        }
-        return Math.floorMod(Integer.parseInt(m.group(2)), 32) * 32 + Math.floorMod(Integer.parseInt(m.group(1)), 32);
+        RegionCoords chunk =
+                RegionFileNames.parseExternalChunkName(String.valueOf(mcc.getFileName())).orElseThrow();
+        return Math.floorMod(chunk.z(), 32) * 32 + Math.floorMod(chunk.x(), 32);
     }
 
     /** The slots that have an {@code .mcc} file in the folder, whatever it is ({@link MccKind}). */
     Set<Integer> mccSlots() throws IOException {
         Set<Integer> slots = new HashSet<>();
-        for (Path file : externalFiles(mcaPath())) {
-            int slot = slotOf(file);
-            if (slot >= 0) {
-                slots.add(slot);
-            }
+        for (Path file : ctx.externalFiles(mcaPath())) {
+            slots.add(slotOf(file));
         }
         return slots;
     }
@@ -412,13 +393,10 @@ final class MergedRegion implements AutoCloseable {
      */
     MccFiles mccFiles() throws IOException {
         Path name = mcaPath();
-        List<Path> files = externalFiles(name);
+        List<Path> files = ctx.externalFiles(name);
         List<Mcc> classified = new ArrayList<>();
         for (Path file : files) {
             int index = slotOf(file);
-            if (index < 0) {
-                continue;
-            }
             AnvilRegionReader.Storage storage;
             try {
                 storage = mcaStorage(index);

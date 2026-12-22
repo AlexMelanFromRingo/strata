@@ -63,7 +63,7 @@ final class StatsCommand extends ReadCommand {
         long strataChunks = -1;
         try {
             if (mca != null) {
-                mcaBytes = FileStates.of(mca).totalBytes();
+                mcaBytes = FileStates.of(mca, ctx.externalFiles(mca)).totalBytes();
                 try (AnvilRegionReader reader = ctx.openMca(mca)) {
                     mcaChunks = reader.presentIndexes().count();
                 }

@@ -1,14 +1,13 @@
 package org.alex_melan.strata.cli;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.List;
-import org.alex_melan.strata.format.anvil.AnvilRegionReader;
 
 /**
  * Size and modification time of an {@code .mca} file and of its {@code .mcc} files, taken before they are read. If
@@ -27,21 +26,14 @@ final class FileStates {
         this.states = states;
     }
 
-    static FileStates of(Path mca) throws IOException {
+    /** @param externals the {@code .mcc} files of the region ({@link WorldContext#externalFiles}) */
+    static FileStates of(Path mca, List<Path> externals) throws IOException {
         List<State> states = new ArrayList<>();
         states.add(state(mca));
-        for (Path external : externalFiles(mca)) {
+        for (Path external : externals) {
             states.add(state(external));
         }
         return new FileStates(mca, states);
-    }
-
-    private static List<Path> externalFiles(Path mca) throws IOException {
-        try {
-            return AnvilRegionReader.externalFiles(mca);
-        } catch (UncheckedIOException e) {
-            throw e.getCause();
-        }
     }
 
     private static State state(Path file) throws IOException {
@@ -59,18 +51,26 @@ final class FileStates {
         return states.stream().skip(1).map(State::path).toList();
     }
 
-    /** @throws IOException if any of the files was changed, added or removed since they were looked at */
+    /** @throws IOException if any of the files was changed or removed since they were looked at */
     void requireUnchanged() throws IOException {
         requireUnchanged("converted");
     }
 
     /**
      * @param what what is being done to the region, in the past tense: {@code "converted"} or {@code "exported"}
-     * @throws IOException if any of the files was changed, added or removed since they were looked at
+     * @throws IOException if any of the files was changed or removed since they were looked at. (A server that adds an
+     *     {@code .mcc} file changes the {@code .mca}, too.)
      */
     void requireUnchanged(String what) throws IOException {
-        FileStates now = of(mca);
-        if (!now.states.equals(states)) {
+        List<State> now = new ArrayList<>();
+        try {
+            for (State state : states) {
+                now.add(state(state.path()));
+            }
+        } catch (NoSuchFileException removed) {
+            // fewer states than before
+        }
+        if (!now.equals(states)) {
             throw new IOException(mca.getFileName() + " (or one of its .mcc files) changed while it was being " + what
                     + ": is a server running on this world? Nothing was deleted or replaced");
         }

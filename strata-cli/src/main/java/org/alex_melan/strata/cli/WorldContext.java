@@ -28,7 +28,7 @@ import org.alex_melan.strata.format.dict.DictionaryStore;
 final class WorldContext {
 
     private final Path root;
-    private final List<StorageDir> storageDirs;
+    private final WorldScanner.Scan scan;
     private final DictionaryStore dictionaries;
     private final PrintWriter out;
     private final Reporter reporter;
@@ -37,9 +37,11 @@ final class WorldContext {
     /** The {@code .mca} files whose header turned out to be damaged while their chunks were read (R24). */
     private final Set<Path> damagedHeaders = new HashSet<>();
 
-    private WorldContext(Path root, List<StorageDir> storageDirs, PrintWriter out, PrintWriter err) {
+    private final ExternalFiles externalFiles = new ExternalFiles();
+
+    private WorldContext(Path root, WorldScanner.Scan scan, PrintWriter out, PrintWriter err) {
         this.root = root;
-        this.storageDirs = storageDirs;
+        this.scan = scan;
         this.dictionaries = DictionaryStore.forWorld(root);
         this.out = out;
         this.reporter = new Reporter(err);
@@ -55,7 +57,32 @@ final class WorldContext {
     }
 
     List<StorageDir> storageDirs() {
-        return storageDirs;
+        return scan.storageDirs();
+    }
+
+    /**
+     * Reports the folders of the world that could not be searched: an error where a server keeps regions (they are
+     * missing from what the command does), a warning elsewhere.
+     */
+    void reportUnreadableFolders() {
+        for (WorldScanner.Unreadable folder : scan.unreadable()) {
+            String line = label(folder.dir()) + ": cannot be read (" + Text.message(folder.why()) + "), so ";
+            if (folder.mayHoldRegions()) {
+                reporter.error(line + "the regions in it, if any, are left out");
+            } else {
+                reporter.warning(line + "it was not searched for region files; a server keeps none there");
+            }
+        }
+    }
+
+    /** The {@code .mcc} files of the region whose {@code .mca} is (or would be) {@code mca} ({@link ExternalFiles}). */
+    List<Path> externalFiles(Path mca) throws IOException {
+        return externalFiles.of(mca);
+    }
+
+    /** How often {@link #externalFiles} has listed a folder. */
+    int externalFileListings() {
+        return externalFiles.listings();
     }
 
     /** The world's dictionaries; also the resolver that decoding needs. */
