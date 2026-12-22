@@ -174,9 +174,10 @@ class RegionBridgeTest {
     void corruptedSlotIsQuarantinedEvenWithoutARead() throws IOException {
         ChunkEntry entry = writeThenCorrupt(7, 7);
         byte[] original = recordBytes(strataFile(), entry);
-        // A damaged file header makes the next open scan every record, which finds the damaged one in the middle.
+        // A damaged checkpoint makes the next open scan every record before it, which finds the damaged one in the
+        // middle: bit rot, since it lies before the checkpoint the file header points to (ruling R23).
         byte[] file = Files.readAllBytes(strataFile());
-        file[40] ^= 1;
+        breakCheckpoint(file);
         Files.write(strataFile(), file);
         backend.closeAll();
         backend = null; // a fresh world backend: no read failure is remembered anywhere
@@ -203,7 +204,7 @@ class RegionBridgeTest {
         assertThat(tombstone.tombstone()).isTrue();
         byte[] file = Files.readAllBytes(strataFile());
         file[Math.toIntExact(tombstone.offset()) + 29] ^= 1; // its body checksum (not covered by the header checksum)
-        file[40] ^= 1; // and the file header, so that the next open scans every record
+        breakCheckpoint(file); // and the checkpoint, so that the next open scans every record before it (bit rot)
         Files.write(strataFile(), file);
         byte[] damagedRecord = recordBytes(strataFile(), tombstone);
 
@@ -525,5 +526,12 @@ class RegionBridgeTest {
         int sector = entry >>> 8;
         file[sector * 4096 + 4] = 77;
         Files.write(mcaFile(), file);
+    }
+
+    /** Damages the body of the checkpoint the file header points to, so that the next open cannot use it. */
+    private static void breakCheckpoint(byte[] file) {
+        long checkpoint = java.nio.ByteBuffer.wrap(file).getLong(20);
+        assertThat(checkpoint).isPositive();
+        file[Math.toIntExact(checkpoint) + 32 + 5] ^= 1;
     }
 }
