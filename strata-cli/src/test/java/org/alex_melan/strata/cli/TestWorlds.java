@@ -15,6 +15,7 @@ import java.util.stream.Stream;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
 import org.alex_melan.strata.format.anvil.AnvilRegionWriter;
 import org.alex_melan.strata.format.anvil.RegionFileNames;
+import org.alex_melan.strata.format.nbt.ArrayTags.IntArrayTag;
 import org.alex_melan.strata.format.nbt.ArrayTags.LongArrayTag;
 import org.alex_melan.strata.format.nbt.CompoundTag;
 import org.alex_melan.strata.format.nbt.ListTag;
@@ -112,7 +113,9 @@ final class TestWorlds {
                     slot = slots.nextInt(1024);
                 } while (used[slot] || withOversized && slot == OVERSIZED_Z * 32 + OVERSIZED_X);
                 used[slot] = true;
-                writer.write(slot & 31, slot >> 5, payload(seed * 1000 + i), timestamp(seed, i));
+                byte[] raw = payload(seed * 1000 + i, String.valueOf(dir.getFileName()), x * 32 + (slot & 31),
+                        z * 32 + (slot >> 5));
+                writer.write(slot & 31, slot >> 5, raw, timestamp(seed, i));
             }
             if (withOversized) {
                 byte[] noise = new byte[1_300_000];
@@ -131,13 +134,22 @@ final class TestWorlds {
         return 1_700_000_000 + (int) seed * 1000 + i;
     }
 
-    /** A valid NBT document of a few KiB with the repetitive structure real chunks have. */
+    /** A valid NBT document of a few KiB with the repetitive structure real chunks have; it names no position. */
     static byte[] payload(long seed) throws IOException {
+        return payload(seed, "", 0, 0);
+    }
+
+    /** Like {@link #payload(long)}, with the position where the data of a {@code storage} folder names it. */
+    static byte[] payload(long seed, String storage, int chunkX, int chunkZ) throws IOException {
         Random rnd = new Random(seed);
         CompoundTag root = new CompoundTag();
         root.put("DataVersion", new IntTag(4671));
-        root.put("xPos", new IntTag(rnd.nextInt(2000) - 1000));
-        root.put("zPos", new IntTag(rnd.nextInt(2000) - 1000));
+        if (storage.equals("region")) {
+            root.put("xPos", new IntTag(chunkX));
+            root.put("zPos", new IntTag(chunkZ));
+        } else if (storage.equals("entities")) {
+            root.put("Position", new IntArrayTag(new int[] {chunkX, chunkZ}));
+        }
         root.put("Status", new StringTag("minecraft:full"));
         ListTag sections = new ListTag();
         for (int s = 0; s < 4; s++) {

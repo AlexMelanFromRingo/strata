@@ -296,6 +296,7 @@ class AnvilRoundTripTest {
                     assertThat(raw[0]).as("NBT root tag type of %s chunk %d", mca, index).isEqualTo((byte) 10);
                     n++;
                 }
+                assertThat(r.headerWarning()).as("every chunk of %s is where the header says", mca).isEmpty();
                 perFolder.merge(world.relativize(mca.getParent()).toString(), n, Integer::sum);
                 total += n;
             }

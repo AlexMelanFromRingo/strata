@@ -53,14 +53,23 @@ final class VerifyCommand extends ReadCommand {
         }
     }
 
+    private record Checked(MergedRegion.Validation validation, int chunks) {}
+
+    private static Checked check(WorldContext ctx, RegionFiles region, Path strata) throws IOException {
+        try (MergedRegion view = MergedRegion.open(ctx, region.mca(), strata, region.x(), region.z())) {
+            return new Checked(view.validate(), view.chunkIndexes().length);
+        }
+    }
+
     private void verifyRegion(WorldContext ctx, RegionFiles region) {
         Path strata = region.strata();
         if (strata == null) {
             notConverted++;
             return;
         }
-        try (MergedRegion view = MergedRegion.open(ctx, region.mca(), strata, region.x(), region.z())) {
-            MergedRegion.Validation validation = view.validate();
+        try {
+            Checked checked = ctx.startingOver(() -> check(ctx, region, strata));
+            MergedRegion.Validation validation = checked.validation();
             for (String note : validation.notes()) {
                 ctx.reporter().warning(note + " (the .strata covers this chunk, so a server never reads it, but convert"
                         + " and export will not remove or replace this .mca until it is repaired, or until they are"
@@ -68,7 +77,7 @@ final class VerifyCommand extends ReadCommand {
             }
             if (validation.errors().isEmpty()) {
                 regions++;
-                chunks += view.chunkIndexes().length;
+                chunks += checked.chunks();
             } else {
                 bad++;
                 ctx.reporter().errors(validation.errors());

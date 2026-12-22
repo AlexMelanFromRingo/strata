@@ -30,6 +30,9 @@ final class AnvilFormat {
     /** A chunk that needs this many sectors or more goes to an external file (vanilla's rule). */
     static final int EXTERNAL_SECTOR_THRESHOLD = 256;
 
+    /** The sector number has 24 bits in a header entry. */
+    static final int SECTOR_NUMBERS = 1 << 24;
+
     /**
      * The largest chunk that is read, compressed or not: Paper's limit ({@code RegionFile.MAX_CHUNK_SIZE}). More can
      * only come from a damaged or forged file, whose few bytes would otherwise exhaust the memory of a server.

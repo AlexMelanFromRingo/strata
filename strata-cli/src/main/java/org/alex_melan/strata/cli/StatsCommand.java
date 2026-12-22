@@ -64,7 +64,7 @@ final class StatsCommand extends ReadCommand {
         try {
             if (mca != null) {
                 mcaBytes = FileStates.of(mca).totalBytes();
-                try (AnvilRegionReader reader = AnvilRegionReader.open(mca)) {
+                try (AnvilRegionReader reader = ctx.openMca(mca)) {
                     mcaChunks = reader.presentIndexes().count();
                 }
             }

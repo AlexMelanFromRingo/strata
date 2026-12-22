@@ -125,7 +125,8 @@ final class TrainDictCommand extends WorldCommand {
                 cutOff = true;
                 break;
             }
-            for (byte[] raw : readSelected(ctx, source, position, selection)) {
+            int first = position;
+            for (byte[] raw : ctx.startingOver(() -> readSelected(ctx, source, first, selection))) {
                 samples.add(raw);
                 bytes += raw.length;
             }

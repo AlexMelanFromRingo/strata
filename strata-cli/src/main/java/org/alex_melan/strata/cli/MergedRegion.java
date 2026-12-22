@@ -38,6 +38,11 @@ import org.jspecify.annotations.Nullable;
  * (that would show an older chunk), and an {@code .mca} chunk that cannot be read is a problem, never "no chunk". Both
  * files are opened read-only; either may be missing ({@code .strata} only, {@code .mca} only). A view must not be
  * used while a command replaces one of its files; the commands close it first.
+ *
+ * <p>The header of an {@code .mca} may turn out to be damaged only when a chunk is read (ruling R24, see
+ * {@link AnvilRegionReader}). What the view said about its slots until then is wrong, so the read throws
+ * {@link WorldContext.HeaderDamagedException}, and the command starts over with a new view
+ * ({@link WorldContext#startingOver}), which locates the chunks by reading the whole file.
  */
 final class MergedRegion implements AutoCloseable {
 
@@ -89,6 +94,8 @@ final class MergedRegion implements AutoCloseable {
     private final @Nullable Path strata;
     private final @Nullable AnvilRegionReader reader;
     private final @Nullable RegionContainer container;
+    /** The header of the {@code .mca} was known to be damaged when the view was opened: its chunks were located. */
+    private final boolean headerDamaged;
 
     private MergedRegion(WorldContext ctx, @Nullable Path mca, @Nullable Path strata,
             @Nullable AnvilRegionReader reader, @Nullable RegionContainer container) {
@@ -97,6 +104,7 @@ final class MergedRegion implements AutoCloseable {
         this.strata = strata;
         this.reader = reader;
         this.container = container;
+        this.headerDamaged = reader != null && reader.headerWarning().isPresent();
     }
 
     /**
@@ -113,7 +121,7 @@ final class MergedRegion implements AutoCloseable {
         try {
             if (mca != null) {
                 try {
-                    reader = AnvilRegionReader.open(mca);
+                    reader = ctx.openMca(mca);
                 } catch (StrataFormatException e) {
                     throw new RegionFailure(ctx.label(mca) + ": " + Text.chunkReason(e, mca, 0, 0));
                 }
@@ -125,7 +133,7 @@ final class MergedRegion implements AutoCloseable {
                     throw new RegionFailure(ctx.label(strata) + ": " + Text.chunkReason(e, strata, 0, 0));
                 }
                 // Crash damage after the last checkpoint was skipped: those chunks read as their previous versions.
-                container.recoveryWarning().ifPresent(w -> ctx.reporter().warning(w));
+                container.recoveryWarning().ifPresent(ctx.reporter()::warningOnce);
             }
             return new MergedRegion(ctx, mca, strata, reader, container);
         } catch (Throwable t) {
@@ -141,6 +149,11 @@ final class MergedRegion implements AutoCloseable {
 
     boolean hasMca() {
         return reader != null;
+    }
+
+    /** Whether the {@code .mca} has a damaged header, so that its chunks had to be located in the file (R24). */
+    boolean mcaHeaderDamaged() {
+        return headerDamaged;
     }
 
     boolean hasStrata() {
@@ -236,6 +249,7 @@ final class MergedRegion implements AutoCloseable {
         int z = index >> 5;
         try {
             byte[] raw = mcaReader.readRaw(x, z);
+            requireKnownHeader(mcaReader, mca);
             if (raw == null) {
                 throw problem(Source.MCA, index, "the chunk disappeared while it was read", null);
             }
@@ -243,7 +257,15 @@ final class MergedRegion implements AutoCloseable {
         } catch (ChunkProblem p) {
             throw p;
         } catch (StrataFormatException e) {
+            requireKnownHeader(mcaReader, mca);
             throw problem(Source.MCA, index, Text.chunkReason(e, mca, x, z), e);
+        }
+    }
+
+    /** Throws if the header turned out to be damaged by this read: what the view said before is wrong then. */
+    private void requireKnownHeader(AnvilRegionReader mcaReader, Path file) throws IOException {
+        if (!headerDamaged && mcaReader.headerWarning().isPresent()) {
+            throw ctx.headerDamaged(file, mcaReader.headerWarning().get());
         }
     }
 
@@ -328,7 +350,8 @@ final class MergedRegion implements AutoCloseable {
         DEAD,
         /**
          * Needed: the slot is not listed in the header and the {@code .strata} has nothing for the chunk. After damage
-         * to the header the file may be the only copy of the chunk.
+         * to the header the file may be the only copy of the chunk. So is one beside a header that is known to be
+         * damaged, if the chunk that was located is not the one in this file: nothing proves that this file is older.
          */
         STRAY,
         /**
@@ -404,6 +427,13 @@ final class MergedRegion implements AutoCloseable {
                         + " of " + name.getFileName() + " cannot be read (" + p.getMessage() + ")"));
                 continue;
             }
+            ChunkEntry entry = strataEntry(index);
+            boolean covered = entry != null && !entry.corrupted();
+            if (headerDamaged && !covered && storage != null && !storage.external()) {
+                classified.add(new Mcc(file, MccKind.STRAY, "that header is damaged, and the chunk was found inside"
+                        + " the .mca, which may be an older version"));
+                continue;
+            }
             if (storage != null) {
                 String header = "the header of " + name.getFileName() + " lists " + Text.chunk(index);
                 classified.add(storage.external()
@@ -412,8 +442,7 @@ final class MergedRegion implements AutoCloseable {
                                 + " that shrank"));
                 continue;
             }
-            ChunkEntry entry = strataEntry(index);
-            if (entry != null && !entry.corrupted()) {
+            if (covered) {
                 classified.add(new Mcc(file, MccKind.DEAD, "the .strata has a "
                         + (entry.tombstone() ? "tombstone" : "record") + " for " + Text.chunk(index)
                         + " and the .mca does not list it as external, so it is the leftover of an interrupted"

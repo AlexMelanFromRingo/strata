@@ -50,7 +50,7 @@ import picocli.CommandLine.ParameterException;
  *       slot as internal, or a record or tombstone covers the chunk: the leftover of an interrupted run) and does not
  *       stop the region.
  *   <li>If an existing {@code .mca} already holds exactly the merged chunks (an export that was interrupted before it
- *       removed the {@code .strata}, or {@code --keep-strata}), it is left as it is.
+ *       removed the {@code .strata}, or {@code --keep-strata}), and its header is sound, it is left as it is.
  *   <li>Otherwise the chunks are written with {@link AnvilRegionWriter} to a staging folder
  *       {@code r.<x>.<z>.export.tmp} next to the region file: nothing the world uses is touched yet. The new
  *       {@code .mca} is then read back from there and compared with the merged region it was made from.
@@ -206,7 +206,7 @@ final class ExportCommand extends WorldCommand {
                 throw new RegionFailure(label + ": vanished before it could be exported (is a server or another tool"
                         + " changing this world?); nothing was written for this region");
             }
-            done = exportMerged(ctx, region, strata);
+            done = ctx.startingOver(() -> exportMerged(ctx, region, strata));
         } catch (RegionFailure f) {
             failed++;
             ctx.reporter().errors(f.lines());
@@ -337,7 +337,9 @@ final class ExportCommand extends WorldCommand {
             if (!validation.notes().isEmpty()) {
                 quarantineCovered(ctx, existing, Objects.requireNonNull(before), validation.notes());
             }
-            if (RegionProof.proveMca(ctx, view, existing, ctx.label(existing)).isEmpty()) {
+            // A damaged header is replaced even if every chunk was found: other tools believe it.
+            if (!view.mcaHeaderDamaged()
+                    && RegionProof.proveMca(ctx, view, existing, ctx.label(existing)).isEmpty()) {
                 return new Plan(Kind.ALREADY_THERE, 0, null, mccFiles, mccFiles.names(MergedRegion.MccKind.REFERENCED));
             }
         }

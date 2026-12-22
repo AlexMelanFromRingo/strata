@@ -175,7 +175,10 @@ final class ConvertCommand extends WorldCommand {
             if (mca == null) {
                 settleStrataOnly(ctx, region, strata);
             } else {
-                convertMerged(ctx, region, mca, strata);
+                ctx.startingOver(() -> {
+                    convertMerged(ctx, region, mca, strata);
+                    return null;
+                });
             }
         } catch (RegionFailure f) {
             failed++;

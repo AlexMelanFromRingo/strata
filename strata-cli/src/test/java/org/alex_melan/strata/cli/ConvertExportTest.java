@@ -544,9 +544,10 @@ class ConvertExportTest {
     }
 
     @Test
-    void convertRefusesARegionWhoseHeaderPointsTwoChunksAtTheSameSectors(@TempDir Path w) throws IOException {
+    void convertRefusesAPoiFileWhoseHeaderPointsTwoSlotsAtTheSameSectors(@TempDir Path w) throws IOException {
         TestWorlds.synthetic(w);
-        Path mca = file(w, REGION, -1, 0, "mca");
+        // POI data does not say which chunk it belongs to, so nothing tells whose sectors these are (R24)
+        Path mca = file(w, POI, -1, 0, "mca");
         int a;
         int b;
         try (AnvilRegionReader reader = AnvilRegionReader.open(mca)) {
@@ -563,10 +564,10 @@ class ConvertExportTest {
 
         assertThat(run("convert", w.toString())).isEqualTo(1);
 
-        assertThat(err).contains(REGION + "/r.-1.0.mca chunk (" + (a & 31) + "," + (a >> 5) + "): ")
+        assertThat(err).contains(POI + "/r.-1.0.mca chunk (" + (a & 31) + "," + (a >> 5) + "): ")
                 .contains("overlapping allocation");
         assertThat(mca).hasBinaryContent(before);
-        assertThat(file(w, REGION, -1, 0, "strata")).doesNotExist();
+        assertThat(file(w, POI, -1, 0, "strata")).doesNotExist();
     }
 
     @Test
