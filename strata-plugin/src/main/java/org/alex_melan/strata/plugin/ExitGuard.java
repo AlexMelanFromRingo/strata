@@ -35,8 +35,9 @@ import org.jspecify.annotations.Nullable;
  * {@link GuardKeeper} runs, until the plugin was disabled and then until the main world's {@code level.dat} is no
  * longer the file it was at that moment (Paper replaces it by a rename); without a keeper (the bootstrapper lifted the
  * guard, but the plugin never ran), until the file changes from what it was when the hook started. If no server was
- * created at all (Paper stopped before it, e.g. because the world was refused), nothing will be written and the hook
- * arms at once. Whatever happened, the hook then arms every world it may write to (see below; a world that
+ * created at all (Paper stopped before it, e.g. because the world was refused), or the plugin never ran and the server
+ * has let go of the world already (it stops so when its port is in use), nothing will be written and the hook arms at
+ * once. Whatever happened, the hook then arms every world it may write to (see below; a world that
  * cannot be armed is logged). A {@code kill -9} runs no hook: see {@link GuardKeeper}.
  *
  * <p>Before it arms a world, the hook always probes its {@code session.lock} ({@link SessionLock}, ruling R18): when it
@@ -159,6 +160,11 @@ final class ExitGuard {
             }
         } else if (expected == null && !roots.isEmpty()) {
             Path root = roots.iterator().next(); // the bootstrapper's: the main world
+            try (SessionLock lock = SessionLock.probe(root)) {
+                if (!lock.inUse()) {
+                    return; // the server took the lock before anything else, and releases it after its last save
+                }
+            }
             expected = new FinalSave(root, identity(root));
         }
         if (expected == null) {

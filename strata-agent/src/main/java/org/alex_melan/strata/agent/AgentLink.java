@@ -19,7 +19,9 @@ import org.jspecify.annotations.Nullable;
  *
  * <ul>
  *   <li>{@value #PROTOCOL_KEY}: {@link #PROTOCOL}, an {@code Integer}: the plugin ignores an agent that speaks another;
- *   <li>{@value #DONE_KEY}: a {@code Set<String>}, the ids of the {@link Transformation}s made;
+ *   <li>{@value #DONE_KEY}: a {@code Set<String>}, the ids of the {@link Transformation}s made. This key and the id
+ *       {@code region-cache} mean the same in every protocol, for ever: what an agent did to a class stays done whether
+ *       the plugin understands the agent or not;
  *   <li>{@value #PROBLEMS_KEY}: a {@code Map<String, String>}, why a transformation was not made;
  *   <li>the id of a transformation: the {@code BiFunction<Object, Object, Object>} Paper's transformed code calls there
  *       ({@link #hook}). As long as there is none (no plugin, or the plugin decided so), that code does what it did
@@ -122,6 +124,12 @@ public final class AgentLink {
     /** Whether an agent runs that this version of Strata does not understand (another version's jar). */
     public static boolean foreign() {
         return System.getProperties().get(KEY) != null && find().isEmpty();
+    }
+
+    /** Whether any agent, also one of another protocol, says that it has made {@code transformation}. */
+    public static boolean doneByAny(Transformation transformation) {
+        return System.getProperties().get(KEY) instanceof Map<?, ?> shared
+                && shared.get(DONE_KEY) instanceof Set<?> done && done.contains(transformation.id());
     }
 
     /** Whether the agent has made {@code transformation} (only once Paper's class is loaded). */

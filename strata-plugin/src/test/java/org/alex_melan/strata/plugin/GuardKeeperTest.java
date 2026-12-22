@@ -3,8 +3,10 @@ package org.alex_melan.strata.plugin;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.IOException;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -382,6 +384,45 @@ class GuardKeeperTest {
 
         assertThat(WorldGuard.isArmed(world)).isTrue();
         assertThat(log.warnings()).anySatisfy(m -> assertThat(m).contains("final save"));
+    }
+
+    /** The port was in use: the server saved, closed the world and called System.exit without loading a plugin. */
+    @Test
+    void atExitNothingIsWaitedForOnceAServerWithoutThePluginHasClosedTheWorld() throws IOException {
+        ExitGuard bootstrapOnly = exitGuard(Duration.ofSeconds(30));
+        bootstrapOnly.add(world);
+        serverCreated.set(true);
+        Files.write(world.resolve("session.lock"), new byte[] {1});
+        paperSave(world, 7);
+
+        long start = System.nanoTime();
+        bootstrapOnly.run();
+
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(5));
+        assertThat(WorldGuard.isArmed(world)).isTrue();
+        assertThat(log.warnings()).isEmpty();
+    }
+
+    /** A signal: the server, which could not load the plugin, still has the world open and saves it. */
+    @Test
+    void atExitTheLastSaveOfAServerWithoutThePluginIsWaitedFor() throws Exception {
+        ExitGuard bootstrapOnly = exitGuard(Duration.ofSeconds(30));
+        bootstrapOnly.add(world);
+        serverCreated.set(true);
+        paperSave(world, 7);
+        Path file = Files.write(world.resolve("session.lock"), new byte[] {1});
+        try (FileChannel paper = FileChannel.open(file, StandardOpenOption.WRITE)) {
+            assertThat(paper.tryLock()).isNotNull();
+            Thread hook = new Thread(bootstrapOnly::run);
+            hook.start();
+            Thread.sleep(400);
+            assertThat(WorldGuard.isArmed(world)).isFalse();
+            paperSave(world, 8);
+            hook.join(20_000);
+            assertThat(hook.isAlive()).isFalse();
+        }
+        assertThat(WorldGuard.isArmed(world)).isTrue();
+        assertThat(timeOf(world)).isEqualTo(8);
     }
 
     @Test

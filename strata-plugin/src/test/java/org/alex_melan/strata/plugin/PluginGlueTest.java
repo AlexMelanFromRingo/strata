@@ -370,6 +370,16 @@ class PluginGlueTest {
         assertThat(StrataPlugin.worldsWithStrataData(tmp, null, guardLog)).containsExactly(world);
     }
 
+    /** The server would make a new level.dat, and new chunks where Strata's are. */
+    @Test
+    void theMainWorldCountsEvenWithoutALevelDat() throws IOException {
+        Path world = worldWithStrataData("world");
+        Files.delete(world.resolve("level.dat"));
+
+        assertThat(StrataPlugin.worldsWithStrataData(tmp, world, guardLog)).containsExactly(world);
+        assertThat(StrataPlugin.worldsWithStrataData(tmp, tmp.resolve("new"), guardLog)).isEmpty();
+    }
+
     // ---- ruling R27: only the worlds the server opens, only the paths Strata writes ---------------------------------
 
     @Test

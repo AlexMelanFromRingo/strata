@@ -200,7 +200,40 @@ class StrataBootstrapTest {
 
         assertThat(world.resolve("level.dat")).hasBinaryContent(new byte[] {1, 2, 3});
         assertThat(handover.openedRoot()).isNull();
-        assertThat(log.severe()).anySatisfy(m -> assertThat(m).contains("level.dat"));
+        assertThat(log.severe()).singleElement().asString().contains("level.dat").doesNotContain("once more");
+
+        log.clear();
+        writeLevelDat(world);
+        Files.move(world.resolve("level.dat"), world.resolve("level.dat_old"));
+        Files.write(world.resolve("level.dat"), new byte[] {1, 2, 3});
+        bootstrap(TESTED_BUILD);
+        assertThat(log.severe()).singleElement().asString().contains("start it once more");
+    }
+
+    /** Without hard links Minecraft moves the files of a world one by one to upgrade it; here it was killed. */
+    @Test
+    void aHalfUpgradedWorldIsOpenedWithTheRecordThatHasMovedAlready() throws IOException {
+        Path newWorld = Files.createDirectories(world.resolve("filefix/new_world"));
+        Files.move(world.resolve("strata"), newWorld.resolve("strata"));
+
+        StrataBootstrap.Handover handover = bootstrap(TESTED_BUILD);
+
+        assertThat(handover.openedRoot()).isEqualTo(world.toAbsolutePath().normalize());
+        assertThat(WorldGuard.isArmed(world)).isFalse();
+        assertThat(world.resolve("strata")).doesNotExist(); // or the upgrade could not move it any more
+        assertThat(log.severe()).isEmpty();
+    }
+
+    @Test
+    void theJarOfTheAgentIsMissedBeforeTheNextStart() {
+        Path plugin = server.resolve("plugins/strata-0.2.0.jar");
+        AgentMode.warnIfGone(world.resolve("level.dat"), plugin, log);
+        assertThat(log.severe()).isEmpty();
+
+        AgentMode.warnIfGone(server.resolve("plugins/strata.jar"), plugin, log);
+
+        assertThat(log.severe()).singleElement().asString().contains("THE NEXT START OF THIS SERVER WILL FAIL")
+                .contains("-javaagent:" + plugin);
     }
 
     @Test

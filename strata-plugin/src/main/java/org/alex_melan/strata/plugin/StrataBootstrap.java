@@ -105,6 +105,7 @@ public final class StrataBootstrap implements PluginBootstrap {
             handover = new Handover(exitGuard, null, null, null);
             return;
         }
+        AgentMode.checkAgentJar(context.getPluginSource(), log);
         LevelDatHooks hooks = null;
         Handover result;
         try {
@@ -179,7 +180,9 @@ public final class StrataBootstrap implements PluginBootstrap {
         try {
             armed = WorldGuard.isArmed(root);
         } catch (IOException e) {
-            log.severe(world + ": level.dat cannot be read (" + e.getMessage() + "); Strata leaves it as it is");
+            log.severe(world + ": level.dat cannot be read (" + e.getMessage() + "); Strata leaves it as it is."
+                    + (Files.exists(root.resolve(WorldGuard.LEVEL_DAT_OLD)) ? " The server puts level.dat_old in its"
+                    + " place. If it then stops because of an 'incompatible version', start it once more" : ""));
             return nothingOpened;
         }
         if (!GuardKeeper.holdsStrataData(root, log)) {

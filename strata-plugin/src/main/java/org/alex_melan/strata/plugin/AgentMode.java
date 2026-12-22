@@ -1,9 +1,13 @@
 package org.alex_melan.strata.plugin;
 
 import io.papermc.paper.ServerBuildInfo;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.CodeSource;
 import java.util.Optional;
 import org.alex_melan.strata.agent.AgentLink;
 import org.alex_melan.strata.agent.AgentLink.Transformation;
+import org.alex_melan.strata.agent.StrataAgent;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -23,10 +27,40 @@ public final class AgentMode {
 
     private AgentMode() {}
 
-    /** Whether the agent took {@code final} off {@code RegionFileStorage.regionCache} (once that class is loaded). */
+    /**
+     * Whether an agent took {@code final} off {@code RegionFileStorage.regionCache} (once that class is loaded): also
+     * the agent of another version, which is not used for anything else.
+     */
     public static boolean regionCacheIsReplaceable() {
-        Optional<AgentLink> agent = AgentLink.find();
-        return agent.isPresent() && agent.get().done(Transformation.REGION_CACHE);
+        return AgentLink.doneByAny(Transformation.REGION_CACHE);
+    }
+
+    /**
+     * Warns if the jar that {@code -javaagent} names is gone by now: Paper gives the plugin's jar the name of the file
+     * that it takes from {@code plugins/update}, and the JVM ends at the next start, before Paper, if the agent's jar is
+     * missing.
+     *
+     * @param pluginJar the jar that Paper loaded the plugin from
+     */
+    static void checkAgentJar(Path pluginJar, GuardLog log) {
+        Path agentJar;
+        try {
+            CodeSource source = Class.forName(StrataAgent.class.getName(), false, ClassLoader.getSystemClassLoader())
+                    .getProtectionDomain().getCodeSource();
+            agentJar = Path.of(source.getLocation().toURI());
+        } catch (Exception | LinkageError e) {
+            return; // no agent, or it cannot be told where its jar is
+        }
+        warnIfGone(agentJar, pluginJar, log);
+    }
+
+    static void warnIfGone(Path agentJar, Path pluginJar, GuardLog log) {
+        if (Files.notExists(agentJar)) {
+            log.severe("THE NEXT START OF THIS SERVER WILL FAIL: its command has -javaagent:" + agentJar + ", but that"
+                    + " file is gone. Paper has given it another name, most likely with an update from plugins/update."
+                    + " Before you restart, change the command to -javaagent:" + pluginJar + ", or give that file its"
+                    + " old name while the server is stopped");
+        }
     }
 
     /** The agent's part of the world guard; null without an agent, or if it could not do it (logged). */

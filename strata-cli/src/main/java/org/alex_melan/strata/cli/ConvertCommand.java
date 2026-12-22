@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
 import org.alex_melan.strata.cli.MergedRegion.Chunk;
@@ -87,6 +88,8 @@ import picocli.CommandLine.ParameterException;
  * files, before it is deleted: where its chunks are was partly guessed.
  *
  * <h2>The world guard</h2>
+ *
+ * <p>A folder that Paper 26.x has yet to import into its main world is refused ({@link SeparateWorld}).
  *
  * <p>Before the first region, the world is armed ({@link org.alex_melan.strata.format.guard.WorldGuard}, spec 6.6): a
  * server without Strata refuses to open it from then on. If it cannot be armed (a damaged {@code level.dat}), nothing
@@ -170,6 +173,15 @@ final class ConvertCommand extends WorldCommand {
 
     @Override
     void run(WorldContext ctx) {
+        Optional<Path> mainWorld = SeparateWorld.mainWorldOf(ctx.root());
+        if (mainWorld.isPresent()) {
+            ctx.reporter().error("this folder is not the main world of its server ("
+                    + mainWorld.get().getFileName() + " is): Paper 26.x moves such a world into the main one, and"
+                    + " could not do that any more if it were converted. Start the server with Paper 26.x once, then"
+                    + " convert " + mainWorld.get().getFileName() + ". If this is a world of its own, move the folder"
+                    + " away from that server first. Nothing was converted");
+            return;
+        }
         quarantine = new McaQuarantine(ctx, "convert");
         ctx.removeTemporaryFiles();
         List<RegionFiles> regions = new ArrayList<>();

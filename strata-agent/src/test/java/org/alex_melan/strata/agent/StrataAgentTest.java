@@ -8,6 +8,7 @@ import java.lang.instrument.ClassFileTransformer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.alex_melan.strata.agent.AgentLink.Transformation;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -67,6 +68,15 @@ class StrataAgentTest {
         System.getProperties().put(AgentLink.KEY, Map.of("protocol", AgentLink.PROTOCOL + 1));
         assertThat(AgentLink.find()).isEmpty();
         assertThat(AgentLink.foreign()).isTrue();
+
+        assertThat(AgentLink.doneByAny(Transformation.REGION_CACHE)).isFalse();
+
+        // but what it did to Paper's class is done
+        System.getProperties().put(AgentLink.KEY,
+                Map.of("protocol", AgentLink.PROTOCOL + 1, "done", Set.of("region-cache", "something-new")));
+        assertThat(AgentLink.find()).isEmpty();
+        assertThat(AgentLink.doneByAny(Transformation.REGION_CACHE)).isTrue();
+        assertThat(AgentLink.doneByAny(Transformation.LEVEL_READ)).isFalse();
 
         System.getProperties().put(AgentLink.KEY, "a string");
         assertThat(AgentLink.find()).isEmpty();

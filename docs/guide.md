@@ -115,6 +115,9 @@ Good to know:
 - The start command now contains the jar's name. When you update the plugin, change it there too, or name the file
   without a version: `plugins/strata.jar`. If the file does not exist, Java refuses to start and says so.
 - Update the jar while the server is stopped (on Windows a running server keeps it open).
+- If you update through `plugins/update/`, the new file must have exactly the name that the start command uses. Paper gives
+  the plugin the name of the new file, and with another name the start after the next one fails; Strata warns about that
+  in the log. On Windows this folder does not work in mode B.
 - The agent changes four classes of Paper, and only if their code is exactly what it knows. Otherwise the class is left
   alone, the console shows `[Strata agent] … was left as it is: …`, and Strata works as it would without the agent. An
   agent without the plugin, an agent of another Strata version and a repeated `-javaagent` do no harm.
@@ -187,6 +190,11 @@ in the `.mca` counts.
 | `salvage` | Rescues intact chunks from `.strata` files that no longer open, in a whole world or one file (`salvage <file r.X.Z.strata>`). Names every lost chunk and every chunk of which only an older version is left. Changes nothing without `--apply`; with it, replaces the damaged file and puts a copy of it into quarantine (see [rescuing a region](#rescuing-a-damaged-region)). |
 | `restore-quarantine` | Lists the chunks that the plugin put aside in `strata/quarantine/` and returns the ones you name to the world: `restore-quarantine <world> <file.rec>... --apply`. Changes nothing without `--apply`. |
 | `train-dict` | Trains a zstd dictionary on this world's chunks (`--type region\|entities\|poi`, `--sample <chunks>`, default 20,000, `--size <bytes>`, default 110 KiB) and puts it into `<world>/strata/dicts/`. With `--set-default` it becomes the dictionary for new chunks of this world. |
+
+**A world from a server older than 26.** Such a server keeps the nether, the end and the worlds of plugins in folders of
+their own (`world_nether`, `world_the_end`), and Paper 26.x moves them into the main world when it first starts. Start the
+server with Paper 26.x once, then convert the main world. `convert` refuses such a folder when it recognises one, because
+Paper could no longer move it.
 
 **`--keep-original` is not a backup.** The `.mca` files stay next to the `.strata` files. If you then start the server
 with Strata in `LAZY` or `STRATA_ONLY`, the plugin deletes the `.mca` of each region the server opens, as soon as the

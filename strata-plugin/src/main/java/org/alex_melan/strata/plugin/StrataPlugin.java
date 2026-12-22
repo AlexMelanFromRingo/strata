@@ -349,7 +349,7 @@ public final class StrataPlugin extends JavaPlugin {
     static List<Path> worldsWithStrataData(Path container, @Nullable Path mainWorld, GuardLog log) {
         List<Path> worlds;
         if (mainWorld != null) {
-            worlds = GuardKeeper.saved(mainWorld) ? List.of(mainWorld) : List.of();
+            worlds = List.of(mainWorld); // also without level.dat: the server would make a new one for the old chunks
         } else {
             try (Stream<Path> children = Files.list(container)) {
                 worlds = children.filter(GuardKeeper::saved).sorted().toList();

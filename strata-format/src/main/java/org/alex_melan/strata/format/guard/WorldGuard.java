@@ -91,6 +91,13 @@ public final class WorldGuard {
     private static final String KEY_VERSION_ABSENT = "version-absent";
     private static final String STRATA_FOLDER = "strata";
 
+    /**
+     * Where Minecraft puts the files of a world that it upgrades. On a file system without hard links it moves them there
+     * one by one: a crash in between leaves the record there and {@code level.dat} still in its place, and the upgrade
+     * goes on at the next start, if the world can be opened.
+     */
+    private static final String HALF_UPGRADED_WORLD = "filefix/new_world";
+
     /** Serialises the changes made by this JVM (the plugin's keeper, its exit hook and its bootstrapper). */
     private static final Object LOCK = new Object();
 
@@ -554,6 +561,10 @@ public final class WorldGuard {
 
     private static Optional<Original> readRecord(Path worldRoot) throws IOException {
         Path file = worldRoot.resolve(RECORD);
+        Path moved = worldRoot.resolve(HALF_UPGRADED_WORLD).resolve(RECORD);
+        if (Files.notExists(file) && Files.exists(moved)) {
+            file = moved;
+        }
         Properties properties = new Properties();
         try (Reader in = Files.newBufferedReader(file, UTF_8)) {
             properties.load(in);
