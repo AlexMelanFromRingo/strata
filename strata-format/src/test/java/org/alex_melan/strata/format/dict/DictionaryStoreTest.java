@@ -459,6 +459,23 @@ class DictionaryStoreTest {
     }
 
     /** What {@code strata-cli verify} needs: a world that depends on the jar is not self-contained. */
+    /** Every new world starts without a dictionary: that is no loss to warn about. */
+    @Test
+    void theFirstDefaultDictionaryOfAWorldIsNotReportedAsMissing(@TempDir Path dir) throws Exception {
+        for (boolean restoring : new boolean[] {false, true}) {
+            Path world = dir.resolve("restoring-" + restoring);
+            List<String> notices = new ArrayList<>();
+            DictionaryStore store = restoring
+                    ? DictionaryStore.forWorldRestoringBundled(world, TEST_RESOURCES, notices::add)
+                    : DictionaryStore.forWorldReporting(world, TEST_RESOURCES, notices::add);
+
+            ZstdDictionary dictionary = store.defaultFor(StorageType.CHUNK).orElseThrow();
+
+            assertThat(notices).isEmpty();
+            assertThat(DictionaryStore.forWorld(world, new FakeResources()).resolve(dictionary.id())).isPresent();
+        }
+    }
+
     @Test
     void aReportingStoreSaysThatItUsesABundledDictionaryAndChangesNothing(@TempDir Path world) throws Exception {
         List<String> notices = new ArrayList<>();

@@ -155,7 +155,7 @@ public final class DictionaryStore implements DictionaryResolver {
     @Override
     public Optional<ZstdDictionary> resolve(int dictId) {
         try {
-            return Optional.ofNullable(lookup(dictId));
+            return Optional.ofNullable(lookup(dictId, false));
         } catch (IOException e) {
             throw new UncheckedIOException(
                     "Cannot load zstd dictionary 0x" + hex(dictId) + ": " + e.getMessage(), e);
@@ -181,7 +181,7 @@ public final class DictionaryStore implements DictionaryResolver {
         if (id == null) {
             return Optional.empty();
         }
-        ZstdDictionary dict = lookup(id);
+        ZstdDictionary dict = lookup(id, true);
         if (dict == null) {
             throw new StrataFormatException("Default zstd dictionary 0x" + hex(id) + " for " + t.dirName()
                     + " is neither in " + dictDir + " nor bundled");
@@ -218,12 +218,16 @@ public final class DictionaryStore implements DictionaryResolver {
 
     // ---- lookup ------------------------------------------------------------------------------------------------
 
-    private @Nullable ZstdDictionary lookup(int id) throws IOException {
+    /**
+     * @param asDefault the caller puts the dictionary into the world, so that the world has no copy yet (as every new
+     *     world) is nothing to report
+     */
+    private @Nullable ZstdDictionary lookup(int id, boolean asDefault) throws IOException {
         ZstdDictionary cached = cache.get(id);
         if (cached != null) {
             return cached;
         }
-        ZstdDictionary loaded = load(id);
+        ZstdDictionary loaded = load(id, asDefault);
         if (loaded == null) {
             return null;
         }
@@ -242,7 +246,7 @@ public final class DictionaryStore implements DictionaryResolver {
      * copy that is damaged gives way to an intact bundled copy of the same id (R25), which must have the recorded hash
      * (R32); without one, the damage is thrown.
      */
-    private @Nullable ZstdDictionary load(int id) throws IOException {
+    private @Nullable ZstdDictionary load(int id, boolean asDefault) throws IOException {
         Damaged damaged = null;
         for (StorageType type : StorageType.values()) {
             Path file = dictDir.resolve(fileName(type, id));
@@ -280,7 +284,9 @@ public final class DictionaryStore implements DictionaryResolver {
             }
             throw e;
         }
-        reportStandIn(bundled.type(), dict, damaged);
+        if (damaged != null || !asDefault) {
+            reportStandIn(bundled.type(), dict, damaged);
+        }
         return dict;
     }
 
