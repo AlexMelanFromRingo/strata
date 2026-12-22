@@ -427,6 +427,8 @@ class RegionBridgeTest {
             assertThat(c.entry(1, 1)).hasValueSatisfying(e -> assertThat(e.tombstone()).isTrue());
             assertThat(c.garbageBytes()).isZero();
         }
+        assertThat(log.messages(Level.INFO)).anySatisfy(m -> assertThat(m)
+                .matches("Compacted region/r\\.0\\.0\\.strata: \\d+ -> \\d+ bytes"));
     }
 
     @Test

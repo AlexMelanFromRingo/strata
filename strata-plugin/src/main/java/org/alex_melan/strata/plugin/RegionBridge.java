@@ -510,7 +510,9 @@ public final class RegionBridge {
                 }
             }
             IntPredicate keepTombstone = keep == null ? i -> true : i -> keep[i]; // precomputed: runs under its lock
+            long before = container.fileBytes();
             container.compact(keepTombstone);
+            ctx.log().info("Compacted " + label + ": " + before + " -> " + container.fileBytes() + " bytes");
         } catch (IOException | RuntimeException e) {
             ctx.log().log(Level.WARNING, "Compaction of " + file + " failed and will be retried later: "
                     + Quarantine.message(e), e);
