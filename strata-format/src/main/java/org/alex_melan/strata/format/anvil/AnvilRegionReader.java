@@ -17,10 +17,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.IntStream;
@@ -30,7 +32,12 @@ import java.util.zip.GZIPInputStream;
 import java.util.zip.Inflater;
 import net.jpountz.lz4.LZ4BlockInputStream;
 import net.jpountz.lz4.LZ4Factory;
+import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.StrataFormatException;
+import org.alex_melan.strata.format.nbt.ArrayTags.IntArrayTag;
+import org.alex_melan.strata.format.nbt.CompoundTag;
+import org.alex_melan.strata.format.nbt.NbtIo;
+import org.alex_melan.strata.format.nbt.NumericTags.IntTag;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -54,31 +61,63 @@ import org.jspecify.annotations.Nullable;
  * <p>A file of zero bytes is an empty region (vanilla creates such files); a file with a partial header is corrupt
  * and {@link #open} fails.
  *
+ * <h2>Overlapping allocations</h2>
+ *
+ * <p>A damaged header can make two slots point at the same sectors (controller ruling R24). Reading such a slot could
+ * return another chunk's data as its own, so {@link #open} notes every slot whose sector range overlaps another slot's,
+ * and {@link #readRaw} and {@link #storage} of such a slot throw a {@link StrataFormatException} ("overlapping
+ * allocation") unless the data proves that it belongs to the slot: the chunk position it holds ({@code xPos} and
+ * {@code zPos} of chunk data, inside {@code Level} before data version 2842; {@code Position} of entity data) is the
+ * slot's. Which kind of data a file holds is told by the name of its folder ({@code region}, {@code entities},
+ * {@code poi}); POI data holds no position, so every overlapping POI slot throws, as does every overlapping slot of a
+ * file in another folder. The header is never recalculated here (vanilla does that for chunk data): the file is only
+ * read, and a chunk that only recalculation would recover stays in the file.
+ *
  * <h2>Threads</h2>
  *
  * <p>The header is read once by {@link #open}; every {@link #readRaw} uses positional reads of one shared channel
  * and keeps its state on the stack, so any number of threads may read concurrently. As for any {@link FileChannel},
- * interrupting a thread that is inside a read closes the channel, and all later reads then fail with
- * {@link java.nio.channels.ClosedChannelException}.
+ * interrupting a thread that is inside a read closes the channel; that read fails with
+ * {@link java.nio.channels.ClosedByInterruptException}, and the next read from a thread that is not interrupted opens
+ * the file again (once, under a lock) and proceeds, as {@code RegionContainer} does. If the file was replaced by
+ * another one in the meantime (a different file key), that read fails instead: the header read at open would not
+ * describe it. Only {@link #close} ends the reader for good.
  *
  * <p>The file must not change while it is open: the region file is only ever read in the places that use this
  * class (it belongs to a world that is not being written by Paper).
  */
 public final class AnvilRegionReader implements AutoCloseable {
 
+    /** Chunk data of a lower data version keeps its position inside a {@code Level} compound (as Paper reads it). */
+    private static final int LEVEL_TAG_REMOVAL_VERSION = 2842;
+
     private final Path file;
-    private final FileChannel channel;
     private final int[] entries;
     private final int[] timestamps;
     private final @Nullable RegionCoords coords;
+    /** What the file holds, by the name of its folder; null for any other folder. */
+    private final @Nullable StorageType type;
+    /** Per slot, the other slots whose sectors overlap its own; null for a slot without overlap. */
+    private final int @Nullable [][] overlaps;
+    /** The file's identity when it was opened, to recognise a replaced file on reopen; null if not supported. */
+    private final @Nullable Object fileKey;
+    private final Object reopenLock = new Object();
+    private volatile FileChannel channel;
+    private volatile boolean closed;
 
-    private AnvilRegionReader(Path file, FileChannel channel, int[] entries, int[] timestamps) {
+    private AnvilRegionReader(Path file, FileChannel channel, int[] entries, int[] timestamps,
+            @Nullable Object fileKey) {
         this.file = file;
         this.channel = channel;
         this.entries = entries;
         this.timestamps = timestamps;
+        this.fileKey = fileKey;
         this.coords =
                 RegionFileNames.parse(String.valueOf(file.getFileName()), "mca").orElse(null);
+        Path parent = file.toAbsolutePath().getParent();
+        Path folder = parent == null ? null : parent.getFileName();
+        this.type = folder == null ? null : StorageType.fromDirName(folder.toString()).orElse(null);
+        this.overlaps = findOverlaps(entries);
     }
 
     /**
@@ -89,10 +128,11 @@ public final class AnvilRegionReader implements AutoCloseable {
     public static AnvilRegionReader open(Path mca) throws IOException {
         FileChannel channel = FileChannel.open(mca, READ);
         try {
+            Object key = fileKey(mca);
             int[] entries = new int[SIDE * SIDE];
             int[] timestamps = new int[SIDE * SIDE];
             readHeader(mca, channel, entries, timestamps);
-            return new AnvilRegionReader(mca, channel, entries, timestamps);
+            return new AnvilRegionReader(mca, channel, entries, timestamps, key);
         } catch (Throwable t) {
             try {
                 channel.close();
@@ -127,6 +167,59 @@ public final class AnvilRegionReader implements AutoCloseable {
         header.asIntBuffer().get(timestamps);
     }
 
+    private static @Nullable Object fileKey(Path file) throws IOException {
+        return Files.readAttributes(file, BasicFileAttributes.class).fileKey();
+    }
+
+    /**
+     * For every slot whose sectors overlap another slot's, the indexes of those slots; null where there is no overlap.
+     * Entries that are invalid by themselves (sector inside the header, no sectors) are left to {@link #readStub}.
+     */
+    private static int @Nullable [][] findOverlaps(int[] entries) {
+        List<int[]> ranges = new ArrayList<>(); // {start, end, index}
+        for (int i = 0; i < entries.length; i++) {
+            int sector = entries[i] >>> 8;
+            int count = entries[i] & 0xFF;
+            if (entries[i] != 0 && sector >= 2 && count > 0) {
+                ranges.add(new int[] {sector, sector + count, i});
+            }
+        }
+        ranges.sort((a, b) -> Integer.compare(a[0], b[0]));
+        List<List<Integer>> partners = null;
+        for (int i = 0; i < ranges.size(); i++) {
+            int[] a = ranges.get(i);
+            for (int j = i + 1; j < ranges.size() && ranges.get(j)[0] < a[1]; j++) {
+                int[] b = ranges.get(j);
+                if (partners == null) {
+                    partners = new ArrayList<>(entries.length);
+                    for (int k = 0; k < entries.length; k++) {
+                        partners.add(null);
+                    }
+                }
+                addPartner(partners, a[2], b[2]);
+                addPartner(partners, b[2], a[2]);
+            }
+        }
+        if (partners == null) {
+            return null;
+        }
+        int[][] result = new int[entries.length][];
+        for (int i = 0; i < entries.length; i++) {
+            List<Integer> p = partners.get(i);
+            result[i] = p == null ? null : p.stream().mapToInt(Integer::intValue).sorted().toArray();
+        }
+        return result;
+    }
+
+    private static void addPartner(List<List<Integer>> partners, int slot, int other) {
+        List<Integer> list = partners.get(slot);
+        if (list == null) {
+            list = new ArrayList<>(2);
+            partners.set(slot, list);
+        }
+        list.add(other);
+    }
+
     /** Whether the slot has a chunk, i.e. a non-zero header entry (which {@link #readRaw} then reads or rejects). */
     public boolean has(int localX, int localZ) {
         return entries[index(localX, localZ)] != 0;
@@ -149,7 +242,16 @@ public final class AnvilRegionReader implements AutoCloseable {
      * @throws IOException on an I/O failure
      */
     public byte @Nullable [] readRaw(int localX, int localZ) throws IOException {
-        Stub stub = readStub(localX, localZ);
+        byte[] raw = withChannel(ch -> readUnchecked(ch, localX, localZ));
+        if (raw != null) {
+            requireOwner(localX, localZ, raw);
+        }
+        return raw;
+    }
+
+    /** {@link #readRaw} without the ownership check of an overlapping slot. */
+    private byte @Nullable [] readUnchecked(FileChannel channel, int localX, int localZ) throws IOException {
+        Stub stub = readStub(channel, localX, localZ);
         if (stub == null) {
             return null;
         }
@@ -195,14 +297,159 @@ public final class AnvilRegionReader implements AutoCloseable {
      * @throws IOException on an I/O failure
      */
     public @Nullable Storage storage(int localX, int localZ) throws IOException {
-        Stub stub = readStub(localX, localZ);
+        if (overlapping(index(localX, localZ))) {
+            readRaw(localX, localZ); // only the proven owner of shared sectors may say how they are stored
+        }
+        Stub stub = withChannel(ch -> readStub(ch, localX, localZ));
         return stub == null ? null : new Storage(stub.version(), stub.external());
+    }
+
+    // --- overlapping allocations (ruling R24) ------------------------------------------------------------------------
+
+    private boolean overlapping(int index) {
+        int[][] o = overlaps;
+        return o != null && o[index] != null;
+    }
+
+    /** Throws unless the slot shares no sectors, or its data names the slot's chunk as its position. */
+    private void requireOwner(int localX, int localZ, byte[] nbt) throws StrataFormatException {
+        int index = index(localX, localZ);
+        int[][] o = overlaps;
+        if (o == null || o[index] == null) {
+            return;
+        }
+        String why = ownershipProblem(localX, localZ, nbt);
+        if (why == null) {
+            return;
+        }
+        String others = String.join(", ", java.util.Arrays.stream(o[index])
+                .mapToObj(i -> "(" + i % SIDE + ", " + i / SIDE + ")")
+                .toList());
+        throw corrupt(localX, localZ, "overlapping allocation: the region header gives this chunk sectors that chunk(s) "
+                + others + " also use, and " + why + "; the header is damaged, so the data cannot be trusted to be"
+                + " this chunk's (restore the region file from a backup)");
+    }
+
+    /** Null if the data proves to be the slot's chunk, else why not. */
+    private @Nullable String ownershipProblem(int localX, int localZ, byte[] nbt) {
+        StorageType t = type;
+        RegionCoords region = coords;
+        if (t == null || t == StorageType.POI || region == null) {
+            return t == StorageType.POI
+                    ? "POI data names no chunk position"
+                    : "the kind of data in this file (and so where it names its position) is unknown";
+        }
+        CompoundTag root;
+        try {
+            root = NbtIo.readNamedRoot(new DataInputStream(new ByteArrayInputStream(nbt)));
+        } catch (IOException e) {
+            return "its data is not NBT (" + e.getMessage() + ")";
+        }
+        long expectedX = (long) region.x() * SIDE + localX;
+        long expectedZ = (long) region.z() * SIDE + localZ;
+        int[] pos = t == StorageType.CHUNK ? chunkPosition(root) : entityPosition(root);
+        if (pos == null) {
+            return "its data names no chunk position";
+        }
+        if (pos[0] != expectedX || pos[1] != expectedZ) {
+            return "its data belongs to chunk [" + pos[0] + ", " + pos[1] + "], not [" + expectedX + ", " + expectedZ
+                    + "]";
+        }
+        return null;
+    }
+
+    private static int @Nullable [] chunkPosition(CompoundTag root) {
+        CompoundTag holder = root;
+        if (!(root.get("DataVersion") instanceof IntTag version) || version.value() < LEVEL_TAG_REMOVAL_VERSION) {
+            holder = root.getCompound("Level").orElse(null);
+        }
+        if (holder != null && holder.get("xPos") instanceof IntTag x && holder.get("zPos") instanceof IntTag z) {
+            return new int[] {x.value(), z.value()};
+        }
+        return null;
+    }
+
+    private static int @Nullable [] entityPosition(CompoundTag root) {
+        if (root.get("Position") instanceof IntArrayTag position && position.length() == 2) {
+            int[] value = position.value();
+            return new int[] {value[0], value[1]};
+        }
+        return null;
+    }
+
+    // --- the channel ---------------------------------------------------------------------------------------------
+
+    @FunctionalInterface
+    private interface ChannelCall<T> {
+        T call(FileChannel channel) throws IOException;
+    }
+
+    /**
+     * Runs a read on the shared channel. A channel closed by an interrupt of an earlier reader is replaced first; if it
+     * turns out to be closed during the read, and this thread is not interrupted (its next I/O would close the new
+     * channel too), the file is opened again and the read retried once.
+     */
+    private <T> T withChannel(ChannelCall<T> call) throws IOException {
+        FileChannel ch = channel;
+        if (!ch.isOpen() && !closed && !Thread.currentThread().isInterrupted()) {
+            ch = reopen(ch);
+        }
+        try {
+            return call.call(ch);
+        } catch (ClosedChannelException e) {
+            if (closed || Thread.currentThread().isInterrupted()) {
+                throw e; // ClosedByInterruptException: this read fails; the interrupt status is left set
+            }
+            FileChannel fresh;
+            try {
+                fresh = reopen(ch);
+            } catch (IOException reopen) {
+                reopen.addSuppressed(e);
+                throw reopen;
+            }
+            return call.call(fresh);
+        }
+    }
+
+    /** Replaces {@code stale} with a new channel, unless another thread already did. */
+    private FileChannel reopen(FileChannel stale) throws IOException {
+        synchronized (reopenLock) {
+            if (closed) {
+                throw new ClosedChannelException();
+            }
+            FileChannel current = channel;
+            if (current != stale && current.isOpen()) {
+                return current;
+            }
+            FileChannel fresh = FileChannel.open(file, READ);
+            try {
+                Object key = fileKey(file);
+                if (fileKey != null && !fileKey.equals(key)) {
+                    throw new IOException(file + " was replaced by another file while it was open; its chunks cannot"
+                            + " be read through the header read before (open it again)");
+                }
+            } catch (Throwable t) {
+                try {
+                    fresh.close();
+                } catch (IOException e) {
+                    t.addSuppressed(e);
+                }
+                throw t;
+            }
+            channel = fresh;
+            try {
+                stale.close();
+            } catch (IOException e) {
+                // It is being replaced; nothing was pending on a read-only channel.
+            }
+            return fresh;
+        }
     }
 
     /** The validated entry and stub (length, compression id) of a slot. */
     private record Stub(int sector, int sectorCount, int length, int version, boolean external) {}
 
-    private @Nullable Stub readStub(int localX, int localZ) throws IOException {
+    private @Nullable Stub readStub(FileChannel channel, int localX, int localZ) throws IOException {
         int entry = entries[index(localX, localZ)];
         if (entry == 0) {
             return null;
@@ -381,6 +628,9 @@ public final class AnvilRegionReader implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
-        channel.close();
+        synchronized (reopenLock) {
+            closed = true;
+            channel.close();
+        }
     }
 }

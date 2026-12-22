@@ -18,6 +18,7 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
@@ -95,44 +96,61 @@ import org.jspecify.annotations.Nullable;
  *       are scanned. Otherwise every record is scanned from offset 64, as if there were no checkpoint.
  * </ul>
  *
- * <p>Records are scanned by the rules of controller ruling R6. A record header is <em>valid</em> if all 32 bytes are
- * in the file and its header checksum, magic, type, index (0..1023, or 0xFFFF for CHECKPOINT) and body length are
- * right; only then are its fields trusted. A record is <em>intact</em> if its header is valid, its body lies entirely
- * in the file and the body matches {@code bodyCrc}. At position {@code p}, with {@code next = p + 32 + bodyLength}:
+ * <p>Records are scanned by the rules of controller rulings R6 and R23. A record header is <em>valid</em> if all 32
+ * bytes are in the file and its header checksum, magic, type, index (0..1023, or 0xFFFF for CHECKPOINT) and body
+ * length are right; only then are its fields trusted. A record is <em>intact</em> if its header is valid, its body lies
+ * entirely in the file and the body matches {@code bodyCrc}.
+ *
+ * <p>Where damage lies decides what it is. Everything before the checkpoint the file header points to was forced to
+ * disk before the header pointed to it, so damage there is <em>bit rot</em>. Everything after it (the whole file when
+ * the header points to no checkpoint, or its checksum fails so that the checkpoint is unknown) was appended since, and
+ * without {@code sync} a power loss may leave it with holes anywhere, in any order (page-cache writeback is not
+ * ordered): damage there is <em>crash damage</em> (ruling R23, in any sync mode). Only a header whose checkpoint is
+ * unusable makes the scan cover records before the checkpoint. At position {@code p}, with
+ * {@code next = p + 32 + bodyLength}:
  *
  * <ol>
  *   <li>{@code p} is the end of the file: the scan is complete.
  *   <li><b>(a)</b> The header is not valid. Its length and slot cannot be trusted, so nothing after {@code p} can be
- *       located. If an intact record starts at any byte after {@code p}, the bytes at {@code p} are corruption in front
- *       of real data, and cutting them off would lose chunks: {@link #open} throws {@link StrataFormatException} and
- *       leaves the file untouched. Otherwise {@code p} starts the <em>tail</em>.
+ *       located directly. If no intact record starts at any byte after {@code p}, {@code p} starts the <em>tail</em>.
+ *       Otherwise, for bit rot, the bytes at {@code p} are corruption in front of real data, and cutting them off would
+ *       lose chunks: {@link #open} throws {@link StrataFormatException} and leaves the file untouched. For crash
+ *       damage the scan <em>resynchronises</em> at the next intact record and goes on there: the bytes in between are
+ *       skipped.
  *   <li><b>(b)</b> The header is valid but the body runs past the end of the file: a torn append. {@code p} starts the
  *       tail.
  *   <li>The record is intact: it is applied and the scan goes on at {@code next}. A chunk record whose codec id is
  *       unknown is applied as a corrupted entry. CHECKPOINT records are stepped over.
  *   <li><b>(c)</b> The header is valid and the body complete, but the body checksum fails. The record is
  *       <em>pending</em> and the scan goes on at {@code next}, so that runs of such records can be judged together.
- *       If a later record is intact, every pending record before it is a <em>corrupt record in the middle</em>. It
- *       becomes the latest record of its trusted slot, marked {@link ChunkEntry#corrupted() corrupted}: {@link #read}
- *       throws for that slot (never falling back to an older version, never reporting "no chunk") until a later write
- *       or delete replaces it. If the scan instead ends (end of file, rule (a) or rule (b)) while records are pending,
- *       the tail starts at the first pending record. After a crash the trailing blocks of an unsynced burst can read
- *       back as zeros: the unacknowledged writes are lost and their slots roll back.
+ *       If the scan instead ends (end of file, rule (a) or rule (b)) while records are pending, the tail starts at the
+ *       first pending record. After a crash the trailing blocks of an unsynced burst can read back as zeros: the
+ *       unacknowledged writes are lost and their slots roll back. If a later record is intact, every pending record
+ *       before it is damage in the middle: crash damage is skipped; bit rot is a <em>corrupt record in the
+ *       middle</em>, which becomes the latest record of its trusted slot, marked {@link ChunkEntry#corrupted()
+ *       corrupted}: {@link #read} throws for that slot (never falling back to an older version, never reporting "no
+ *       chunk") until a later write or delete replaces it.
  * </ol>
  *
  * <p>The tail is ignored, so each slot it touched keeps its previous version (or has no chunk, if the tail held its
- * only version), and it is physically truncated just before the next append.
+ * only version), and it is physically truncated just before the next append. Skipped crash damage is ignored the same
+ * way, so each slot whose record lay there rolls back too, but it stays in the file as garbage until compaction:
+ * records after it are intact. {@link #skippedDamage} lists it and {@link #recoveryWarning} describes it for the log;
+ * the next checkpoint settles the rollback ({@link #close} writes one).
  *
  * <p>Accepted limitations:
  *
  * <ul>
  *   <li>Damage to the last record of the file looks exactly like a torn append, so that slot rolls back.
+ *   <li>Bit rot of a record written after the last checkpoint looks exactly like crash damage, so that slot rolls back
+ *       (logged) instead of reading as corrupt. Rollback still beats regeneration, which is what Paper does with a
+ *       chunk whose read fails.
  *   <li>Double fault: bit rot in the body of an acknowledged record followed only by damaged or torn records (for
  *       example a torn later append) also rolls that slot back, to its previous version or to no chunk. Throwing
  *       instead would not protect the data: Paper regenerates a chunk whose read fails, and this pattern is also what
  *       an ordinary crash during an unsynced burst leaves behind.
- *   <li>Damage to a header in the middle of the scanned part of the file makes the region refuse to open until it is
- *       repaired, rather than skipping or misattributing records.
+ *   <li>Bit rot of a header before the checkpoint, in a file whose checkpoint is unusable, makes the region refuse to
+ *       open until it is repaired (restored from a backup), rather than skipping or misattributing records.
  *   <li>A file whose header checksum fails is attributed to the coordinates it was opened with.
  * </ul>
  *
@@ -198,6 +216,12 @@ public final class RegionContainer implements AutoCloseable {
     /** The latest record of a slot: its public view, the body checksum in its header and, if unreadable, why. */
     private record Slot(ChunkEntry entry, int bodyCrc, @Nullable String damage) {}
 
+    /**
+     * Damaged bytes that {@link #open} skipped because they were written after the checkpoint the file header points
+     * to (crash damage, ruling R23): {@code [offset, offset + bytes)}.
+     */
+    public record SkippedDamage(long offset, long bytes) {}
+
     private final Path file;
     private final int regionX;
     private final int regionZ;
@@ -227,6 +251,8 @@ public final class RegionContainer implements AutoCloseable {
     /** The header on disk failed its checksum or may be torn: the next append or flush rewrites it. */
     private boolean headerStale;
     private boolean closed;
+    /** What recovery on open skipped as crash damage; see {@link #skippedDamage}. */
+    private final List<SkippedDamage> skipped = new ArrayList<>();
 
     private RegionContainer(Path file, int regionX, int regionZ, ContainerOptions options, ChannelFactory channels,
             boolean readOnly) {
@@ -375,6 +401,32 @@ public final class RegionContainer implements AutoCloseable {
         release(null);
     }
 
+    /**
+     * The damage that recovery on open skipped as crash damage (see "Recovery on open" in the class description), in
+     * file order; empty if there was none. Every slot whose record lay there kept its previous version.
+     */
+    public synchronized List<SkippedDamage> skippedDamage() {
+        return List.copyOf(skipped);
+    }
+
+    /**
+     * A message for the operator if recovery on open skipped crash damage (see {@link #skippedDamage}): it names the
+     * file, the number of damaged places and their offsets. Callers log it as a warning.
+     */
+    public synchronized Optional<String> recoveryWarning() {
+        if (skipped.isEmpty()) {
+            return Optional.empty();
+        }
+        long bytes = skipped.stream().mapToLong(SkippedDamage::bytes).sum();
+        String offsets = String.join(", ", skipped.stream()
+                .map(d -> d.offset() + " (" + d.bytes() + " bytes)")
+                .toList());
+        return Optional.of(file + ": skipped " + skipped.size() + " damaged record(s) written after the region's last"
+                + " checkpoint, at offset(s) " + offsets + ", most likely left by a crash or power loss; each chunk"
+                + " they held keeps its previous version (or none). The " + bytes + " bytes stay in the file until"
+                + " it is compacted");
+    }
+
     /** Logical size of the file: up to the end of the last record in the index; 0 while there is no file. */
     public synchronized long fileBytes() {
         ensureOpen();
@@ -456,10 +508,16 @@ public final class RegionContainer implements AutoCloseable {
             throw new StrataFormatException(file + " holds region coordinates (" + header.regionX() + ", "
                     + header.regionZ() + "), expected (" + regionX + ", " + regionZ + ")");
         }
-        long start = header.checkpointOffset() != 0 && loadCheckpoint(ch, header.checkpointOffset(), size)
-                ? checkpointOffset + checkpointBytes
-                : FILE_HEADER_BYTES;
-        scan(ch, start, size);
+        long pointer = header.checkpointOffset();
+        if (pointer != 0 && loadCheckpoint(ch, pointer, size)) {
+            long start = checkpointOffset + checkpointBytes;
+            scan(ch, start, size, start); // everything after the checkpoint may hold crash damage (R23)
+        } else {
+            // No checkpoint: the whole file was written since. An unusable one: what lies before it was forced to
+            // disk before the header pointed to it, so damage there is bit rot; what starts after it may be a crash's.
+            long crashFrom = pointer <= 0 ? FILE_HEADER_BYTES : pointer >= size ? Long.MAX_VALUE : pointer + 1;
+            scan(ch, FILE_HEADER_BYTES, size, crashFrom);
+        }
     }
 
     /** A file shorter than its header: fine if a crash cut short its creation, corrupt otherwise. */
@@ -482,7 +540,8 @@ public final class RegionContainer implements AutoCloseable {
             tailPending = true;
             return;
         }
-        if (scan(ch, FILE_HEADER_BYTES, size).intact() == 0) {
+        // Which checkpoint the header pointed to is unknown: every record may have been written after it (R23).
+        if (scan(ch, FILE_HEADER_BYTES, size, FILE_HEADER_BYTES).intact() == 0) {
             throw new StrataFormatException(file + ": corrupt header (checksum mismatch) and no intact record after"
                     + " it: not a Strata region file, or damaged beyond automatic repair (the file was not modified)");
         }
@@ -528,9 +587,12 @@ public final class RegionContainer implements AutoCloseable {
         checkpointBytes = bytes;
     }
 
-    /** Applies every record from {@code start} on by the rules in the class description, and sets the end. */
-    private RecordScanner.Result scan(FileChannel ch, long start, long size) throws IOException {
-        RecordScanner.Result result = RecordScanner.scan(file, ch, start, size, new RecordScanner.Visitor() {
+    /**
+     * Applies every record from {@code start} on by the rules in the class description, and sets the end. Damage at or
+     * after {@code crashFrom} is crash damage (skipped), damage before it bit rot.
+     */
+    private RecordScanner.Result scan(FileChannel ch, long start, long size, long crashFrom) throws IOException {
+        RecordScanner.Result result = RecordScanner.scan(file, ch, start, size, crashFrom, new RecordScanner.Visitor() {
             @Override
             public void intact(RecordHeader h, long offset) {
                 apply(h, offset);
@@ -540,9 +602,18 @@ public final class RegionContainer implements AutoCloseable {
             public void corrupt(RecordHeader h, long offset) {
                 applyCorrupt(h, offset, "body checksum mismatch");
             }
+
+            @Override
+            public void skipped(long offset, long bytes) {
+                garbage += bytes; // belongs to no slot; compaction drops it
+                skipped.add(new SkippedDamage(offset, bytes));
+            }
         });
         end = result.end();
         tailPending = result.tail();
+        if (!skipped.isEmpty() && !readOnly) {
+            modified = true; // the next checkpoint settles the rollback, and the next open no longer meets the damage
+        }
         return result;
     }
 

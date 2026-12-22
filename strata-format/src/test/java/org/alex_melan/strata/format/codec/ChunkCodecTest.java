@@ -14,6 +14,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import org.alex_melan.strata.format.StorageType;
+import org.alex_melan.strata.format.MissingDictionaryException;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.testutil.SampleNbt;
 import org.alex_melan.strata.format.testutil.TestDicts;
@@ -173,8 +174,38 @@ class ChunkCodecTest {
 
         assertThatThrownBy(() -> ChunkCodec.decode(e, NO_DICTIONARIES))
                 .isInstanceOf(StrataFormatException.class)
+                .isInstanceOfSatisfying(MissingDictionaryException.class,
+                        m -> assertThat(m.dictId()).isEqualTo(dict.id()))
                 .hasMessageContaining("dictionary")
                 .hasMessageContaining(Integer.toHexString(dict.id()));
+    }
+
+    @Test
+    void aDictionaryThatCannotBeLoadedIsAMissingDictionaryToo() {
+        byte[] raw = SampleNbt.chunkLike(42);
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        EncodedChunk e = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, dict);
+
+        assertThatThrownBy(() -> ChunkCodec.decode(e, id -> {
+            throw new java.io.UncheckedIOException(new StrataFormatException("damaged dictionary file"));
+        }))
+                .isInstanceOf(MissingDictionaryException.class)
+                .hasMessageContaining("damaged dictionary file")
+                .hasRootCauseInstanceOf(StrataFormatException.class);
+    }
+
+    @Test
+    void aDamagedChunkBodyIsNotAMissingDictionary() {
+        byte[] raw = SampleNbt.chunkLike(42);
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        EncodedChunk e = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, dict);
+        byte[] body = e.body();
+        body[body.length / 2] ^= 0x5A;
+        EncodedChunk damaged = new EncodedChunk(e.codec(), e.dictId(), e.rawLength(), body);
+
+        assertThatThrownBy(() -> ChunkCodec.decode(damaged, id -> Optional.of(dict)))
+                .isInstanceOf(StrataFormatException.class)
+                .isNotInstanceOf(MissingDictionaryException.class);
     }
 
     @Test

@@ -22,6 +22,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.stream.Stream;
+import org.alex_melan.strata.format.MissingDictionaryException;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.codec.ChunkCodec;
@@ -253,6 +254,80 @@ class DictionaryStoreTest {
                 .hasCauseInstanceOf(StrataFormatException.class);
     }
 
+    // ---- ruling R25: a damaged world copy of a bundled dictionary falls back to the bundled copy ---------------
+
+    @Test
+    void aDamagedWorldCopyOfABundledDictionaryFallsBackToTheBundledCopy(@TempDir Path world) throws Exception {
+        int id = bundledRegionId();
+        byte[] bundled = bundledRegionBytes(id);
+        Files.createDirectories(dictDir(world));
+        Path file = dictDir(world).resolve(fileName("region", id));
+        byte[] damaged = magicAndIdThenGarbage(id, 1000);
+        Files.write(file, damaged);
+        DictionaryStore store = DictionaryStore.forWorld(world, TEST_RESOURCES);
+
+        ZstdDictionary resolved = store.resolve(id).orElseThrow();
+
+        assertThat(resolved.bytes()).isEqualTo(bundled);
+        byte[] raw = SampleNbt.chunkLike(7);
+        EncodedChunk encoded = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, ZstdDictionary.fromBytes(bundled));
+        assertThat(ChunkCodec.decode(encoded, store)).isEqualTo(raw); // the frame checksum verifies the bundled copy
+        assertThat(file).as("a read-only store changes nothing").hasBinaryContent(damaged);
+        assertThat(dictFiles(world)).containsExactly(fileName("region", id));
+    }
+
+    @Test
+    void aRestoringStoreReplacesADamagedWorldCopyAndKeepsTheDamagedFileAside(@TempDir Path world) throws Exception {
+        int id = bundledRegionId();
+        byte[] bundled = bundledRegionBytes(id);
+        Files.createDirectories(dictDir(world));
+        Path file = dictDir(world).resolve(fileName("region", id));
+        byte[] damaged = magicAndIdThenGarbage(id, 1000);
+        Files.write(file, damaged);
+        List<String> notices = new ArrayList<>();
+        DictionaryStore store = DictionaryStore.forWorldRestoringBundled(world, TEST_RESOURCES, notices::add);
+
+        assertThat(store.resolve(id).orElseThrow().bytes()).isEqualTo(bundled);
+
+        assertThat(file).hasBinaryContent(bundled);
+        assertThat(dictDir(world).resolve(fileName("region", id) + ".damaged")).hasBinaryContent(damaged);
+        assertThat(notices).singleElement().asString().contains(file.toString()).contains("damaged");
+        // and the world is self-contained again
+        assertThat(DictionaryStore.forWorld(world, new FakeResources()).resolve(id).orElseThrow().bytes())
+                .isEqualTo(bundled);
+    }
+
+    @Test
+    void aRestoringStoreCopiesAResolvedBundledDictionaryThatTheWorldLacks(@TempDir Path world) throws Exception {
+        int id = bundledRegionId();
+        List<String> notices = new ArrayList<>();
+        DictionaryStore store = DictionaryStore.forWorldRestoringBundled(world, TEST_RESOURCES, notices::add);
+
+        store.resolve(id).orElseThrow();
+        store.resolve(id).orElseThrow();
+
+        assertThat(dictDir(world).resolve(fileName("region", id))).hasBinaryContent(bundledRegionBytes(id));
+        assertThat(notices).hasSize(1);
+        assertThat(DictionaryStore.forWorld(world, TEST_RESOURCES).resolve(id)).isPresent();
+    }
+
+    @Test
+    void aDamagedWorldCopyWithoutABundledCopyIsAMissingDictionaryWhenDecoding(@TempDir Path world) throws Exception {
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        byte[] raw = SampleNbt.chunkLike(5);
+        EncodedChunk encoded = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, dict);
+        Files.createDirectories(dictDir(world));
+        Files.write(dictDir(world).resolve(fileName("region", dict.id())), magicAndIdThenGarbage(dict.id(), 500));
+        List<String> notices = new ArrayList<>();
+        DictionaryStore store = DictionaryStore.forWorldRestoringBundled(world, new FakeResources(), notices::add);
+
+        assertThatThrownBy(() -> ChunkCodec.decode(encoded, store))
+                .isInstanceOfSatisfying(MissingDictionaryException.class,
+                        e -> assertThat(e.dictId()).isEqualTo(dict.id()));
+        assertThat(dictFiles(world)).containsExactly(fileName("region", dict.id())); // left as it is
+        assertThat(notices).isEmpty();
+    }
+
     @Test
     void emptyWorldDictionaryFileIsReportedNotMissing(@TempDir Path world) throws Exception {
         Files.createDirectories(dictDir(world));
@@ -385,7 +460,7 @@ class DictionaryStoreTest {
         DictionaryStore store = DictionaryStore.forWorld(world, new FakeResources());
 
         assertThatThrownBy(() -> ChunkCodec.decode(encoded, store))
-                .isInstanceOf(StrataFormatException.class)
+                .isInstanceOf(MissingDictionaryException.class)
                 .hasMessageContaining(Integer.toHexString(dict.id()));
     }
 

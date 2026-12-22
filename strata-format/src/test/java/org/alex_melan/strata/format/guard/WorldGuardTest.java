@@ -204,6 +204,33 @@ class WorldGuardTest {
     }
 
     @Test
+    void aDamagedLevelDatDoesNotKeepLevelDatOldFromBeingArmed(@TempDir Path w) throws IOException {
+        // Paper falls back to level.dat_old when level.dat cannot be read: that one must be armed all the same.
+        Files.write(w.resolve("level.dat"), new byte[] {0x1f, (byte) 0x8b, 8, 0, 1, 2, 3});
+        NbtIo.writeGzipAtomic(w.resolve("level.dat_old"), levelDat("main"));
+
+        assertThatThrownBy(() -> WorldGuard.arm(w))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("level.dat");
+
+        assertThat(series(w.resolve("level.dat_old"))).isEqualTo("strata");
+        assertThat(record(w)).containsExactly(Map.entry("series", "main"));
+    }
+
+    @Test
+    void aDamagedLevelDatOldDoesNotKeepLevelDatFromBeingArmed(@TempDir Path w) throws IOException {
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
+        Files.write(w.resolve("level.dat_old"), new byte[] {1, 2, 3});
+
+        assertThatThrownBy(() -> WorldGuard.arm(w))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("level.dat_old");
+
+        assertThat(WorldGuard.isArmed(w)).isTrue();
+        assertThat(record(w)).containsExactly(Map.entry("series", "main"));
+    }
+
+    @Test
     void aWorldWithoutLevelDatCannotBeArmed(@TempDir Path w) throws IOException {
         assertThatThrownBy(() -> WorldGuard.isArmed(w)).isInstanceOf(NoSuchFileException.class);
         assertThatThrownBy(() -> WorldGuard.arm(w)).isInstanceOf(NoSuchFileException.class);

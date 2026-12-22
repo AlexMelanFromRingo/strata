@@ -8,6 +8,7 @@ import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
+import org.alex_melan.strata.format.MissingDictionaryException;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.jspecify.annotations.Nullable;
 
@@ -55,8 +56,9 @@ public final class ChunkCodec {
      * @param dicts supplies the dictionary named by {@code chunk.dictId()}; only consulted when that id is not 0. An
      *     {@link UncheckedIOException} it throws (a dictionary that exists but cannot be loaded) is reported as a
      *     {@code StrataFormatException} whose cause is the underlying {@code IOException}
-     * @throws StrataFormatException if the chunk is malformed or corrupt, the dictionary is unavailable or does not
-     *     match, or the decoded length differs from {@code chunk.rawLength()}
+     * @throws StrataFormatException if the chunk is malformed or corrupt, or the decoded length differs from
+     *     {@code chunk.rawLength()}; a {@link MissingDictionaryException} if the dictionary it names cannot be
+     *     resolved (missing, unloadable, or the resolver returned another one)
      */
     public static byte[] decode(EncodedChunk chunk, DictionaryResolver dicts) throws StrataFormatException {
         return switch (chunk.codec()) {
@@ -106,10 +108,10 @@ public final class ChunkCodec {
         ZstdDictDecompress dictionary = null;
         if (dictId != 0) {
             ZstdDictionary dict = resolveDictionary(dicts, dictId)
-                    .orElseThrow(() -> new StrataFormatException(
+                    .orElseThrow(() -> new MissingDictionaryException(dictId,
                             "Missing zstd dictionary 0x" + hex(dictId) + " required to decode chunk"));
             if (dict.id() != dictId) {
-                throw new StrataFormatException("Resolver returned zstd dictionary 0x" + hex(dict.id())
+                throw new MissingDictionaryException(dictId, "Resolver returned zstd dictionary 0x" + hex(dict.id())
                         + " where dictionary 0x" + hex(dictId) + " is required");
             }
             dictionary = dict.decompressor();
@@ -140,15 +142,17 @@ public final class ChunkCodec {
 
     /**
      * A resolver cannot throw checked exceptions, so one that fails to read a dictionary it knows about (damaged or
-     * unreadable file) reports it as an {@link UncheckedIOException}. That is an error here, not a missing dictionary,
-     * and decoding promises {@link StrataFormatException} rather than a stray runtime exception.
+     * unreadable file) reports it as an {@link UncheckedIOException}. That is an error here, never "no data", and
+     * decoding promises {@link StrataFormatException} rather than a stray runtime exception: a
+     * {@link MissingDictionaryException}, since the dictionary cannot be resolved for any chunk that needs it
+     * (ruling R25).
      */
     private static Optional<ZstdDictionary> resolveDictionary(DictionaryResolver dicts, int dictId)
             throws StrataFormatException {
         try {
             return dicts.resolve(dictId);
         } catch (UncheckedIOException e) {
-            throw new StrataFormatException("Cannot load zstd dictionary 0x" + hex(dictId)
+            throw new MissingDictionaryException(dictId, "Cannot load zstd dictionary 0x" + hex(dictId)
                     + " required to decode chunk: " + e.getCause().getMessage(), e.getCause());
         }
     }

@@ -216,7 +216,8 @@ class CheckpointTest {
             region.write(4, 0, randomChunk(4, 60), 14);
             region.delete(4, 0, 15);
         }
-        patchHeader(file, h -> h.putLong(20, 0)); // no checkpoint: the next open scans everything
+        // The checkpoint becomes unreadable, so the next open scans everything before it; damage there is bit rot.
+        RegionContainerCrashTest.breakCheckpoint(file);
         flipByte(file, HEADER + RECORD_HEADER + 20); // A's body; intact records follow, so A is corrupt
 
         List<Optional<ChunkEntry>> scanned;

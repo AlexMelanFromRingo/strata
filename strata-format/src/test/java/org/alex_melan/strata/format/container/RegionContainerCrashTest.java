@@ -11,6 +11,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.List;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.codec.EncodedChunk;
 import org.junit.jupiter.api.Test;
@@ -143,7 +144,7 @@ class RegionContainerCrashTest {
         EncodedChunk a = randomChunk(1, 150);
         EncodedChunk b = randomChunk(2, 170);
 
-        writeAndCrash(file, region -> {
+        long checkpoint = writeBehindACheckpoint(file, region -> {
             region.write(AX, AZ, a, 1);
             region.write(BX, BZ, b, 1);
         });
@@ -162,7 +163,7 @@ class RegionContainerCrashTest {
         }
     }
 
-    // --- Rules beyond the brief's list ---
+    // --- Rules beyond the brief's list (bit rot: the records lie before the checkpoint the header points to) ---
 
     @Test
     void corruptedRecordInTheMiddleWinsOverOlderVersionAndIsHealedByAWrite(@TempDir Path dir) throws IOException {
@@ -172,7 +173,7 @@ class RegionContainerCrashTest {
         EncodedChunk b = randomChunk(3, 170);
         EncodedChunk a3 = randomChunk(4, 180);
 
-        writeAndCrash(file, region -> {
+        long checkpoint = writeBehindACheckpoint(file, region -> {
             region.write(AX, AZ, a1, 1);
             region.write(AX, AZ, a2, 2);
             region.write(BX, BZ, b, 3);
@@ -197,7 +198,7 @@ class RegionContainerCrashTest {
     @Test
     void unreadableRecordFollowedByIntactRecordsIsNotTruncated(@TempDir Path dir) throws IOException {
         Path file = dir.resolve(RegionContainer.fileName(0, 0));
-        writeAndCrash(file, region -> {
+        long checkpoint = writeBehindACheckpoint(file, region -> {
             region.write(AX, AZ, randomChunk(1, 150), 1);
             region.write(BX, BZ, randomChunk(2, 170), 1);
             region.write(0, 0, randomChunk(3, 50), 1);
@@ -229,7 +230,7 @@ class RegionContainerCrashTest {
     @Test
     void damagedBodyLengthCannotSkipAnIntactRecord(@TempDir Path dir) throws IOException { // P1
         Path file = dir.resolve(RegionContainer.fileName(0, 0));
-        writeAndCrash(file, region -> {
+        long checkpoint = writeBehindACheckpoint(file, region -> {
             region.write(0, 0, randomChunk(1, 100), 1);
             region.write(1, 0, randomChunk(2, 100), 1); // M
             region.write(2, 0, randomChunk(3, 256 - RECORD_HEADER), 1); // S: a 256-byte record, the only version
@@ -248,7 +249,7 @@ class RegionContainerCrashTest {
     @Test
     void damagedBodyLengthCannotSkipATombstone(@TempDir Path dir) throws IOException { // P2
         Path file = dir.resolve(RegionContainer.fileName(0, 0));
-        writeAndCrash(file, region -> {
+        long checkpoint = writeBehindACheckpoint(file, region -> {
             region.write(0, 0, randomChunk(1, 100), 1);
             region.write(1, 0, randomChunk(2, 100), 1); // M
             region.delete(0, 0, 2); // a body-less record right after M
@@ -322,7 +323,7 @@ class RegionContainerCrashTest {
     void consecutiveDamagedBodiesAreCorruptWhenAnIntactRecordFollows(@TempDir Path dir) throws IOException {
         Path file = dir.resolve(RegionContainer.fileName(0, 0));
         EncodedChunk z = randomChunk(3, 100);
-        writeAndCrash(file, region -> {
+        long checkpoint = writeBehindACheckpoint(file, region -> {
             region.write(1, 0, randomChunk(1, 100), 1); // X
             region.write(2, 0, randomChunk(2, 100), 1); // Y
             region.write(3, 0, z, 1); // Z, intact
@@ -336,7 +337,7 @@ class RegionContainerCrashTest {
             assertThatThrownBy(() -> region.read(2, 0)).isInstanceOf(StrataFormatException.class);
             assertThat(region.read(3, 0)).isEqualTo(z);
             assertThat(region.presentIndexes()).containsExactly(1, 2, 3);
-            assertThat(region.fileBytes()).isEqualTo(Files.size(file));
+            assertThat(region.fileBytes()).as("the damaged checkpoint is the tail").isEqualTo(checkpoint);
         }
     }
 
@@ -363,7 +364,7 @@ class RegionContainerCrashTest {
     @Test
     void damagedIndexFieldCannotMoveARecordToAnotherSlot(@TempDir Path dir) throws IOException { // P4
         Path file = dir.resolve(RegionContainer.fileName(0, 0));
-        writeAndCrash(file, region -> {
+        long checkpoint = writeBehindACheckpoint(file, region -> {
             region.write(7, 0, randomChunk(1, 100), 1);
             region.write(8, 0, randomChunk(2, 100), 1);
         });
@@ -377,9 +378,44 @@ class RegionContainerCrashTest {
     }
 
     @Test
+    void afterTheCheckpointADamagedLengthOrIndexResyncsAtTheNextIntactRecord(@TempDir Path dir) throws IOException {
+        // P1, P2 and P4 in the part of the file written since the last checkpoint: crash damage (ruling R23).
+        record Damage(String name, long position, int mask) {}
+        long m = HEADER + RECORD_HEADER + 100;
+        List<Damage> damages = List.of(
+                new Damage("bodyLength 100 -> 356", m + 22, 0x01),
+                new Damage("index 1 -> 0", m + 7, 0x01),
+                new Damage("magic", m + 1, 0xFF));
+        for (Damage damage : damages) {
+            Path file = dir.resolve(damage.name().replace(' ', '_').replace(">", "") + ".strata");
+            EncodedChunk first = randomChunk(1, 100);
+            EncodedChunk s = randomChunk(3, 256 - RECORD_HEADER);
+            EncodedChunk last = randomChunk(4, 50);
+            writeAndCrash(file, region -> {
+                region.write(0, 0, first, 1);
+                region.write(1, 0, randomChunk(2, 100), 1); // M, damaged below
+                region.delete(0, 0, 2); // a body-less record right after M
+                region.write(2, 0, s, 1);
+                region.write(3, 0, last, 1);
+            });
+            flipBits(file, damage.position(), damage.mask());
+
+            try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
+                assertThat(region.read(1, 0)).as(damage.name()).isNull(); // M's only version: no chunk
+                assertThat(region.read(0, 0)).as(damage.name() + ": the tombstone after M").isNull();
+                assertThat(region.entry(0, 0).orElseThrow().tombstone()).as(damage.name()).isTrue();
+                assertThat(region.read(2, 0)).as(damage.name()).isEqualTo(s);
+                assertThat(region.read(3, 0)).as(damage.name()).isEqualTo(last);
+                assertThat(region.skippedDamage()).as(damage.name()).containsExactly(
+                        new RegionContainer.SkippedDamage(m, RECORD_HEADER + 100));
+            }
+        }
+    }
+
+    @Test
     void damagedBodyThenDamagedHeaderInFrontOfIntactRecordsRefusesToOpen(@TempDir Path dir) throws IOException {
         Path file = dir.resolve(RegionContainer.fileName(0, 0));
-        writeAndCrash(file, region -> {
+        long checkpoint = writeBehindACheckpoint(file, region -> {
             region.write(1, 0, randomChunk(1, 100), 1); // X
             region.write(2, 0, randomChunk(2, 100), 1); // Y
             region.write(3, 0, randomChunk(3, 100), 1); // Z, intact
@@ -411,6 +447,210 @@ class RegionContainerCrashTest {
         }
     }
 
+    // --- Ruling R23: damage after the header's checkpoint is crash damage (resync + rollback) ---
+
+    /** The reviewer's probe (F-C1): sync off, flush, more writes, then power loss. */
+    private record Probe(Path file, EncodedChunk v1, EncodedChunk[] late, long holeAt, long checkpoint) {}
+
+    /**
+     * Slots 0..3 and slot 6 (version 1) are written and flushed (a checkpoint the header points to); then slots 5,
+     * 6 (version 2) and 7 are appended without sync and the process dies. {@code holeAt} is where slot 6's version 2
+     * starts.
+     */
+    private static Probe probe(Path dir, boolean flushAfterLateWrites) throws IOException {
+        Files.createDirectories(dir);
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        Path image = dir.resolve("image.strata");
+        EncodedChunk v1 = randomChunk(60, 900);
+        EncodedChunk[] late = {randomChunk(50, 3000), randomChunk(61, 3000), randomChunk(70, 3000)};
+        long holeAt;
+        long checkpoint;
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, NO_SYNC)) {
+            for (int i = 0; i < 4; i++) {
+                region.write(i, 0, randomChunk(i, 700), 1);
+            }
+            region.write(6, 0, v1, 1);
+            region.flush();
+            region.write(5, 0, late[0], 2);
+            holeAt = region.fileBytes();
+            region.write(6, 0, late[1], 2);
+            region.write(7, 0, late[2], 2);
+            if (flushAfterLateWrites) {
+                region.flush();
+            }
+            checkpoint = CheckpointTest.checkpointOffset(file);
+            Files.copy(file, image); // the process dies here
+        }
+        Files.move(image, file, StandardCopyOption.REPLACE_EXISTING);
+        return new Probe(file, v1, late, holeAt, checkpoint);
+    }
+
+    private static void zero(Path file, long position, int bytes) throws IOException {
+        try (FileChannel ch = FileChannel.open(file, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+            ch.write(ByteBuffer.allocate(bytes), position);
+        }
+    }
+
+    @Test
+    void aHoleOverARecordHeaderAfterTheCheckpointResyncsAndRollsTheSlotBack(@TempDir Path dir) throws IOException {
+        Probe p = probe(dir, false);
+        assertThat(p.holeAt()).isGreaterThan(p.checkpoint());
+        zero(p.file(), p.holeAt(), RECORD_HEADER);
+        long recordBytes = RECORD_HEADER + 3000;
+
+        try (RegionContainer region = RegionContainer.open(p.file(), 0, 0, OPTS)) {
+            assertThat(region.read(6, 0)).as("rolled back to the previous version").isEqualTo(p.v1());
+            assertThat(region.entry(6, 0).orElseThrow().corrupted()).isFalse();
+            assertThat(region.read(5, 0)).as("intact record before the hole").isEqualTo(p.late()[0]);
+            assertThat(region.read(7, 0)).as("intact record after the hole").isEqualTo(p.late()[2]);
+            assertThat(region.fileBytes()).isEqualTo(Files.size(p.file()));
+            assertThat(region.skippedDamage()).containsExactly(
+                    new RegionContainer.SkippedDamage(p.holeAt(), recordBytes));
+            assertThat(region.recoveryWarning()).hasValueSatisfying(w -> assertThat(w)
+                    .contains(p.file().toString()).contains(String.valueOf(p.holeAt())).contains("1 damaged"));
+            assertThat(region.garbageBytes()).as("the skipped bytes are garbage").isGreaterThanOrEqualTo(recordBytes);
+        } // close() writes a checkpoint: the rollback is settled
+        try (RegionContainer region = RegionContainer.open(p.file(), 0, 0, OPTS)) {
+            assertThat(region.recoveryWarning()).isEmpty();
+            assertThat(region.read(6, 0)).isEqualTo(p.v1());
+            assertThat(region.read(7, 0)).isEqualTo(p.late()[2]);
+            region.compact(i -> false);
+            assertThat(region.garbageBytes()).isZero();
+            assertThat(region.read(6, 0)).isEqualTo(p.v1());
+        }
+    }
+
+    @Test
+    void aHoleOverABodyAfterTheCheckpointRollsTheSlotBackInsteadOfMarkingItCorrupt(@TempDir Path dir)
+            throws IOException {
+        Probe p = probe(dir, false);
+        zero(p.file(), p.holeAt() + RECORD_HEADER + 100, 1000);
+
+        try (RegionContainer region = RegionContainer.open(p.file(), 0, 0, OPTS)) {
+            assertThat(region.entry(6, 0).orElseThrow().corrupted()).isFalse();
+            assertThat(region.read(6, 0)).isEqualTo(p.v1());
+            assertThat(region.read(5, 0)).isEqualTo(p.late()[0]);
+            assertThat(region.read(7, 0)).isEqualTo(p.late()[2]);
+            assertThat(region.skippedDamage()).hasSize(1);
+        }
+    }
+
+    @Test
+    void aReadOnlyOpenRollsBackInMemoryAndLeavesTheFileAlone(@TempDir Path dir) throws IOException {
+        Probe p = probe(dir, false);
+        zero(p.file(), p.holeAt(), RECORD_HEADER);
+        byte[] before = Files.readAllBytes(p.file());
+
+        try (RegionContainer region = RegionContainer.openReadOnly(p.file(), 0, 0)) {
+            assertThat(region.read(6, 0)).isEqualTo(p.v1());
+            assertThat(region.read(7, 0)).isEqualTo(p.late()[2]);
+            assertThat(region.recoveryWarning()).isPresent();
+        }
+        assertThat(Files.readAllBytes(p.file())).isEqualTo(before);
+    }
+
+    @Test
+    void severalHolesAfterTheCheckpointAreAllSkipped(@TempDir Path dir) throws IOException {
+        Probe p = probe(dir, false);
+        long recordBytes = RECORD_HEADER + 3000;
+        long five = p.holeAt() - recordBytes;
+        zero(p.file(), five + RECORD_HEADER + 10, 10); // slot 5's body: its header stays valid
+        zero(p.file(), p.holeAt() + 5, 20); // inside slot 6's header
+
+        try (RegionContainer region = RegionContainer.open(p.file(), 0, 0, OPTS)) {
+            assertThat(region.read(5, 0)).as("its only version was damaged").isNull();
+            assertThat(region.read(6, 0)).isEqualTo(p.v1());
+            assertThat(region.read(7, 0)).isEqualTo(p.late()[2]);
+            assertThat(region.skippedDamage()).containsExactly(
+                    new RegionContainer.SkippedDamage(five, recordBytes),
+                    new RegionContainer.SkippedDamage(p.holeAt(), recordBytes));
+            assertThat(region.recoveryWarning()).hasValueSatisfying(w -> assertThat(w).contains("2 damaged"));
+        }
+
+        // Damage in the last record of the file is a torn tail, as before: it is cut off, not skipped.
+        Probe q = probe(dir.resolve("q"), false);
+        long seven = q.holeAt() + recordBytes;
+        zero(q.file(), seven + RECORD_HEADER + 10, 10);
+        try (RegionContainer region = RegionContainer.open(q.file(), 0, 0, OPTS)) {
+            assertThat(region.read(7, 0)).isNull();
+            assertThat(region.read(6, 0)).isEqualTo(q.late()[1]);
+            assertThat(region.fileBytes()).isEqualTo(seven);
+            assertThat(region.skippedDamage()).isEmpty();
+        }
+    }
+
+    @Test
+    void withoutAnyCheckpointTheWholeFileIsCrashDamage(@TempDir Path dir) throws IOException {
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        EncodedChunk z = randomChunk(3, 100);
+        writeAndCrash(file, region -> { // no checkpoint at all: the header points to none
+            region.write(1, 0, randomChunk(1, 100), 1); // X
+            region.write(2, 0, randomChunk(2, 100), 1); // Y
+            region.write(3, 0, z, 1);
+        });
+        flipByte(file, HEADER + 1); // X's magic
+        flipByte(file, HEADER + RECORD_HEADER + 100 + RECORD_HEADER + 10); // Y's body
+
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, OPTS)) {
+            assertThat(region.read(1, 0)).isNull();
+            assertThat(region.read(2, 0)).isNull();
+            assertThat(region.read(3, 0)).isEqualTo(z);
+            assertThat(region.presentIndexes()).containsExactly(3);
+            assertThat(region.skippedDamage()).as("from X's untrusted header up to Z, the next intact record")
+                    .containsExactly(new RegionContainer.SkippedDamage(HEADER, 2L * (RECORD_HEADER + 100)));
+        }
+    }
+
+    @Test
+    void aDamagedFileHeaderTreatsTheWholeFileAsCrashDamage(@TempDir Path dir) throws IOException {
+        Probe p = probe(dir, false);
+        zero(p.file(), p.holeAt(), RECORD_HEADER);
+        flipByte(p.file(), 25); // the header's checksum fails: which checkpoint it pointed to is unknown
+
+        try (RegionContainer region = RegionContainer.open(p.file(), 0, 0, OPTS)) {
+            assertThat(region.read(6, 0)).isEqualTo(p.v1());
+            assertThat(region.read(7, 0)).isEqualTo(p.late()[2]);
+        }
+    }
+
+    @Test
+    void theSameHoleBeforeTheCheckpointIsBitRotAndMarksTheSlotCorrupt(@TempDir Path dir) throws IOException {
+        Probe p = probe(dir, true); // the late writes are behind a checkpoint that was forced
+        assertThat(p.holeAt()).isLessThan(p.checkpoint());
+        zero(p.file(), p.holeAt(), RECORD_HEADER);
+
+        try (RegionContainer region = RegionContainer.open(p.file(), 0, 0, OPTS)) {
+            assertThatThrownBy(() -> region.read(6, 0)).isInstanceOf(StrataFormatException.class);
+            assertThat(region.entry(6, 0).orElseThrow().corrupted()).isTrue();
+            assertThat(region.read(7, 0)).isEqualTo(p.late()[2]);
+            assertThat(region.recoveryWarning()).isEmpty();
+        }
+    }
+
+    @Test
+    void theSameBodyHoleBeforeTheCheckpointMarksTheSlotCorrupt(@TempDir Path dir) throws IOException {
+        Probe p = probe(dir, true);
+        zero(p.file(), p.holeAt() + RECORD_HEADER + 100, 1000);
+
+        try (RegionContainer region = RegionContainer.open(p.file(), 0, 0, OPTS)) {
+            assertThatThrownBy(() -> region.read(6, 0)).isInstanceOf(StrataFormatException.class);
+            assertThat(region.entry(6, 0).orElseThrow().corrupted()).isTrue();
+        }
+    }
+
+    @Test
+    void theSameHoleBeforeAnUnreadableCheckpointStillRefusesToOpen(@TempDir Path dir) throws IOException {
+        Probe p = probe(dir, true);
+        zero(p.file(), p.holeAt(), RECORD_HEADER);
+        breakCheckpoint(p.file()); // the scan from the start now meets the hole, which lies before the checkpoint
+        byte[] before = Files.readAllBytes(p.file());
+
+        assertThatThrownBy(() -> RegionContainer.open(p.file(), 0, 0, OPTS))
+                .isInstanceOf(StrataFormatException.class)
+                .hasMessageContaining("intact record");
+        assertThat(Files.readAllBytes(p.file())).isEqualTo(before);
+    }
+
     @FunctionalInterface
     interface IoConsumer<T> {
         void accept(T t) throws IOException;
@@ -428,6 +668,28 @@ class RegionContainerCrashTest {
             Files.copy(file, image);
         }
         Files.move(image, file, StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    /**
+     * Runs {@code writes}, flushes (a checkpoint the file header points to, forced: everything before it is on disk)
+     * and leaves the file as a crash right after. Then damages that checkpoint's body, so that the next open cannot use
+     * it and scans the records before it, which are bit rot if damaged (ruling R23: R6/R7 rules apply). Returns the
+     * checkpoint's offset; the damaged checkpoint is the file's tail.
+     */
+    static long writeBehindACheckpoint(Path file, IoConsumer<RegionContainer> writes) throws IOException {
+        writeAndCrash(file, region -> {
+            writes.accept(region);
+            region.flush();
+        });
+        return breakCheckpoint(file);
+    }
+
+    /** Damages the body of the checkpoint the file header points to; returns its offset. */
+    static long breakCheckpoint(Path file) throws IOException {
+        long checkpoint = CheckpointTest.checkpointOffset(file);
+        assertThat(checkpoint).isPositive();
+        flipByte(file, checkpoint + RECORD_HEADER + 5);
+        return checkpoint;
     }
 
     static void flipByte(Path file, long position) throws IOException {

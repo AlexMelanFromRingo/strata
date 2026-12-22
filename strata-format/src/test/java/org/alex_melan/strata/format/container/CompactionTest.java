@@ -1,7 +1,6 @@
 package org.alex_melan.strata.format.container;
 
 import static org.alex_melan.strata.format.container.RegionContainerCrashTest.flipByte;
-import static org.alex_melan.strata.format.container.RegionContainerTest.patchHeader;
 import static org.alex_melan.strata.format.container.RegionContainerTest.randomChunk;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -165,7 +164,7 @@ class CompactionTest {
             region.write(0, 0, randomChunk(2, 200), 2); // A2: will be corrupt; A1 is the only readable copy
             region.write(1, 0, randomChunk(3, 200), 3);
         }
-        patchHeader(file, h -> h.putLong(20, 0)); // make the next open scan, so that it finds the damage
+        RegionContainerCrashTest.breakCheckpoint(file); // the next open scans, finds the damage: bit rot
         flipByte(file, HEADER + RECORD_HEADER + 200 + RECORD_HEADER + 50);
         byte[] before = Files.readAllBytes(file);
 

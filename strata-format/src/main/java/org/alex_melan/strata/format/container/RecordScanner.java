@@ -11,9 +11,11 @@ import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.container.RecordCodec.RecordHeader;
 
 /**
- * Scans the records of a region file from a given position by the rules of controller ruling R6, stated in the class
- * description of {@link RegionContainer} ("Recovery on open"): rules (a), (b) and (c), and where the tail starts.
- * Reads only; what to do with the records is the {@link Visitor}'s business.
+ * Scans the records of a region file from a given position by the rules stated in the class description of
+ * {@link RegionContainer} ("Recovery on open"): rules (a), (b) and (c) of controller ruling R6 for damage that lies
+ * before the checkpoint the file header points to (bit rot), and ruling R23 for damage after it (crash damage:
+ * skipped, so that the slots it touched keep their previous versions). Reads only; what to do with the records is the
+ * {@link Visitor}'s business.
  */
 final class RecordScanner {
 
@@ -23,8 +25,18 @@ final class RecordScanner {
         /** An intact record. */
         void intact(RecordHeader h, long offset);
 
-        /** A record with a valid header and a body that fails its checksum, followed by an intact record (rule (c)). */
+        /**
+         * A record before the crash zone with a valid header and a body that fails its checksum, followed by an intact
+         * record (rule (c)).
+         */
         void corrupt(RecordHeader h, long offset);
+
+        /**
+         * Damaged bytes in the crash zone, followed by an intact record: a record whose body fails its checksum (its
+         * header is valid), or a run of bytes from an untrusted header up to the next intact record. They belong to
+         * no slot from now on.
+         */
+        void skipped(long offset, long bytes);
     }
 
     /**
@@ -44,10 +56,15 @@ final class RecordScanner {
     /**
      * Scans {@code [start, size)}.
      *
+     * @param crashFrom damage that starts at or after this offset is crash damage (ruling R23): records written after
+     *     the checkpoint the file header points to, which a crash may have left with holes; damage before it is bit
+     *     rot (rules (a) and (c) of R6)
      * @param file for messages only
-     * @throws StrataFormatException under rule (a), when an untrusted header is followed by an intact record
+     * @throws StrataFormatException under rule (a) before {@code crashFrom}, when an untrusted header is followed by
+     *     an intact record
      */
-    static Result scan(Path file, FileChannel ch, long start, long size, Visitor visitor) throws IOException {
+    static Result scan(Path file, FileChannel ch, long start, long size, long crashFrom, Visitor visitor)
+            throws IOException {
         byte[] header = new byte[RECORD_HEADER_BYTES];
         byte[] buffer = new byte[RecordIo.BUFFER_BYTES];
         List<Damaged> pending = new ArrayList<>();
@@ -56,18 +73,25 @@ final class RecordScanner {
         while (pos < size) {
             RecordHeader h = RecordIo.readValidHeader(ch, pos, size, header);
             if (h == null) { // (a): untrusted header
-                refuseIfIntactRecordFollows(file, ch, pos, size, buffer);
-                return tail(pending, pos, intact);
+                if (pos < crashFrom) {
+                    refuseIfIntactRecordFollows(file, ch, pos, size, buffer);
+                    return tail(pending, pos, intact);
+                }
+                long next = RecordIo.findIntactRecord(ch, pos + 1, size, buffer);
+                if (next < 0) {
+                    return tail(pending, pos, intact);
+                }
+                settle(pending, crashFrom, visitor); // followed by the intact record at next
+                visitor.skipped(pos, next - pos);
+                pos = next;
+                continue;
             }
             long next = pos + h.recordBytes();
             if (next > size) { // (b): torn append
                 return tail(pending, pos, intact);
             }
             if (RecordIo.bodyMatches(ch, pos, h, buffer)) {
-                for (Damaged d : pending) { // (c), followed by an intact record
-                    visitor.corrupt(d.header(), d.offset());
-                }
-                pending.clear();
+                settle(pending, crashFrom, visitor);
                 visitor.intact(h, pos);
                 intact++;
             } else {
@@ -76,6 +100,21 @@ final class RecordScanner {
             pos = next;
         }
         return pending.isEmpty() ? new Result(pos, false, intact) : tail(pending, pos, intact);
+    }
+
+    /**
+     * Pending damaged records that turn out to be followed by an intact record: corrupt in the middle (rule (c)) if
+     * they lie before the crash zone, skipped if in it.
+     */
+    private static void settle(List<Damaged> pending, long crashFrom, Visitor visitor) {
+        for (Damaged d : pending) {
+            if (d.offset() < crashFrom) {
+                visitor.corrupt(d.header(), d.offset());
+            } else {
+                visitor.skipped(d.offset(), d.header().recordBytes());
+            }
+        }
+        pending.clear();
     }
 
     /** The tail starts at the first pending damaged record, or else at {@code pos}. */
@@ -90,7 +129,8 @@ final class RecordScanner {
         if (intact >= 0) {
             throw new StrataFormatException(file + ": damaged record header at offset " + pos
                     + " is followed by an intact record at offset " + intact
-                    + "; refusing to discard the records after it (the file was not modified)");
+                    + "; the damage lies before the checkpoint the file header points to, so it is not from a crash;"
+                    + " refusing to discard the records after it (the file was not modified)");
         }
     }
 }

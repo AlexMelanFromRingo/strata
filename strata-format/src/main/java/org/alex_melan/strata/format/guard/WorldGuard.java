@@ -113,35 +113,55 @@ public final class WorldGuard {
      * changes nothing. Called again after the server rewrote {@code level.dat} (with its own series), it records what
      * the server wrote and arms the new file.
      *
+     * <p>Every file that can be read is armed, even if the other one is damaged or cannot be read (Paper falls back to
+     * {@code level.dat_old} when {@code level.dat} is damaged, so that one must be armed all the same); the failure
+     * is thrown afterwards.
+     *
      * @throws NoSuchFileException if the world has neither {@code level.dat} nor {@code level.dat_old}
-     * @throws StrataFormatException if one of them is damaged, or the record is; {@code level.dat} is armed before
-     *     {@code level.dat_old} is looked at
+     * @throws StrataFormatException if one of them is damaged, or the record is (the first failure; a second one is
+     *     suppressed in it)
      */
     public static void arm(Path worldRoot) throws IOException {
         synchronized (LOCK) {
             List<Path> files = levelFiles(worldRoot);
+            IOException failure = null;
             for (Path file : files) {
-                CompoundTag root = NbtIo.readGzip(file);
-                Series series = Series.of(root, file);
-                if (series.armed()) {
-                    continue;
-                }
-                Original original = series.original();
-                Optional<Original> recorded;
                 try {
-                    recorded = readRecord(worldRoot);
-                } catch (StrataFormatException damaged) {
-                    recorded = Optional.empty(); // replaced by the value an unarmed file still shows
+                    armFile(worldRoot, file, file.equals(files.getFirst()));
+                } catch (IOException e) {
+                    if (failure == null) {
+                        failure = e;
+                    } else {
+                        failure.addSuppressed(e);
+                    }
                 }
-                // The file Minecraft reads first defines the original; level.dat_old only fills in a missing record.
-                boolean primary = file.equals(files.getFirst());
-                if (recorded.isEmpty() || primary && !recorded.get().equals(original)) {
-                    writeRecord(worldRoot, original);
-                }
-                series.setTo(ARMED_SERIES);
-                NbtIo.writeGzipAtomic(file, root);
+            }
+            if (failure != null) {
+                throw failure;
             }
         }
+    }
+
+    /** Arms one level file; {@code primary}: it is the file Minecraft reads first. */
+    private static void armFile(Path worldRoot, Path file, boolean primary) throws IOException {
+        CompoundTag root = NbtIo.readGzip(file);
+        Series series = Series.of(root, file);
+        if (series.armed()) {
+            return;
+        }
+        Original original = series.original();
+        Optional<Original> recorded;
+        try {
+            recorded = readRecord(worldRoot);
+        } catch (StrataFormatException damaged) {
+            recorded = Optional.empty(); // replaced by the value an unarmed file still shows
+        }
+        // The file Minecraft reads first defines the original; level.dat_old only fills in a missing record.
+        if (recorded.isEmpty() || primary && !recorded.get().equals(original)) {
+            writeRecord(worldRoot, original);
+        }
+        series.setTo(ARMED_SERIES);
+        NbtIo.writeGzipAtomic(file, root);
     }
 
     /**
