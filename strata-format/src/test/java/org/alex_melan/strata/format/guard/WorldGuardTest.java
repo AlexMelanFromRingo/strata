@@ -537,6 +537,66 @@ class WorldGuardTest {
         assertThat(WorldGuard.hasStrataData(w)).isTrue();
     }
 
+    /** Names that sort before and after those of the storage folders, and that a file system lists in any order. */
+    private static final List<String> TARGETS = List.of("0", "A", "a_region", "backup_region", "big", "chunks",
+            "current", "data", "disk2_region", "ext", "hdd", "live_region", "main", "new_region", "nvme", "old_region",
+            "overworld_region", "region.ssd", "z", "zz");
+
+    /** A folder that was already looked at under another name was not looked at as a storage folder. */
+    @Test
+    void aStorageFolderMayBeALinkToAnyOtherFolder(@TempDir Path dir) throws IOException {
+        for (String storage : List.of("region", "entities", "poi")) {
+            for (String target : TARGETS) {
+                for (String parent : List.of("ns/a", "ns", "", "ns/a/region", "ns/a/" + target)) {
+                    String as = storage + " leads to " + parent + "/" + target;
+                    Path w = dir.resolve(as.replace('/', '-'));
+                    Path disk = Files.createDirectories(w.resolve("dimensions").resolve(parent).resolve(target));
+                    Files.createDirectories(w.resolve("dimensions/ns/a"));
+                    Path link = w.resolve("dimensions/ns/a").resolve(storage);
+                    if (parent.endsWith("region")) {
+                        link = Files.createDirectories(w.resolve("dimensions/ns/b")).resolve(storage);
+                    }
+                    link(link, disk);
+                    assertThat(WorldGuard.hasStrataData(w)).as(as).isFalse();
+
+                    Files.write(disk.resolve("r.0.0.strata"), new byte[1]);
+
+                    assertThat(WorldGuard.hasStrataData(w)).as(as).isTrue();
+                }
+            }
+        }
+    }
+
+    /** In a storage folder a closed folder is nobody's dimension; where a dimension may be, the same one is. */
+    @Test
+    void aClosedFolderCountsWhereADimensionMayBeWhateverElseLeadsToIt(@TempDir Path dir) throws IOException {
+        for (String target : TARGETS) {
+            for (boolean inside : new boolean[] {false, true}) { // the folder itself, or one in it
+                Path w = dir.resolve(target + "-" + inside);
+                Path folder = Files.createDirectories(w.resolve("dimensions/ns").resolve(target));
+                Path region = Files.createDirectories(w.resolve("dimensions/ns/m/region"));
+                link(region.resolve("elsewhere"), folder);
+                Path closed = inside ? Files.createDirectories(folder.resolve("b")) : folder;
+                try {
+                    Assumptions.assumeTrue(lockOut(closed), "permissions do not apply here");
+
+                    assertThatThrownBy(() -> WorldGuard.hasStrataData(w)).as(w.toString())
+                            .isInstanceOf(IOException.class);
+                } finally {
+                    unlock(closed);
+                }
+            }
+        }
+    }
+
+    private static void link(Path link, Path target) {
+        try {
+            Files.createSymbolicLink(link, target);
+        } catch (UnsupportedOperationException | IOException e) {
+            Assumptions.abort("no symbolic links here");
+        }
+    }
+
     /** A folder with the name of a region file is not found in a storage folder: that is the price of not asking. */
     @Test
     void regionFilesInAStorageFolderAreToldByTheirNames(@TempDir Path w) throws IOException {

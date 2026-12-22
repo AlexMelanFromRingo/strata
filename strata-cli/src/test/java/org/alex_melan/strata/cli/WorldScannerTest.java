@@ -13,6 +13,7 @@ import java.util.Set;
 import org.alex_melan.strata.cli.WorldScanner.RegionFiles;
 import org.alex_melan.strata.cli.WorldScanner.StorageDir;
 import org.alex_melan.strata.format.StorageType;
+import org.alex_melan.strata.format.guard.WorldGuard;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -87,6 +88,95 @@ class WorldScannerTest {
 
         assertThat(WorldScanner.scan(w).storageDirs())
                 .containsExactly(new StorageDir(w.resolve("dimensions/minecraft/overworld/region"), StorageType.CHUNK));
+    }
+
+    /** A folder that was already searched under another name was not taken for a storage folder there. */
+    @Test
+    void aStorageFolderMayBeALinkToAnyOtherFolder(@TempDir Path dir) throws IOException {
+        for (String target : List.of("0", "A", "a_region", "big", "nvme", "old_region", "region.ssd", "z")) {
+            for (String storage : List.of("region", "entities", "poi")) {
+                Path w = dir.resolve(target + "-" + storage);
+                TestWorlds.writeLevelDat(w);
+                Path overworld = Files.createDirectories(w.resolve(TestWorlds.OVERWORLD));
+                Files.createDirectories(overworld.resolve(target));
+                Files.createSymbolicLink(overworld.resolve(storage), overworld.resolve(target));
+                Files.createDirectories(w.resolve(target)); // the same at the top of the world
+                Files.createSymbolicLink(w.resolve(storage), w.resolve(target));
+
+                assertThat(WorldScanner.scan(w).storageDirs()).extracting(StorageDir::dir)
+                        .containsExactly(overworld.resolve(storage), w.resolve(storage));
+            }
+        }
+    }
+
+    /** Whatever else at the top of the world leads there, a dimension is found as one. */
+    @Test
+    void linksAtTheTopOfTheWorldDoNotHideDimensions(@TempDir Path dir) throws IOException {
+        for (String name : List.of("0", "DIM-1", "a", "backup", "zz")) {
+            for (String target : List.of("dimensions", "dimensions/ns", "dimensions/ns/poi")) {
+                Path w = dir.resolve(name + "-" + target.replace('/', '-'));
+                TestWorlds.writeLevelDat(w);
+                Path region = Files.createDirectories(w.resolve("dimensions/ns/poi/region")); // of the dimension ns:poi
+                Path closed = Files.createDirectories(w.resolve("dimensions/ns/poi/b/region")); // of ns:poi/b
+                Files.createSymbolicLink(w.resolve(name), w.resolve(target));
+                Files.setPosixFilePermissions(closed, Set.of());
+                try {
+                    assumeFalse(Files.isReadable(closed), "running as a user that may read everything");
+
+                    WorldScanner.Scan scan = WorldScanner.scan(w);
+
+                    assertThat(scan.storageDirs()).as(w.toString()).extracting(StorageDir::dir)
+                            .containsExactly(w.resolve("dimensions/ns/poi"), region);
+                    assertThat(scan.unreadable()).as(w.toString()).singleElement().satisfies(u -> {
+                        assertThat(u.dir()).isEqualTo(closed);
+                        assertThat(u.mayHoldRegions()).isTrue();
+                    });
+                } finally {
+                    Files.setPosixFilePermissions(closed, PosixFilePermissions.fromString("rwxr-xr-x"));
+                }
+            }
+        }
+    }
+
+    @Test
+    void aClosedFolderIsAnErrorWhereADimensionMayBeWhateverElseLeadsToIt(@TempDir Path dir) throws IOException {
+        for (String target : List.of("a", "z")) {
+            Path w = dir.resolve(target);
+            TestWorlds.writeLevelDat(w);
+            Path closed = Files.createDirectories(w.resolve("dimensions/ns").resolve(target));
+            Path region = Files.createDirectories(w.resolve("dimensions/ns/m/region"));
+            Files.createSymbolicLink(region.resolve("elsewhere"), closed);
+            Files.setPosixFilePermissions(closed, Set.of());
+            try {
+                assumeFalse(Files.isReadable(closed), "running as a user that may read everything");
+
+                assertThat(WorldScanner.scan(w).unreadable()).as(target)
+                        .anySatisfy(u -> assertThat(u.mayHoldRegions()).isTrue());
+            } finally {
+                Files.setPosixFilePermissions(closed, PosixFilePermissions.fromString("rwxr-xr-x"));
+            }
+        }
+    }
+
+    /** What went wrong: "Nothing to export", and the world lost its protection with all its data in .strata files. */
+    @Test
+    void aWorldWhoseRegionFolderIsALinkToItsNeighbourIsConvertedAndExported(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        Path region = w.resolve(TestWorlds.OVERWORLD).resolve("region");
+        Files.move(region, region.resolveSibling("nvme"));
+        var recorded = TestWorlds.allRawChunks(w);
+        Files.createSymbolicLink(region, region.resolveSibling("nvme"));
+
+        CliRun convert = CliRun.of("convert", w);
+        assertThat(convert.exit()).as(convert.all()).isZero();
+        assertThat(TestWorlds.files(w, ".mca")).isEmpty();
+        assertThat(WorldGuard.isArmed(w)).isTrue();
+        CliRun export = CliRun.of("export", w);
+
+        assertThat(export.exit()).as(export.all()).isZero();
+        assertThat(TestWorlds.files(w, ".strata")).isEmpty();
+        assertThat(WorldGuard.isArmed(w)).isFalse();
+        assertThat(TestWorlds.allRawChunks(w)).isEqualTo(recorded);
     }
 
     @Test
