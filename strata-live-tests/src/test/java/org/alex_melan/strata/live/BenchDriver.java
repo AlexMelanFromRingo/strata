@@ -39,10 +39,12 @@ import org.jspecify.annotations.Nullable;
  *       (only with the same version, radius, rate, variants and server options: {@code <out>/series.txt}).
  *       {@code aa} runs both slots without Strata (the self-test of the setup: it must find no difference). Two
  *       variant names compare those instead of {@code vanilla} and {@code strata}: {@code strata-l<n>} is Strata with
- *       {@code zstd-level: <n>}, {@code strata-noverify} with {@code verify-writes: false}. Each run writes the epoch
- *       millis of the pregen command and of its last line to {@code window.txt} in its server folder (for a flight
- *       recording). Every run's tick file is kept as {@code <out>/ticks/<pair>-<slot>-<variant>.tsv}, with its window
- *       ({@code .window}); ticks of at least {@value #LONG_TICK_MS} ms are also counted apart in {@code runs.tsv}.</li>
+ *       {@code zstd-level: <n>}, {@code strata-noverify} with {@code verify-writes: false}, and
+ *       {@code strata-recompress} with {@code cold-after: 1s}: every chunk is due for recompression at once (see
+ *       {@code strata.bench.nether}). Each run writes the epoch millis of the pregen command and of its last line to
+ *       {@code window.txt} in its server folder (for a flight recording). Every run's tick file is kept as
+ *       {@code <out>/ticks/<pair>-<slot>-<variant>.tsv}, with its window ({@code .window}); ticks of at least
+ *       {@value #LONG_TICK_MS} ms are also counted apart in {@code runs.tsv}.</li>
  * </ul>
  *
  * <p>System properties, which the {@code bench} task passes on:
@@ -51,7 +53,10 @@ import org.jspecify.annotations.Nullable;
  *   <li>{@code strata.bench.serverJvmArgs=<args separated by spaces>}: JVM options for every server (e.g.
  *       {@code -XX:StartFlightRecording=...});</li>
  *   <li>{@code strata.bench.pregenRate=<chunks per tick>}: {@code mspt} runs {@code debug pregen ... rate <n>}, so that
- *       every run gets the same work per tick (without it, a faster storage finishes in fewer, fuller ticks).</li>
+ *       every run gets the same work per tick (without it, a faster storage finishes in fewer, fuller ticks);</li>
+ *   <li>{@code strata.bench.nether=<radius>}: {@code mspt} first generates that much of the nether and waits a minute
+ *       and a quarter, so that the recompression, which starts a minute after the server, has work during the whole
+ *       window.</li>
  * </ul>
  */
 public final class BenchDriver {
@@ -182,8 +187,10 @@ public final class BenchDriver {
         TickRecorder.build(PaperServer.cacheDir(paper.version(), paper.build()), out.resolve("tick-recorder"),
                 recorder);
         Path tsv = out.resolve("runs.tsv");
+        String nether = System.getProperty("strata.bench.nether", "").trim();
         checkSeries(out, series(paper, radius, System.getProperty("strata.bench.pregenRate", "").trim(), variants,
-                System.getProperty("strata.bench.serverJvmArgs", "").trim()));
+                System.getProperty("strata.bench.serverJvmArgs", "").trim())
+                + (nether.isEmpty() ? "" : "nether=" + nether + "\n"));
         Set<String> done = new HashSet<>();
         if (Files.exists(tsv)) {
             List<String> lines = Files.readAllLines(tsv);
@@ -254,6 +261,9 @@ public final class BenchDriver {
         if (variant.equals("strata-noverify")) {
             return "verify-writes: false\n";
         }
+        if (variant.equals("strata-recompress")) {
+            return "recompression:\n  cold-after: 1s\n";
+        }
         if (variant.matches("strata-l\\d+")) {
             return "zstd-level: " + variant.substring("strata-l".length()) + "\n";
         }
@@ -285,6 +295,11 @@ public final class BenchDriver {
             server.paperSyncChunkWrites(false).start(true);
             server.awaitStarted(START);
             PaperServer.sleep(5_000); // let the startup settle
+            String nether = System.getProperty("strata.bench.nether", "").trim();
+            if (!nether.isEmpty()) {
+                pregen(server, "world_nether", nether);
+                PaperServer.sleep(75_000);
+            }
             t0 = System.currentTimeMillis();
             long nanos = System.nanoTime(); // wall_s: on WSL2 the epoch clock runs about 3 % slow against this one
             String rate = System.getProperty("strata.bench.pregenRate", "").trim();
