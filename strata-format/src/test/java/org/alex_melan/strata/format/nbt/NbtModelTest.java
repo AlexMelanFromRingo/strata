@@ -3,7 +3,6 @@ package org.alex_melan.strata.format.nbt;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import java.util.List;
 import java.util.Optional;
 import org.alex_melan.strata.format.nbt.ArrayTags.ByteArrayTag;
 import org.alex_melan.strata.format.nbt.ArrayTags.IntArrayTag;
@@ -149,7 +148,8 @@ class NbtModelTest {
     void listRejectsInvalidElementTypeIds() {
         assertThatThrownBy(() -> new ListTag(-1)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new ListTag(13)).isInstanceOf(IllegalArgumentException.class);
-        assertThat(new ListTag(12).elementType()).isEqualTo(12);
-        assertThat(List.of(new ListTag(0), new ListTag(1))).hasSize(2);
+        for (int type = Tag.TYPE_END; type <= Tag.TYPE_LONG_ARRAY; type++) {
+            assertThat(new ListTag(type).elementType()).isEqualTo(type);
+        }
     }
 }
