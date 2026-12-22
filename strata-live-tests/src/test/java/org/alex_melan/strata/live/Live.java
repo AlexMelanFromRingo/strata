@@ -185,6 +185,21 @@ final class Live {
         return chunks;
     }
 
+    /** The entry of every live chunk of every {@code .strata} file of the world, by {@link #key}. */
+    static Map<String, ChunkEntry> strataEntries(Path world) throws IOException {
+        Map<String, ChunkEntry> entries = new TreeMap<>();
+        for (Path file : strataRegionFiles(world)) {
+            RegionCoords r = RegionFileNames.parse(file.getFileName().toString(), "strata").orElseThrow();
+            try (RegionContainer c = RegionContainer.openReadOnly(file, r.x(), r.z())) {
+                for (int index : c.presentIndexes().toArray()) {
+                    entries.put(key(world, file.getParent(), r.x(), r.z(), index),
+                            c.entry(index % 32, index / 32).orElseThrow());
+                }
+            }
+        }
+        return entries;
+    }
+
     /** Every chunk of every {@code .mca} file of the world (raw NBT), by {@link #key}. */
     static Map<String, byte[]> readAllMca(Path world) throws IOException {
         Map<String, byte[]> chunks = new TreeMap<>();
@@ -357,15 +372,22 @@ final class Live {
         List<String> lines = server.linesSinceMark();
         for (int i = 0; i < lines.size(); i++) {
             Matcher w = STATUS_WORLD.matcher(lines.get(i));
-            if (w.find() && w.group(1).equals(world) && i + 4 < lines.size()) {
+            if (w.find() && w.group(1).equals(world)) {
+                int last = i + 1; // the block's last line is the one with the errors
+                while (last < lines.size() && !STATUS_ERRORS.matcher(lines.get(last)).find()) {
+                    last++;
+                }
+                if (last == lines.size()) {
+                    throw new AssertionError("unexpected /strata status output:\n" + String.join("\n", lines));
+                }
                 Matcher c = STATUS_CHUNKS.matcher(lines.get(i + 1));
-                Matcher e = STATUS_ERRORS.matcher(lines.get(i + 4));
+                Matcher e = STATUS_ERRORS.matcher(lines.get(last));
                 if (!c.find() || !e.find()) {
                     throw new AssertionError("unexpected /strata status output:\n" + String.join("\n", lines));
                 }
                 return new Status(world, Integer.parseInt(w.group(3)), Long.parseLong(c.group(1)),
                         Long.parseLong(c.group(2)), Long.parseLong(c.group(3)), Long.parseLong(e.group(1)),
-                        Long.parseLong(e.group(2)), String.join("\n", lines.subList(i, i + 5)));
+                        Long.parseLong(e.group(2)), String.join("\n", lines.subList(i, last + 1)));
             }
         }
         throw new AssertionError("no status block for world " + world + ":\n" + String.join("\n", lines));

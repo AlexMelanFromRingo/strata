@@ -24,6 +24,7 @@ import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
 import org.alex_melan.strata.format.anvil.RegionCoords;
 import org.alex_melan.strata.format.anvil.RegionFileNames;
+import org.alex_melan.strata.format.codec.CodecId;
 import org.alex_melan.strata.format.container.ChunkEntry;
 import org.alex_melan.strata.format.container.RegionContainer;
 import org.alex_melan.strata.format.guard.WorldGuard;
@@ -1604,6 +1605,151 @@ class LiveScenariosTest {
             assertThat(Live.grep(lines, PaperServer.DONE.pattern())).isEmpty();
             assertThat(WorldGuard.isArmed(server.world())).isTrue();
             assertThat(Live.strataHashes(server.world())).isEqualTo(hashes);
+        }
+    }
+
+    // =================================================================================================================
+    // The background recompression (spec 6.9)
+    // =================================================================================================================
+
+    private static final Pattern BACKGROUND = Pattern.compile("Background recompression: (.*)");
+    private static final String IDLE = "waiting for chunks to become cold";
+
+    /** The state of the background recompression in {@code /strata status}. */
+    private static String background(PaperServer server) throws IOException {
+        server.command("strata status");
+        return server.awaitLog(BACKGROUND, Duration.ofMinutes(1)).group(1);
+    }
+
+    private static void awaitBackground(PaperServer server, java.util.function.Predicate<String> state)
+            throws IOException {
+        long deadline = System.nanoTime() + PREGEN.toNanos();
+        String now = background(server);
+        while (!state.test(now)) {
+            assertThat(System.nanoTime()).as("background recompression: " + now).isLessThan(deadline);
+            PaperServer.sleep(500);
+            now = background(server);
+        }
+    }
+
+    /**
+     * The world of step 1 with {@code cold-after: 0s}: the first run stops in the middle of the recompression, the
+     * second one saves chunks at the same time and lets it finish. Every chunk the server did not save keeps its
+     * content; the third run reads everything back and generates nothing.
+     */
+    @Order(30)
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("versions")
+    void coldChunksAreRecompressedWhileTheServerRuns(Paper paper) throws Exception {
+        String scenario = "coldChunksAreRecompressed";
+        String config = "recompression:\n  cold-after: 0s\n  cpu-percent: 100\n  max-mspt: 1000\n";
+        try (PaperServer server = fromSnapshot(paper, "recompression", AFTER_PREGEN)) {
+            Path world = server.world();
+            Map<String, byte[]> before = Live.decodeAllStrata(world);
+            Map<String, ChunkEntry> entriesBefore = Live.strataEntries(world);
+            long bytesBefore = Live.bytes(Live.files(world, ".strata"));
+
+            server.strataConfig(config).start(true);
+            server.awaitStarted(START);
+            awaitBackground(server, state -> state.startsWith("recompressing"));
+            PaperServer.sleep(1_000);
+            long stopping = System.nanoTime();
+            assertThat(server.stop()).isZero();
+            Live.timing(paper.version(), scenario, "stop while recompressing", (System.nanoTime() - stopping) / 1e9);
+            Map<String, ChunkEntry> halfway = Live.strataEntries(world);
+            assertThat(dense(halfway)).as("dense chunks after the first run").isPositive();
+            assertClosedCleanly(world);
+
+            server.start(true);
+            server.awaitStarted(START);
+            awaitBackground(server, state -> state.startsWith("recompressing"));
+            long working = System.nanoTime();
+            assertThat(Live.pregen(server, "world", 8, true, PREGEN).failed()).isZero();
+            awaitBackground(server, IDLE::equals);
+            Live.timing(paper.version(), scenario, "the rest of the recompression", (System.nanoTime() - working) / 1e9);
+            Live.Status status = Live.status(server, "world");
+            Live.note(paper.version(), scenario, "status after the recompression\n" + status.text());
+            assertThat(status.text()).contains("recompressed: ");
+            assertThat(status.errors()).isZero();
+            assertThat(status.quarantined()).isZero();
+            assertThat(server.stop()).isZero();
+            assertClosedCleanly(world);
+
+            Map<String, byte[]> after = Live.decodeAllStrata(world);
+            Map<String, ChunkEntry> entriesAfter = Live.strataEntries(world);
+            assertThat(after.keySet()).containsAll(before.keySet());
+            int compared = 0;
+            for (Map.Entry<String, byte[]> chunk : before.entrySet()) {
+                String key = chunk.getKey();
+                if (entriesAfter.get(key).timestamp() == entriesBefore.get(key).timestamp()) {
+                    assertThat(NbtEquality.semanticEquals(Live.nbt(after.get(key)), Live.nbt(chunk.getValue())))
+                            .as(key).isTrue();
+                    compared++;
+                }
+            }
+            long bytesAfter = Live.bytes(Live.files(world, ".strata"));
+            Live.note(paper.version(), scenario, String.format(Locale.ROOT, "%d of %d chunks not saved since and equal;"
+                    + " %d dense; .strata files %d -> %d bytes (%.2fx)", compared, before.size(), dense(entriesAfter),
+                    bytesBefore, bytesAfter, (double) bytesBefore / bytesAfter));
+            assertThat(compared).as("chunks the server did not save").isGreaterThan(before.size() / 2);
+            assertThat(dense(entriesAfter)).isGreaterThan(before.size() / 2);
+            assertThat(bytesAfter).isLessThan(bytesBefore / 2);
+            Live.CliResult cli = Live.cli(server.dir(), "verify", world.toString());
+            assertThat(cli.exitCode()).as(cli.output()).isZero();
+
+            server.strataConfig("recompression:\n  enabled: false\n").start(true);
+            server.awaitStarted(START);
+            assertThat(background(server)).isEqualTo("off");
+            Live.Pregen pregen = Live.pregen(server, "world", RADIUS, false, PREGEN);
+            Live.timing(paper.version(), scenario, "pregen world r" + RADIUS + " (dense, read back)",
+                    pregen.seconds());
+            assertThat(pregen.failed()).isZero();
+            status = Live.status(server, "world");
+            assertThat(status.generated()).isZero();
+            assertThat(status.errors()).isZero();
+            assertThat(server.stop()).isZero();
+            assertNoForbiddenLines(server, List.of(STRATA_ERROR));
+        }
+    }
+
+    private static long dense(Map<String, ChunkEntry> entries) {
+        return entries.values().stream().filter(e -> e.codec() == CodecId.DENSE).count();
+    }
+
+    /** {@code convert-mca}: a world that Paper stored in {@code .mca} files has none once the pass is over. */
+    @Order(31)
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("versions")
+    void mcaFilesAreConvertedInTheBackground(Paper paper) throws Exception {
+        String scenario = "mcaFilesAreConvertedInTheBackground";
+        try (PaperServer server = fromSnapshot(paper, "background-convert", MCA_WORLD)) {
+            Path world = server.world();
+            Map<String, byte[]> before = Live.effectiveChunks(world);
+            server.strataConfig("recompression:\n  cold-after: 1h\n  cpu-percent: 100\n  max-mspt: 1000\n"
+                    + "  convert-mca: true\n").start(true);
+            server.awaitStarted(START);
+            awaitBackground(server, IDLE::equals);
+            Live.Status status = Live.status(server, "world");
+            Live.note(paper.version(), scenario, "status after the pass\n" + status.text());
+            assertThat(status.text()).contains("moved from .mca files: ");
+            assertThat(status.errors()).isZero();
+            assertThat(server.stop()).isZero();
+            assertClosedCleanly(world);
+            assertNoForbiddenLines(server, List.of(STRATA_ERROR));
+
+            assertThat(Live.anvilFiles(world)).isEmpty();
+            Map<String, byte[]> after = Live.decodeAllStrata(world);
+            assertThat(after.keySet()).containsAll(before.keySet());
+            long equal = 0;
+            for (Map.Entry<String, byte[]> chunk : before.entrySet()) {
+                if (NbtEquality.semanticEquals(Live.nbt(after.get(chunk.getKey())), Live.nbt(chunk.getValue()))) {
+                    equal++;
+                }
+            }
+            Live.note(paper.version(), scenario, equal + " of " + before.size() + " chunks as before; the server wrote "
+                    + status.written());
+            assertThat(before.size() - equal).as("only chunks that the server saved differ")
+                    .isLessThan(before.size() / 10);
         }
     }
 
