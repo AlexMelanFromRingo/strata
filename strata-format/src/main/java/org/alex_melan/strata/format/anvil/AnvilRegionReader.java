@@ -101,13 +101,16 @@ public final class AnvilRegionReader implements AutoCloseable {
     private final int @Nullable [][] overlaps;
     /** The file's identity when it was opened, to recognise a replaced file on reopen; null if not supported. */
     private final @Nullable Object fileKey;
+    /** More bytes than this, compressed or not, are no chunk; {@link AnvilFormat#MAX_CHUNK_BYTES} except in tests. */
+    private final int maxChunkBytes;
     private final Object reopenLock = new Object();
     private volatile FileChannel channel;
     private volatile boolean closed;
 
     private AnvilRegionReader(Path file, FileChannel channel, int[] entries, int[] timestamps,
-            @Nullable Object fileKey) {
+            @Nullable Object fileKey, int maxChunkBytes) {
         this.file = file;
+        this.maxChunkBytes = maxChunkBytes;
         this.channel = channel;
         this.entries = entries;
         this.timestamps = timestamps;
@@ -126,13 +129,17 @@ public final class AnvilRegionReader implements AutoCloseable {
      * @throws StrataFormatException if the file is shorter than the 8 KiB header but not empty
      */
     public static AnvilRegionReader open(Path mca) throws IOException {
+        return open(mca, AnvilFormat.MAX_CHUNK_BYTES);
+    }
+
+    static AnvilRegionReader open(Path mca, int maxChunkBytes) throws IOException {
         FileChannel channel = FileChannel.open(mca, READ);
         try {
             Object key = fileKey(mca);
             int[] entries = new int[SIDE * SIDE];
             int[] timestamps = new int[SIDE * SIDE];
             readHeader(mca, channel, entries, timestamps);
-            return new AnvilRegionReader(mca, channel, entries, timestamps, key);
+            return new AnvilRegionReader(mca, channel, entries, timestamps, key, maxChunkBytes);
         } catch (Throwable t) {
             try {
                 channel.close();
@@ -513,6 +520,10 @@ public final class AnvilRegionReader implements AutoCloseable {
             throw corrupt(localX, localZ, "region coordinates out of range", e);
         }
         try {
+            if (Files.size(external) > maxChunkBytes) {
+                throw corrupt(localX, localZ, "external chunk file " + external + " is larger than the limit of "
+                        + maxChunkBytes + " bytes");
+            }
             return Files.readAllBytes(external);
         } catch (NoSuchFileException e) {
             throw corrupt(localX, localZ, "external chunk file " + external + " is missing", e);
@@ -541,19 +552,23 @@ public final class AnvilRegionReader implements AutoCloseable {
      * zlib with {@link Inflater} directly: an {@code InflaterInputStream} reports end-of-stream when the header asks
      * for a preset dictionary, which would turn a damaged chunk into silently empty data.
      */
-    private static byte[] inflate(byte[] stream) throws IOException, DataFormatException {
+    private byte[] inflate(byte[] stream) throws IOException, DataFormatException {
         Inflater inflater = new Inflater();
         try {
             inflater.setInput(stream);
-            ByteArrayOutputStream out = new ByteArrayOutputStream(Math.max(1024, stream.length * 4));
+            ByteArrayOutputStream out =
+                    new ByteArrayOutputStream((int) Math.clamp(stream.length * 4L, 1024, 4 * 1024 * 1024));
             byte[] buffer = new byte[16 * 1024];
             while (!inflater.finished()) {
                 int n = inflater.inflate(buffer);
                 if (n > 0) {
+                    if (n > maxChunkBytes - out.size()) {
+                        throw tooLarge();
+                    }
                     out.write(buffer, 0, n);
                 } else if (inflater.needsDictionary()) {
                     throw new IOException("stream asks for a preset dictionary");
-                } else if (inflater.needsInput()) {
+                } else if (inflater.needsInput() && !inflater.finished()) { // an empty stream ends without any output
                     throw new EOFException("unexpected end of zlib stream");
                 }
             }
@@ -563,11 +578,19 @@ public final class AnvilRegionReader implements AutoCloseable {
         }
     }
 
-    private static byte[] readAll(int version, byte[] stream) throws IOException {
+    private byte[] readAll(int version, byte[] stream) throws IOException {
         ByteArrayInputStream source = new ByteArrayInputStream(stream);
         try (InputStream in = version == AnvilFormat.VERSION_GZIP ? new GZIPInputStream(source) : lz4(source)) {
-            return in.readAllBytes();
+            byte[] raw = in.readNBytes(maxChunkBytes + 1); // to the end, which also checks the stream's checksum
+            if (raw.length > maxChunkBytes) {
+                throw tooLarge();
+            }
+            return raw;
         }
+    }
+
+    private IOException tooLarge() {
+        return new IOException("it holds more than the limit of " + maxChunkBytes + " bytes");
     }
 
     /**

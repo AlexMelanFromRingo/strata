@@ -314,8 +314,15 @@ class AnvilRoundTripTest {
             Path copy = out.resolve(mca.getFileName());
             try (AnvilRegionReader r = AnvilRegionReader.open(mca);
                     AnvilRegionWriter w = AnvilRegionWriter.create(copy)) {
-                for (int index : r.presentIndexes().toArray()) {
-                    w.write(index % 32, index / 32, r.readRaw(index % 32, index / 32), r.timestamp(index % 32, index / 32));
+                try {
+                    for (int index : r.presentIndexes().toArray()) {
+                        int x = index % 32;
+                        int z = index / 32;
+                        w.write(x, z, r.readRaw(x, z), r.timestamp(x, z));
+                    }
+                } catch (Throwable t) {
+                    w.abort(); // close() would commit the chunks written so far
+                    throw t;
                 }
             }
             try (AnvilRegionReader before = AnvilRegionReader.open(mca);

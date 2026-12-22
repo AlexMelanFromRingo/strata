@@ -167,6 +167,21 @@ class AnvilWriterTest {
     }
 
     @Test
+    void theExternalFilesAreOnDiskBeforeTheRegionFileThatRefersToThem(@TempDir Path d) throws IOException {
+        Path mca = d.resolve("r.0.0.mca");
+        java.util.List<java.util.List<String>> atEachForce = new java.util.ArrayList<>();
+        AnvilRegionWriter w = AnvilRegionWriter.create(mca, (folder, options) -> {
+            atEachForce.add(names(d));
+            return java.nio.channels.FileChannel.open(folder, options);
+        });
+        w.write(5, 7, big(), 2);
+        w.close();
+
+        assertThat(atEachForce).containsExactly(
+                java.util.List.of("c.5.7.mcc", "r.0.0.mca.tmp"), java.util.List.of("c.5.7.mcc", "r.0.0.mca"));
+    }
+
+    @Test
     void externalFilesListsOnlyThisRegionsChunks(@TempDir Path d) throws IOException {
         for (String other : new String[] {"c.32.0.mcc", "c.0.32.mcc", "c.-1.0.mcc", "c.0.0.mcc.tmp", "c.0.x.mcc", "r.0.0.mca"}) {
             Files.createFile(d.resolve(other));
