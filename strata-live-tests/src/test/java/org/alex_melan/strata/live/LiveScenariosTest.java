@@ -101,9 +101,8 @@ class LiveScenariosTest {
             Pattern.compile("(?i)failed to (read|load|parse) chunk|couldn'?t load chunk|chunk data will be lost"));
 
     static Stream<Paper> versions() {
-        String only = System.getProperty("strata.live.versions", "");
-        return Stream.of(PAPER_26_1_2, PAPER_26_3)
-                .filter(p -> only.isBlank() || Arrays.asList(only.split(",")).contains(p.version()));
+        List<String> only = selection("strata.live.versions");
+        return Stream.of(PAPER_26_1_2, PAPER_26_3).filter(p -> only.isEmpty() || only.contains(p.version()));
     }
 
     /**
@@ -135,10 +134,9 @@ class LiveScenariosTest {
     /** {@code -Dstrata.live.only=<a>,<b>}: run only the scenarios whose method name contains one of them. */
     @BeforeEach
     void only(TestInfo info) {
-        String only = System.getProperty("strata.live.only", "");
+        List<String> only = selection("strata.live.only");
         String method = info.getTestMethod().map(java.lang.reflect.Method::getName).orElse("");
-        assumeTrue(only.isBlank() || Arrays.stream(only.split(",")).anyMatch(method::contains),
-                "not selected by strata.live.only");
+        assumeTrue(only.isEmpty() || only.stream().anyMatch(method::contains), "not selected by strata.live.only");
     }
 
     static boolean selected(String version) {
@@ -1441,8 +1439,9 @@ class LiveScenariosTest {
     /**
      * Compaction on a running server. With {@code garbage-ratio: 0.02} and {@code min-garbage-bytes: 1024} a pregen of
      * radius 8 and two {@code rewrite} passes (every chunk saved twice more) make the region files compact while Paper
-     * writes them. Without compaction the two passes alone leave at least two thirds of every rewritten region file
-     * dead, so the check is non-vacuous: little dead data is left, and the files did not grow with the rewrites. Then
+     * writes them. Without compaction the two passes leave close to two thirds of the region files dead (64.9 % in a
+     * control run on 26.3, the files growing from 3.04 to 8.34 MB), so the check is non-vacuous: little dead data is
+     * left, and the files did not grow with the rewrites. Then
      * {@code strata-cli verify} passes and a restart reads every chunk: nothing generated, no error, no quarantine.
      */
     @Order(26)
