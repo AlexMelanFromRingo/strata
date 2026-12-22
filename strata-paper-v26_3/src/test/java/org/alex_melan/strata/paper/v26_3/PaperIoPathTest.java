@@ -399,7 +399,8 @@ class PaperIoPathTest {
 
     @Test
     void strataOnlyDeleteHidesTheMcaCopyAfterSwitchingToLazy() throws IOException {
-        // R11, through Paper's delete path: the region's .mca has the chunk, STRATA_ONLY does not see it
+        // R11, through Paper's delete path: the region's .mca has the chunk; STRATA_ONLY serves such a region like
+        // LAZY (R26), and the delete's tombstone keeps hiding the .mca copy in either mode
         Path other = root.resolve("switched");
         Path region = Files.createDirectories(other.resolve("region"));
         AnvilRegionWriter writer = AnvilRegionWriter.create(region.resolve("r.0.0.mca"));
@@ -414,8 +415,9 @@ class PaperIoPathTest {
         RegionFileStorage before = strataOnly.storage("region", "chunk", false);
         new Adapter().install(before, StorageType.CHUNK, strataOnly.world);
         try {
-            assertThat(moonriseRead(before, 1, 1)).isNull();
+            assertThat(moonriseRead(before, 1, 1)).isEqualTo(sampleChunkTag(1, 1)); // not regenerated (R26)
             before.moonrise$finishWrite(1, 1, before.moonrise$startWrite(1, 1, null));
+            assertThat(moonriseRead(before, 1, 1)).isNull();
         } finally {
             before.close();
         }

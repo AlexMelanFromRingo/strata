@@ -9,6 +9,9 @@ public enum Mode {
      * is deleted once Strata holds every chunk it had (spec 6.8, online lazy conversion).
      */
     LAZY,
-    /** Only Strata is read and written; {@code .mca} files are ignored (with a warning). */
+    /**
+     * Only Strata is written; for worlds converted with strata-cli. A region whose {@code .mca} still exists is served
+     * like {@link #LAZY} (with a warning per region, ruling R26): ignoring it would regenerate terrain over its chunks.
+     */
     STRATA_ONLY
 }

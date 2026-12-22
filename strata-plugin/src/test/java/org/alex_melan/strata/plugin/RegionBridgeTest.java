@@ -304,6 +304,160 @@ class RegionBridgeTest {
         assertThat(shutdown.reasons.get(0)).contains("r.0.0.strata").contains("on-corrupt-chunk");
     }
 
+    // --- ruling R25: a dictionary that cannot be resolved stops the server, whatever 'on-corrupt-chunk' says ------
+
+    @Test
+    void aMissingDictionaryStopsTheServerEvenUnderTheQuarantinePolicy() throws IOException {
+        RegionBridge bridge = open(Mode.LAZY); // on-corrupt-chunk: quarantine
+        bridge.writeEnvelope(1, 0, envelope(missingDictionaryChunk(0x11111111)));
+        bridge.writeEnvelope(2, 0, envelope(missingDictionaryChunk(0x11111111)));
+
+        assertThatThrownBy(() -> bridge.openRead(1, 0).read()).isInstanceOf(IOException.class);
+        assertThatThrownBy(() -> bridge.openRead(2, 0).read()).isInstanceOf(IOException.class);
+
+        assertThat(shutdown.reasons).singleElement().satisfies(r -> assertThat(r).contains("11111111")
+                .contains("dictionar").contains("on-corrupt-chunk").contains("strata/dicts"));
+    }
+
+    @Test
+    void aCorruptChunkUnderTheQuarantinePolicyDoesNotStopTheServer() throws IOException {
+        RegionBridge bridge = open(Mode.LAZY);
+        bridge.writeEnvelope(4, 4, envelope(undecodableZstdChunk()));
+
+        assertThatThrownBy(() -> bridge.openRead(4, 4).read()).isInstanceOf(IOException.class);
+
+        assertThat(shutdown.reasons).isEmpty();
+    }
+
+    @Test
+    void aCommandThatReadsAChunkWithAMissingDictionaryStopsNothing() throws IOException {
+        RegionBridge bridge = open(Mode.LAZY);
+        bridge.writeEnvelope(1, 0, envelope(missingDictionaryChunk(0x11111111)));
+
+        assertThatThrownBy(() -> bridge.read(1, 0)).isInstanceOf(IOException.class); // /strata export or verify
+
+        assertThat(shutdown.reasons).isEmpty();
+    }
+
+    @Test
+    void theShutdownPolicySaysWhatActuallyHappens() throws IOException {
+        backend(config(Mode.LAZY, CorruptChunkPolicy.SHUTDOWN, 0.25, 262_144));
+        RegionBridge bridge = open(Mode.LAZY);
+        bridge.writeEnvelope(4, 4, envelope(undecodableZstdChunk()));
+
+        assertThatThrownBy(() -> bridge.openRead(4, 4).read()).isInstanceOf(IOException.class);
+
+        assertThat(shutdown.reasons).singleElement().satisfies(r -> assertThat(r)
+                .contains("server is stopped")
+                .contains("may be saved")
+                .contains(world.resolve("strata").resolve("quarantine").toString())
+                .doesNotContain("before the chunk can be regenerated"));
+    }
+
+    @Test
+    void aDamagedWorldCopyOfABundledDictionaryIsRestoredFromTheBundledOne() throws IOException {
+        backend(config(Mode.LAZY)); // copies the bundled default dictionaries into the world
+        Path dicts = world.resolve("strata").resolve("dicts");
+        Path regionDict;
+        try (Stream<Path> files = Files.list(dicts)) {
+            regionDict = files.filter(p -> p.getFileName().toString().startsWith("region-")).findFirst().orElseThrow();
+        }
+        byte[] bundled = Files.readAllBytes(regionDict);
+        RegionBridge bridge = open(Mode.LAZY);
+        byte[] raw = payload(5, 5000);
+        bridge.writeEnvelope(0, 0, envelope(backend.encoder(CHUNK).encode(raw, 0, raw.length)));
+        backend.closeAll();
+        byte[] damaged = bundled.clone();
+        java.util.Arrays.fill(damaged, 8, damaged.length, (byte) 0x5A); // the id stays, the tables do not
+        Files.write(regionDict, damaged);
+
+        backend = null;
+        RegionBridge reopened = open(Mode.LAZY); // a new world backend: nothing cached
+
+        assertThat(readAll(reopened.openRead(0, 0))).isEqualTo(raw);
+        assertThat(regionDict).hasBinaryContent(bundled);
+        assertThat(regionDict.resolveSibling(regionDict.getFileName() + ".damaged")).hasBinaryContent(damaged);
+        assertThat(log.messages(Level.WARNING)).anySatisfy(m -> assertThat(m).contains(regionDict.toString())
+                .contains("damaged"));
+        assertThat(shutdown.reasons).isEmpty();
+    }
+
+    // --- ruling R23: crash damage skipped when a region opens is logged -------------------------------------------
+
+    @Test
+    void crashDamageThatOpeningARegionSkippedIsLoggedAsAWarning() throws IOException {
+        RegionBridge bridge = open(Mode.LAZY);
+        bridge.writeEnvelope(0, 0, rawEnvelope(payload(1, 300)));
+        bridge.flush();
+        long hole = Files.size(strataFile());
+        bridge.writeEnvelope(1, 0, rawEnvelope(payload(2, 300)));
+        bridge.writeEnvelope(2, 0, rawEnvelope(payload(3, 300)));
+        byte[] crashed = Files.readAllBytes(strataFile()); // power lost: no close, no checkpoint for these two
+        backend.closeAll();
+        Files.write(strataFile(), crashed);
+        try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(strataFile(),
+                java.nio.file.StandardOpenOption.WRITE)) {
+            ch.write(ByteBuffer.allocate(32), hole); // the header of the record of (1, 0)
+        }
+
+        backend = null;
+        RegionBridge reopened = open(Mode.LAZY);
+
+        assertThat(reopened.openRead(1, 0)).isNull(); // its only version was lost: no chunk, as for a torn append
+        assertThat(readAll(reopened.openRead(2, 0))).isEqualTo(payload(3, 300));
+        assertThat(log.messages(Level.WARNING)).anySatisfy(m -> assertThat(m).contains("r.0.0.strata")
+                .contains(String.valueOf(hole)).contains("1 damaged"));
+    }
+
+    // --- minors -----------------------------------------------------------------------------------------------------
+
+    @Test
+    void compactionKeepsATombstoneThatCoversAnMccFileNextToTheRegion() throws IOException {
+        // R17-c: a .strata tombstone is what makes a leftover c.X.Z.mcc dead data (no .mca lists it any more)
+        backend(config(Mode.LAZY, CorruptChunkPolicy.QUARANTINE, 0.0, 1)); // compact on any garbage
+        RegionBridge bridge = open(Mode.LAZY);
+        Files.write(regionDir().resolve("c.1.1.mcc"), new byte[] {1, 2, 3}); // a crash left it after the .mca went
+        bridge.writeEnvelope(1, 1, rawEnvelope(payload(1, 100)));
+        bridge.delete(1, 1); // garbage -> compaction right here
+        bridge.writeEnvelope(5, 5, rawEnvelope(payload(2, 300)));
+        bridge.writeEnvelope(5, 5, rawEnvelope(payload(3, 300))); // garbage -> compaction in the write path
+        backend.release(bridge);
+
+        try (RegionContainer c = RegionContainer.openReadOnly(strataFile(), 0, 0)) {
+            assertThat(c.entry(1, 1)).hasValueSatisfying(e -> assertThat(e.tombstone()).isTrue());
+            assertThat(c.garbageBytes()).isZero();
+        }
+    }
+
+    @Test
+    void withoutVerifyWritesTheMcaIsRetiredOnlyIfTheRecordsThatReplaceItDecode() throws IOException {
+        writeMca();
+        backend(new StrataConfig(Mode.LAZY, 3, false, 256, 0.25, 262_144, List.of("*"), Compatibility.FINGERPRINT,
+                CorruptChunkPolicy.QUARANTINE));
+        RegionBridge bridge = open(Mode.LAZY);
+        bridge.writeEnvelope(1, 1, rawEnvelope(payload(1, 100)));
+        bridge.write(2, 2, undecodableZstdChunk()); // intact on disk, but its data does not decode
+
+        backend.release(bridge);
+
+        assertThat(mcaFile()).as("the only readable copy of (2, 2)").exists();
+    }
+
+    @Test
+    void aRetirementWarningIsLoggedOncePerRegionAndRun() throws IOException {
+        writeMca();
+        Files.write(regionDir().resolve("c.3.3.mcc"), new byte[] {1}); // no chunk of the header refers to it
+        for (int i = 0; i < 3; i++) {
+            RegionBridge bridge = open(Mode.LAZY);
+            bridge.writeEnvelope(1, 1, rawEnvelope(payload(i, 100)));
+            bridge.writeEnvelope(2, 2, rawEnvelope(payload(i + 10, 100)));
+            backend.release(bridge);
+        }
+
+        assertThat(log.messages(Level.WARNING)).filteredOn(m -> m.contains("c.3.3.mcc")).hasSize(1);
+        assertThat(mcaFile()).exists();
+    }
+
     @Test
     void lazyFallsBackToMcaAndStrataWins() throws IOException {
         byte[][] mca = writeMca();
@@ -335,14 +489,48 @@ class RegionBridgeTest {
         assertThatThrownBy(() -> bridge.openRead(2, 2)).isInstanceOf(IOException.class);
     }
 
+    // --- ruling R26: STRATA_ONLY serves a region whose .mca exists like LAZY ----------------------------------------
+
     @Test
-    void strataOnlyIgnoresMca() throws IOException {
-        writeMca();
+    void strataOnlyServesARegionWithAnMcaLikeLazyAndWarnsOncePerRegion() throws IOException {
+        byte[][] mca = writeMca();
         RegionBridge bridge = open(Mode.STRATA_ONLY);
 
-        assertThat(bridge.openRead(1, 1)).isNull();
-        assertThat(bridge.has(1, 1)).isFalse();
-        assertThat(log.messages(Level.WARNING)).anySatisfy(m -> assertThat(m).contains("r.0.0.mca"));
+        assertThat(bridge.has(1, 1)).isTrue(); // never "no chunk" for what only the .mca holds: no regeneration
+        assertThat(readAll(bridge.openRead(1, 1))).isEqualTo(mca[0]);
+        assertThat(readAll(bridge.openRead(2, 2))).isEqualTo(mca[1]);
+        byte[] fresh = payload(7, 800);
+        bridge.writeEnvelope(1, 1, rawEnvelope(fresh));
+        assertThat(readAll(bridge.openRead(1, 1))).isEqualTo(fresh); // Strata wins
+        backend.release(bridge);
+        RegionBridge again = open(Mode.STRATA_ONLY); // the region is opened again in the same run
+        backend.release(again);
+
+        assertThat(log.messages(Level.WARNING)).filteredOn(m -> m.contains("r.0.0.mca")).singleElement()
+                .satisfies(m -> assertThat(m).contains("STRATA_ONLY").contains("strata-cli convert"));
+    }
+
+    @Test
+    void strataOnlyRetiresTheMcaOnceStrataHoldsEverythingItHad() throws IOException {
+        writeMca();
+        RegionBridge bridge = open(Mode.STRATA_ONLY);
+        bridge.writeEnvelope(1, 1, rawEnvelope(payload(1, 100)));
+        bridge.delete(2, 2);
+
+        backend.release(bridge);
+
+        assertThat(mcaFile()).doesNotExist();
+        assertThat(regionDir().resolve("c.1.1.mcc")).doesNotExist();
+    }
+
+    @Test
+    void strataOnlyWithoutAnMcaStaysStrataOnly() throws IOException {
+        RegionBridge bridge = open(Mode.STRATA_ONLY);
+        bridge.writeEnvelope(3, 3, rawEnvelope(payload(3, 100)));
+
+        assertThat(bridge.has(4, 4)).isFalse();
+        assertThat(bridge.openRead(4, 4)).isNull();
+        assertThat(log.messages(Level.WARNING)).noneSatisfy(m -> assertThat(m).contains(".mca"));
     }
 
     @Test
@@ -423,9 +611,9 @@ class RegionBridgeTest {
         // R11: a leftover .mca copy must not resurrect a chunk deleted under STRATA_ONLY once the world is back on LAZY
         writeMca();
         RegionBridge bridge = open(Mode.STRATA_ONLY);
-        assertThat(bridge.has(2, 2)).isFalse(); // STRATA_ONLY does not see the .mca copy...
+        assertThat(bridge.has(2, 2)).isTrue(); // R26: a region whose .mca exists is served like LAZY
 
-        bridge.delete(2, 2); // ...but the delete still hides it
+        bridge.delete(2, 2); // the delete hides the .mca copy
 
         ChunkEntry tombstone = bridge.entry(2, 2).orElseThrow();
         assertThat(tombstone.tombstone()).isTrue();

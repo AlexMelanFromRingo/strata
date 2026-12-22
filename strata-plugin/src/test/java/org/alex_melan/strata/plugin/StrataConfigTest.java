@@ -156,4 +156,46 @@ class StrataConfigTest {
         assertThat(c.containerOptions(true)).isEqualTo(new ContainerOptions(true, 32, 0.4, 1000));
         assertThat(c.containerOptions(false).sync()).isFalse();
     }
+
+    // --- P-I3: world names are compared without case, as the bootstrapper does --------------------------------------
+
+    @Test
+    void worldNamesAreComparedWithoutCase() throws Exception {
+        StrataConfig upper = parse("worlds: [World, Arena_Nether]");
+        assertThat(upper.appliesTo("world")).isTrue();
+        assertThat(upper.appliesTo("WORLD")).isTrue();
+        assertThat(upper.appliesTo("arena_nether")).isTrue();
+        assertThat(upper.appliesTo("world_nether")).isFalse();
+    }
+
+    // --- validation beyond single values -----------------------------------------------------------------------------
+
+    @Test
+    void unknownKeysAreNamed() throws Exception {
+        YamlConfiguration yaml = new YamlConfiguration();
+        yaml.loadFromString("mode: lazy\nzstd-levle: 5\ncompaction:\n  garbage-ratio: 0.5\n  min-garbge-bytes: 1\n"
+                + "debug: true\nworlds: ['*']\n");
+
+        assertThat(StrataConfig.unknownKeys(yaml)).containsExactly("zstd-levle", "compaction.min-garbge-bytes");
+        assertThat(StrataConfig.unknownKeys(new YamlConfiguration())).isEmpty();
+    }
+
+    @Test
+    void theShippedConfigHasNoUnknownKeys() throws Exception {
+        YamlConfiguration yaml = new YamlConfiguration();
+        try (java.io.Reader in = new java.io.InputStreamReader(java.util.Objects.requireNonNull(
+                StrataConfig.class.getClassLoader().getResourceAsStream("config.yml")),
+                java.nio.charset.StandardCharsets.UTF_8)) {
+            yaml.load(in);
+        }
+        assertThat(StrataConfig.unknownKeys(yaml)).isEmpty();
+    }
+
+    @Test
+    void compactionAfterEveryWriteIsAnError() {
+        assertThatThrownBy(() -> parse("compaction:\n  garbage-ratio: 0\n  min-garbage-bytes: 0\n"))
+                .isInstanceOf(StrataConfig.InvalidConfigException.class)
+                .hasMessageContaining("garbage-ratio")
+                .hasMessageContaining("min-garbage-bytes");
+    }
 }

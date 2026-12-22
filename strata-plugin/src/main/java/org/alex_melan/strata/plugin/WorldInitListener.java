@@ -17,8 +17,8 @@ import org.bukkit.event.world.WorldInitEvent;
  * <p>If installing fails in a world that holds Strata data, the world must not open without Strata (spec 5 and 6.6):
  * the server is stopped through {@link StrataStop}, which halts the JVM at once while the server is still starting
  * and stops it gracefully afterwards (ruling R15). A world without Strata data loses nothing by running without
- * Strata: the failure is logged and the server goes on (in {@code STRATA_ONLY} mode, what that world writes to
- * {@code .mca} files then is ignored once Strata runs in it again).
+ * Strata: the failure is logged and the server goes on (what that world writes to {@code .mca} files then is read,
+ * in LAZY and STRATA_ONLY mode alike, once Strata runs in it again: ruling R26).
  *
  * <p>Worlds created after the startup ({@code Bukkit.createWorld}, e.g. by Multiverse) pass no version check of their
  * own: in Paper 26.x they are dimensions of the main world ({@code CraftServer.createWorld} uses the main world's

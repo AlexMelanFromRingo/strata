@@ -280,11 +280,11 @@ class PluginGlueTest {
         Files.createDirectories(world.resolve("region"));
         Files.writeString(world.resolve("region/r.0.0.mca"), "");
 
-        assertThat(StrataPlugin.worldsHoldStrataData(container, guardLog)).isFalse();
+        assertThat(StrataPlugin.worldsHoldStrataData(container, null, guardLog)).isFalse();
 
         Path nether = Files.createDirectories(world.resolve("dimensions/minecraft/the_nether/entities"));
         Files.writeString(nether.resolve("r.-1.2.strata"), "");
-        assertThat(StrataPlugin.worldsHoldStrataData(container, guardLog)).isTrue();
+        assertThat(StrataPlugin.worldsHoldStrataData(container, null, guardLog)).isTrue();
     }
 
     @Test
@@ -295,8 +295,8 @@ class PluginGlueTest {
         Files.createDirectories(world.resolve("DIM-1/poi"));
         Files.writeString(world.resolve("DIM-1/poi/r.0.0.strata"), "");
 
-        assertThat(StrataPlugin.worldsHoldStrataData(container, guardLog)).isTrue();
-        assertThat(StrataPlugin.worldsHoldStrataData(tmp.resolve("missing"), guardLog)).isFalse();
+        assertThat(StrataPlugin.worldsHoldStrataData(container, null, guardLog)).isTrue();
+        assertThat(StrataPlugin.worldsHoldStrataData(tmp.resolve("missing"), null, guardLog)).isFalse();
     }
 
     @Test
@@ -308,12 +308,100 @@ class PluginGlueTest {
         try {
             org.junit.jupiter.api.Assumptions.assumeTrue(lockOut(locked), "permissions do not apply here");
 
-            assertThat(StrataPlugin.worldsWithStrataData(container, guardLog))
+            assertThat(StrataPlugin.worldsWithStrataData(container, null, guardLog))
                     .containsExactly(world.toAbsolutePath().normalize());
             assertThat(guardLog.warnings()).anySatisfy(m -> assertThat(m).contains(world.toString()));
         } finally {
             unlock(locked);
         }
+    }
+
+    // ---- ruling R27: only the worlds the server opens, only the paths Strata writes ---------------------------------
+
+    @Test
+    void aBackupNextToAnExportedWorldIsNotAWorldTheServerOpens() throws IOException {
+        Path container = Files.createDirectories(tmp.resolve("server"));
+        Path world = Files.createDirectories(container.resolve("world"));
+        StrataBootstrapTest.writeLevelDat(world);
+        Files.createDirectories(world.resolve("dimensions/minecraft/overworld/region"));
+        Path backup = Files.createDirectories(container.resolve("world-backup"));
+        StrataBootstrapTest.writeLevelDat(backup);
+        Files.createDirectories(backup.resolve("dimensions/minecraft/overworld/region"));
+        Files.write(backup.resolve("dimensions/minecraft/overworld/region/r.0.0.strata"), new byte[8]);
+
+        assertThat(StrataPlugin.worldsWithStrataData(container, world, guardLog)).isEmpty(); // mode OFF: no halt
+
+        Files.write(world.resolve("dimensions/minecraft/overworld/region/r.0.0.strata"), new byte[8]);
+        assertThat(StrataPlugin.worldsWithStrataData(container, world, guardLog))
+                .containsExactly(world.toAbsolutePath().normalize()); // real data still halts
+        // without knowing which world the server opens, every world of the container counts (as before)
+        assertThat(StrataPlugin.worldsWithStrataData(container, null, guardLog)).hasSize(2);
+    }
+
+    @Test
+    void unreadableFoldersThatStrataNeverWritesAreNoStrataData() throws IOException {
+        Path container = Files.createDirectories(tmp.resolve("server"));
+        Path world = Files.createDirectories(container.resolve("world"));
+        StrataBootstrapTest.writeLevelDat(world);
+        List<Path> locked = new ArrayList<>();
+        for (String name : List.of("lost+found", ".snapshots")) {
+            locked.add(Files.createDirectories(world.resolve(name)));
+        }
+        try {
+            for (Path folder : locked) {
+                org.junit.jupiter.api.Assumptions.assumeTrue(lockOut(folder), "permissions do not apply here");
+            }
+
+            assertThat(StrataPlugin.worldsWithStrataData(container, world, guardLog)).isEmpty();
+            assertThat(GuardKeeper.holdsStrataData(world, guardLog)).isFalse();
+            assertThat(guardLog.warnings()).isEmpty();
+        } finally {
+            for (Path folder : locked) {
+                unlock(folder);
+            }
+        }
+    }
+
+    @Test
+    void theReasonForAStopNamesTheWorlds() {
+        Path a = tmp.resolve("world");
+        Path b = tmp.resolve("other");
+
+        assertThat(StrataPlugin.describeWorlds(List.of(a))).contains("'world'").contains(a.toString());
+        assertThat(StrataPlugin.describeWorlds(List.of(a, b))).contains("'world'").contains("'other'");
+    }
+
+    // ---- P-I3: world names without case ---------------------------------------------------------------------------
+
+    @Test
+    void aWorldListedInAnotherCaseIsSelected() throws IOException {
+        RecordingAdapter.INSTALLED.clear();
+        StrataConfig cfg = new StrataConfig(Mode.LAZY, 3, true, 256, 0.25, 262_144, List.of("World"),
+                Compatibility.FINGERPRINT, CorruptChunkPolicy.QUARANTINE);
+        StrataBackend backend = new StrataBackend(cfg, log.logger(), shutdown, () -> NOW);
+        worldWithStrataData("world");
+        GuardKeeper keeper = keeper();
+
+        listener(cfg, backend, keeper).handle(world("world"));
+
+        assertThat(RecordingAdapter.INSTALLED).containsExactly("world");
+        assertThat(shutdown.reasons).isEmpty(); // no "not listed" stop: the bootstrapper agreed too
+        assertThat(halt.reasons).isEmpty();
+        keeper.close();
+    }
+
+    // ---- a config.yml that is not valid YAML ------------------------------------------------------------------------
+
+    @Test
+    void aConfigFileWithASyntaxErrorIsRefusedNotReplacedByDefaults() throws Exception {
+        Path file = Files.writeString(tmp.resolve("config.yml"), "mode: [lazy\n");
+
+        assertThatThrownBy(() -> StrataPlugin.loadConfig(file, "plugins/Strata/config.yml"))
+                .isInstanceOf(StrataPlugin.ConfigProblem.class)
+                .hasMessageStartingWith("plugins/Strata/config.yml: ");
+
+        Files.writeString(file, "mode: strata-only\n");
+        assertThat(StrataPlugin.loadConfig(file, "config.yml").mode()).isEqualTo(Mode.STRATA_ONLY);
     }
 
     @Test

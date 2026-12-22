@@ -9,7 +9,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.Optional;
 import java.util.function.Function;
 import java.util.stream.Stream;
@@ -268,7 +267,7 @@ public final class StrataBootstrap implements PluginBootstrap {
         }
         boolean legacyOverworld = Stream.of("region", "entities", "poi")
                 .map(root::resolve)
-                .anyMatch(storage -> Files.isDirectory(storage) && GuardKeeper.holdsStrataData(storage, log));
+                .anyMatch(storage -> Files.isDirectory(storage) && GuardKeeper.storageHoldsStrataData(storage, log));
         if (legacyOverworld && !listed(config, levelName)) {
             excluded.add("'" + levelName + "'");
         }
@@ -303,7 +302,7 @@ public final class StrataBootstrap implements PluginBootstrap {
     }
 
     private static boolean listed(StrataConfig config, String name) {
-        return config.worlds().stream().anyMatch(w -> w.toLowerCase(Locale.ROOT).equals(name.toLowerCase(Locale.ROOT)));
+        return config.appliesTo(name); // the same rule as the plugin's, without case
     }
 
     private static List<Path> children(Path dir) throws IOException {

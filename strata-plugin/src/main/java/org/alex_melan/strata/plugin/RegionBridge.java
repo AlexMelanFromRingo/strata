@@ -8,11 +8,12 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.Set;
 import java.util.function.IntPredicate;
 import java.util.function.LongSupplier;
 import java.util.logging.Level;
@@ -44,7 +45,9 @@ import org.jspecify.annotations.Nullable;
  * {@link LazyDecodingInputStream} that decodes when Paper parses it. A record that is corrupted, names a dictionary that
  * cannot be loaded, or does not decode makes the read throw an {@link IOException}; a read never returns null for data
  * that exists but cannot be read. Without a record, lazy mode reads the {@code .mca} with the strict
- * {@link AnvilRegionReader} (whose errors are read errors too); {@link Mode#STRATA_ONLY} ignores the {@code .mca}.
+ * {@link AnvilRegionReader} (whose errors are read errors too). {@link Mode#STRATA_ONLY} serves a region whose
+ * {@code .mca} exists like lazy mode, with one warning per region and run (ruling R26: ignoring it would regenerate
+ * terrain over chunks that exist only there); a region without one has nothing else to read.
  *
  * <h2>Writing and quarantine</h2>
  *
@@ -59,7 +62,8 @@ import org.jspecify.annotations.Nullable;
  *
  * <h2>Closing</h2>
  *
- * <p>In lazy mode, when every chunk of the {@code .mca} is covered by a readable Strata record (a chunk or a tombstone;
+ * <p>In lazy mode (and for a region with an {@code .mca} in {@link Mode#STRATA_ONLY}), when every chunk of the
+ * {@code .mca} is covered by a readable Strata record (a chunk or a tombstone;
  * a corrupted or undecodable record never covers), and every chunk of the {@code .mca} can still be read (so that
  * nothing unreadable is thrown away), the {@code .mca} and its {@code .mcc} files are deleted. Then the container is
  * compacted if due, and closed.
@@ -84,7 +88,17 @@ public final class RegionBridge {
             Quarantine quarantine,
             LongSupplier clock,
             Logger log,
-            AtomicBoolean strataOnlyWarned) {}
+            Set<String> warnedOnce) {
+
+        /** Logs {@code message} as a warning the first time {@code key} is seen in this server run, else at FINE. */
+        void warnOnce(String key, String message) {
+            if (warnedOnce.add(key)) {
+                log.warning(message);
+            } else {
+                log.fine(message);
+            }
+        }
+    }
 
     /** A chunk's NBT and the time it was written, for tools that read a whole region. */
     public record StoredChunk(byte[] nbt, int timestamp) {}
@@ -99,6 +113,11 @@ public final class RegionBridge {
     private final Path mca;
     private final RegionContainer container;
     private final String label;
+    /**
+     * Whether the region is served with lazy semantics (the .mca is read where Strata has no record, retired once
+     * covered): in {@link Mode#LAZY}, and in {@link Mode#STRATA_ONLY} for a region whose .mca exists (ruling R26).
+     */
+    private final boolean lazy;
     /** Lazy mode: the region's .mca, while it exists and its header could be read. */
     private @Nullable AnvilRegionReader mcaReader;
     /** Lazy mode: the .mca exists but its header cannot be read. */
@@ -123,6 +142,7 @@ public final class RegionBridge {
         this.container = container;
         Path root = ctx.worldRoot();
         this.label = file.startsWith(root) ? root.relativize(file).toString() : file.toString();
+        this.lazy = ctx.mode() == Mode.LAZY || ctx.mode() == Mode.STRATA_ONLY && Files.isRegularFile(mca);
     }
 
     /**
@@ -137,6 +157,8 @@ public final class RegionBridge {
         Files.createDirectories(dir);
         RegionContainer container = RegionContainer.open(dir.resolve(RegionContainer.fileName(regionX, regionZ)),
                 regionX, regionZ, ctx.config().containerOptions(sync));
+        // R23: crash damage after the last checkpoint was skipped; the chunks it held read as their previous versions
+        container.recoveryWarning().ifPresent(ctx.log()::warning);
         try {
             RegionBridge bridge = new RegionBridge(ctx, type, encoder, regionX, regionZ, dir, container);
             bridge.attachMca();
@@ -156,30 +178,21 @@ public final class RegionBridge {
             mcaPresent = new boolean[CHUNKS];
             return;
         }
-        if (ctx.mode() == Mode.LAZY) {
-            try {
-                mcaReader = AnvilRegionReader.open(mca);
-                mcaPresent = present(mcaReader);
-            } catch (IOException e) {
-                mcaOpenFailure = e;
-                mcaPresent = null;
-                ctx.log().log(Level.SEVERE, "Cannot read the header of " + mca + " (" + Quarantine.message(e)
-                        + "); chunks of this region that Strata has no record of cannot be read until it is repaired."
-                        + " The file is kept");
-            }
-            return;
+        if (ctx.mode() == Mode.STRATA_ONLY) {
+            // R26: ignoring it would regenerate terrain over chunks that exist only there, and that terrain would win
+            ctx.warnOnce("strata-only " + mca, "mode STRATA_ONLY: " + mca + " exists, so this region is served like"
+                    + " mode LAZY (chunks Strata has no record of are read from it, and it is deleted once Strata holds"
+                    + " everything it had). Convert the world with 'strata-cli convert' to leave no .mca file");
         }
-        String warning = "mode STRATA_ONLY ignores " + mca + "; chunks that are only in .mca files read as missing"
-                + " (convert the world with strata-cli, or use mode LAZY)";
-        if (ctx.strataOnlyWarned().compareAndSet(false, true)) {
-            ctx.log().warning(warning + ". Further ignored .mca files are logged at FINE level");
-        } else {
-            ctx.log().fine(warning);
-        }
-        try (AnvilRegionReader reader = AnvilRegionReader.open(mca)) {
-            mcaPresent = present(reader); // tombstones for these slots stay, in case the world goes back to LAZY
+        try {
+            mcaReader = AnvilRegionReader.open(mca);
+            mcaPresent = present(mcaReader);
         } catch (IOException e) {
+            mcaOpenFailure = e;
             mcaPresent = null;
+            ctx.log().log(Level.SEVERE, "Cannot read the header of " + mca + " (" + Quarantine.message(e)
+                    + "); chunks of this region that Strata has no record of cannot be read until it is repaired."
+                    + " The file is kept");
         }
     }
 
@@ -270,7 +283,7 @@ public final class RegionBridge {
         if (current.isPresent()) {
             return !current.get().tombstone();
         }
-        if (ctx.mode() != Mode.LAZY) {
+        if (!lazy) {
             return false;
         }
         if (mcaOpenFailure != null) {
@@ -312,7 +325,7 @@ public final class RegionBridge {
     }
 
     private byte @Nullable [] readMca(int localX, int localZ, int index, boolean serverRead) throws IOException {
-        if (ctx.mode() != Mode.LAZY) {
+        if (!lazy) {
             return null;
         }
         IOException headerFailure = mcaOpenFailure;
@@ -479,12 +492,23 @@ public final class RegionBridge {
         }
     }
 
+    /**
+     * Compacts the container if it asks for it. A tombstone is kept while the .mca has the chunk (it hides that copy),
+     * and while a {@code c.<x>.<z>.mcc} file of the chunk lies next to the region (it is what makes such a leftover dead
+     * data for strata-cli, ruling R17-c: a crash between the deletion of the .mca and of its .mcc files, or a tombstone
+     * that convert carried over).
+     */
     private void compactIfDue() {
         try {
             if (!container.needsCompaction()) {
                 return;
             }
-            boolean[] keep = mcaPresent;
+            boolean[] keep = mcaPresent == null ? null : mcaPresent.clone();
+            if (keep != null) {
+                for (int index : mccSlots()) { // one folder listing per compaction
+                    keep[index] = true;
+                }
+            }
             IntPredicate keepTombstone = keep == null ? i -> true : i -> keep[i]; // precomputed: runs under its lock
             container.compact(keepTombstone);
         } catch (IOException | RuntimeException e) {
@@ -502,7 +526,7 @@ public final class RegionBridge {
         }
         closed = true;
         try {
-            if (ctx.mode() == Mode.LAZY && mcaReader != null) {
+            if (lazy && mcaReader != null) {
                 retireMcaIfCovered();
             }
             compactIfDue();
@@ -527,7 +551,8 @@ public final class RegionBridge {
         try {
             int[] mcaChunks = reader.presentIndexes().toArray();
             if (mcaChunks.length == 0 && Files.size(mca) > ANVIL_HEADER_BYTES) {
-                ctx.log().warning(mca + " lists no chunks but holds data (a damaged header?); it is kept");
+                ctx.warnOnce("no chunks " + mca, mca + " lists no chunks but holds data (a damaged header?); it is"
+                        + " kept");
                 return;
             }
             if (ctx.quarantine().hasUnreadableMcaChunks(mca)) {
@@ -541,8 +566,9 @@ public final class RegionBridge {
             List<Path> externals = externalFiles();
             for (Path external : externals) {
                 if (!referenced(reader, external)) {
-                    ctx.log().warning(mca + " is fully stored in Strata, but " + external.getFileName()
-                            + " belongs to no chunk in its header (a damaged header?); both are kept");
+                    ctx.warnOnce("unreferenced " + external, mca + " is fully stored in Strata, but "
+                            + external.getFileName() + " belongs to no chunk in its header (a damaged header?); both"
+                            + " are kept");
                     return;
                 }
             }
@@ -582,7 +608,10 @@ public final class RegionBridge {
         return entry != null && !entry.corrupted() && (entry.tombstone() || ctx.quarantine().mark(file, index) == null);
     }
 
-    /** The record passes its checksum and its dictionary loads (it was verified by decoding when written). */
+    /**
+     * The record passes its checksum and its dictionary loads (it was verified by decoding when written); without
+     * {@code verify-writes} nothing verified it, so it is decoded here.
+     */
     private boolean strataRecordReadable(int index) {
         int x = index % SIDE;
         int z = index / SIDE;
@@ -593,15 +622,46 @@ public final class RegionBridge {
         if (entry.tombstone()) {
             return true;
         }
+        EncodedChunk chunk;
         try {
-            if (container.read(x, z) == null) {
+            chunk = container.read(x, z);
+            if (chunk == null) {
                 return false;
             }
         } catch (IOException e) {
             ctx.quarantine().readFailed(file, index, entry, where(index), e, false);
             return false;
         }
-        return entry.dictId() == 0 || dictionaryLoads(entry.dictId());
+        if (entry.dictId() != 0 && !dictionaryLoads(entry.dictId())) {
+            return false;
+        }
+        if (!ctx.config().verifyWrites()) {
+            try {
+                ChunkCodec.decode(chunk, ctx.dictionaries());
+            } catch (StrataFormatException e) {
+                ctx.quarantine().readFailed(file, index, entry, where(index),
+                        new StrataFormatException(where(index) + " does not decode: " + e.getMessage(), e), false);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** The slots that have a {@code c.<x>.<z>.mcc} file next to the region, whatever it is. */
+    private List<Integer> mccSlots() throws IOException {
+        List<Integer> slots = new ArrayList<>();
+        for (Path external : externalFiles()) {
+            Matcher m = MCC_NAME.matcher(String.valueOf(external.getFileName()));
+            if (m.matches()) {
+                try {
+                    slots.add(Math.floorMod(Integer.parseInt(m.group(2)), SIDE) * SIDE
+                            + Math.floorMod(Integer.parseInt(m.group(1)), SIDE));
+                } catch (NumberFormatException e) {
+                    // not a chunk's file
+                }
+            }
+        }
+        return slots;
     }
 
     private List<Path> externalFiles() throws IOException {

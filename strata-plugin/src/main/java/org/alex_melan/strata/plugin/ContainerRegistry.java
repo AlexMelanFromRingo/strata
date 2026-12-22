@@ -7,6 +7,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.container.RegionContainer;
 import org.jspecify.annotations.Nullable;
@@ -39,6 +40,8 @@ final class ContainerRegistry {
 
     private final Opener opener;
     private final Map<Path, Ref> open = new HashMap<>();
+    /** {@code open.size()}, readable without the lock: a close or compaction may hold it for long (/strata status). */
+    private final AtomicInteger openCount = new AtomicInteger();
 
     ContainerRegistry(Opener opener) {
         this.opener = Objects.requireNonNull(opener, "opener");
@@ -60,6 +63,7 @@ final class ContainerRegistry {
         if (ref == null) {
             ref = new Ref(opener.open(type, storageDir, regionX, regionZ, sync));
             open.put(key, ref);
+            openCount.set(open.size());
         } else if (ref.bridge.type() != type) {
             throw new IllegalArgumentException(key + " is open as " + ref.bridge.type() + ", not " + type);
         }
@@ -92,17 +96,20 @@ final class ContainerRegistry {
             return;
         }
         open.remove(key);
+        openCount.set(open.size());
         bridge.close();
     }
 
-    synchronized int openCount() {
-        return open.size();
+    /** Region files open now; never waits for the registry's lock. */
+    int openCount() {
+        return openCount.get();
     }
 
     /** Closes every open bridge regardless of references (tests, and a last resort). Returns the first failure. */
     synchronized void closeAll() throws IOException {
         List<Ref> refs = new ArrayList<>(open.values());
         open.clear();
+        openCount.set(0);
         IOException first = null;
         for (Ref ref : refs) {
             try {

@@ -5,7 +5,6 @@ import java.nio.file.Path;
 import java.util.EnumMap;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongSupplier;
 import java.util.logging.Logger;
 import org.alex_melan.strata.format.StorageType;
@@ -19,6 +18,9 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>The default dictionary of each storage type is resolved once, when the backend is created (which copies a bundled
  * dictionary into the world if needed); {@link DictionaryStore#defaultFor} re-reads files and must not run per chunk.
+ * The store restores bundled dictionaries ({@link DictionaryStore#forWorldRestoringBundled}): one that chunks need and
+ * that the world lacks, or whose world copy is damaged, is written back into {@code <world>/strata/dicts/} with a
+ * warning (ruling R25), so that the world stays self-contained.
  */
 public final class WorldBackend {
 
@@ -41,14 +43,15 @@ public final class WorldBackend {
             throws IOException {
         this.root = root.toAbsolutePath().normalize();
         this.config = Objects.requireNonNull(config, "config");
-        this.dictionaries = DictionaryStore.forWorld(this.root);
+        // R25: a bundled dictionary that has to stand in for a missing or damaged world copy is written back
+        this.dictionaries = DictionaryStore.forWorldRestoringBundled(this.root, log::warning);
         for (StorageType type : StorageType.values()) {
             @Nullable ZstdDictionary dict = dictionaries.defaultFor(type).orElse(null);
             encoders.put(type, new ChunkEncoder(type, config.zstdLevel(), dict, config.verifyWrites(), metrics));
         }
         this.quarantine = new Quarantine(this.root, config.onCorruptChunk(), shutdown, metrics, clock, log);
         this.context = new RegionBridge.Context(this.root, config.mode(), config, dictionaries, metrics, quarantine,
-                clock, log, new AtomicBoolean());
+                clock, log, java.util.concurrent.ConcurrentHashMap.newKeySet());
         this.registry = new ContainerRegistry((type, dir, x, z, sync) ->
                 RegionBridge.open(context, type, encoders.get(type), dir, x, z, sync));
     }

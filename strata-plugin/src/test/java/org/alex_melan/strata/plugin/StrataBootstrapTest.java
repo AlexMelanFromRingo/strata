@@ -205,6 +205,23 @@ class StrataBootstrapTest {
         }
     }
 
+    @Test
+    void anUnreadableFolderThatStrataNeverWritesDoesNotKeepAStaleGuard() throws IOException {
+        // R27: the world is its own mount (lost+found) and has no Strata data any more: the stale guard goes
+        Files.delete(world.resolve("dimensions/minecraft/overworld/region/r.0.0.strata"));
+        Path lostAndFound = Files.createDirectories(world.resolve("lost+found"));
+        try {
+            org.junit.jupiter.api.Assumptions.assumeTrue(PluginGlueTest.lockOut(lostAndFound), "permissions");
+
+            bootstrap(TESTED_BUILD);
+
+            assertThat(WorldGuard.isArmed(world)).isFalse();
+            assertThat(log.warnings()).isEmpty();
+        } finally {
+            PluginGlueTest.unlock(lostAndFound);
+        }
+    }
+
     // ---- ruling R18: a world another server holds -----------------------------------------------------------------
 
     @Test

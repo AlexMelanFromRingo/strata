@@ -3,7 +3,9 @@
 # How worlds are stored:
 #   LAZY        - every chunk the server writes goes to Strata (.strata files); chunks Strata does not have yet are
 #                 read from the world's .mca files, which are deleted once Strata holds everything they had.
-#   STRATA_ONLY - only .strata files are used; .mca files are ignored.
+#   STRATA_ONLY - for worlds converted with strata-cli: only .strata files are used. A region whose .mca file
+#                 still exists is served like LAZY all the same (its chunks are read, not regenerated; a warning
+#                 names the file): to really leave .mca data behind, convert the world, or delete those files.
 #   OFF         - Strata does nothing. Refused (the server stops) while a world holds Strata data.
 mode: LAZY
 

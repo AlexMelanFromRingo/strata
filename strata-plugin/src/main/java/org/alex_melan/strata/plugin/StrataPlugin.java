@@ -75,10 +75,17 @@ public final class StrataPlugin extends JavaPlugin {
         saveDefaultConfig();
         StrataConfig config;
         try {
-            config = StrataConfig.from(getConfig());
-        } catch (StrataConfig.InvalidConfigException e) {
-            refuse("plugins/Strata/config.yml: " + e.getMessage(), shutdown);
+            // Read as the bootstrapper reads it: Bukkit's getConfig() would answer a file that is not valid YAML with
+            // the jar's defaults (mode LAZY, every world), which the bootstrapper refused to run on.
+            config = loadConfig(getDataFolder().toPath().resolve("config.yml"), "plugins/Strata/config.yml");
+        } catch (ConfigProblem e) {
+            refuse(e.getMessage(), shutdown);
             return;
+        }
+        List<String> unknown = StrataConfig.unknownKeys(getConfig());
+        if (!unknown.isEmpty()) {
+            log.warning("plugins/Strata/config.yml: unknown key(s) " + String.join(", ", unknown) + " are ignored"
+                    + " (misspelled?); the settings they were meant for keep their defaults");
         }
 
         ServerBuildInfo build = ServerBuildInfo.buildInfo();
@@ -95,9 +102,10 @@ public final class StrataPlugin extends JavaPlugin {
             List<Path> protect = worldsToProtect();
             if (!protect.isEmpty()) {
                 keepArmed(protect, log);
-                stopper(log, shutdown).stop("Strata: 'mode' is OFF, but the worlds hold Strata data, which the server"
-                        + " cannot read without Strata (their chunks would be regenerated). Set 'mode' to LAZY or"
-                        + " STRATA_ONLY, or convert the worlds back with 'strata-cli export' first");
+                stopper(log, shutdown).stop("Strata: 'mode' is OFF, but the worlds hold Strata data ("
+                        + describeWorlds(protect) + "), which the server cannot read without Strata (their chunks"
+                        + " would be regenerated). Set 'mode' to LAZY or STRATA_ONLY, or convert the world back with"
+                        + " 'strata-cli export' first");
             } else {
                 log.info("'mode' is OFF: Strata does nothing");
             }
@@ -148,8 +156,9 @@ public final class StrataPlugin extends JavaPlugin {
         List<Path> protect = worldsToProtect();
         if (!protect.isEmpty()) {
             keepArmed(protect, getLogger());
-            stopper(getLogger(), shutdown).stop("Strata cannot start: " + reason + ". The worlds hold Strata data and"
-                    + " must not be opened without Strata (their chunks would be regenerated)");
+            stopper(getLogger(), shutdown).stop("Strata cannot start: " + reason + ". The worlds hold Strata data ("
+                    + describeWorlds(protect) + ") and must not be opened without Strata (their chunks would be"
+                    + " regenerated)");
         } else {
             getLogger().severe("Strata is disabled: " + reason);
             getServer().getPluginManager().disablePlugin(this);
@@ -224,14 +233,57 @@ public final class StrataPlugin extends JavaPlugin {
         roots.forEach(guard::protect);
     }
 
-    /** The worlds of the world container that hold Strata data, and the one the bootstrapper lifted the guard of. */
+    /**
+     * The world the server opens if it holds Strata data, and the one the bootstrapper lifted the guard of (ruling R27:
+     * not every folder of the world container; a backup copy next to the world is not opened).
+     */
     private List<Path> worldsToProtect() {
-        List<Path> roots = new java.util.ArrayList<>(
-                worldsWithStrataData(Bukkit.getWorldContainer().toPath(), GuardLog.of(getLogger())));
+        List<Path> roots = new java.util.ArrayList<>(worldsWithStrataData(Bukkit.getWorldContainer().toPath(),
+                worldTheServerOpens().orElse(null), GuardLog.of(getLogger())));
         if (handover != null && handover.disarmedRoot() != null && !roots.contains(handover.disarmedRoot())) {
             roots.add(handover.disarmedRoot());
         }
         return roots;
+    }
+
+    /** The folder of the world the server opens (all its dimensions), as the bootstrapper found it, or as it is now. */
+    private Optional<Path> worldTheServerOpens() {
+        if (handover != null && handover.launch() != null) {
+            return Optional.of(handover.launch().worldRoot());
+        }
+        try {
+            return Optional.of(ServerLaunch.current().worldRoot());
+        } catch (ServerLaunch.UnknownLaunchException e) {
+            return Optional.empty(); // every world of the container is then looked at
+        }
+    }
+
+    /** A problem with {@code config.yml}: it cannot be read, is not valid YAML, or holds a value Strata cannot use. */
+    static final class ConfigProblem extends Exception {
+        private static final long serialVersionUID = 1L;
+
+        ConfigProblem(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    /**
+     * {@code config.yml} exactly as the bootstrapper reads it ({@link StrataBootstrap#readConfig}).
+     *
+     * @param name how messages name the file
+     */
+    static StrataConfig loadConfig(Path file, String name) throws ConfigProblem {
+        try {
+            return StrataBootstrap.readConfig(file);
+        } catch (IOException | org.bukkit.configuration.InvalidConfigurationException
+                | StrataConfig.InvalidConfigException e) {
+            throw new ConfigProblem(name + ": " + e.getMessage(), e);
+        }
+    }
+
+    /** {@code 'world' (/srv/world)}, comma-separated: which worlds a stop message is about (R27). */
+    static String describeWorlds(List<Path> roots) {
+        return String.join(", ", roots.stream().map(r -> "'" + r.getFileName() + "' (" + r + ")").toList());
     }
 
     /** The folder of the server's first world, whose {@code level.dat} the server writes. */
@@ -271,22 +323,28 @@ public final class StrataPlugin extends JavaPlugin {
         }
     }
 
-    /** Whether any world in the world container holds {@code .strata} files (see {@link #worldsWithStrataData}). */
-    static boolean worldsHoldStrataData(Path container, GuardLog log) {
-        return !worldsWithStrataData(container, log).isEmpty();
+    /** Whether a world the server opens holds {@code .strata} files (see {@link #worldsWithStrataData}). */
+    static boolean worldsHoldStrataData(Path container, @Nullable Path mainWorld, GuardLog log) {
+        return !worldsWithStrataData(container, mainWorld, log).isEmpty();
     }
 
     /**
-     * The worlds in the world container that hold {@code .strata} files: folders with {@code level.dat} directly in the
-     * container, searched to any depth (dimensions, storage folders) except their own {@code strata/} folder
-     * ({@link GuardKeeper#holdsStrataData}). A world that cannot be searched counts as holding them, and is logged.
+     * The worlds the server opens that hold {@code .strata} files (ruling R27): the world it opens first,
+     * {@code mainWorld}, which in Paper 26.x holds every world as a dimension; if that is not known, every folder with
+     * {@code level.dat} directly in the container. Only the storage folders a server with Strata writes are looked at
+     * ({@link GuardKeeper#holdsStrataData}); a world whose storage folders cannot be read counts as holding them, and
+     * is logged.
      */
-    static List<Path> worldsWithStrataData(Path container, GuardLog log) {
+    static List<Path> worldsWithStrataData(Path container, @Nullable Path mainWorld, GuardLog log) {
         List<Path> worlds;
-        try (Stream<Path> children = Files.list(container)) {
-            worlds = children.filter(p -> Files.isRegularFile(p.resolve("level.dat"))).sorted().toList();
-        } catch (IOException e) {
-            return List.of();
+        if (mainWorld != null) {
+            worlds = Files.isRegularFile(mainWorld.resolve("level.dat")) ? List.of(mainWorld) : List.of();
+        } else {
+            try (Stream<Path> children = Files.list(container)) {
+                worlds = children.filter(p -> Files.isRegularFile(p.resolve("level.dat"))).sorted().toList();
+            } catch (IOException e) {
+                return List.of();
+            }
         }
         List<Path> holding = new java.util.ArrayList<>();
         for (Path world : worlds) {

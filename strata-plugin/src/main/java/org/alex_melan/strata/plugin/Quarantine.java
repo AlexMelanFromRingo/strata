@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongSupplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import org.alex_melan.strata.format.MissingDictionaryException;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.codec.CodecId;
 import org.alex_melan.strata.format.container.ChunkEntry;
@@ -53,6 +54,10 @@ import org.jspecify.annotations.Nullable;
  * itself is the preserved copy, and {@link RegionBridge} never deletes it while it holds such a chunk.
  *
  * <p>With {@code on-corrupt-chunk: shutdown} the server is asked to stop on the first undecodable read of the world.
+ * A chunk whose dictionary cannot be resolved ({@link MissingDictionaryException}) stops the server whatever the
+ * setting (controller ruling R25): it is not damage to one chunk but to every chunk that uses the dictionary. Either
+ * way the read has failed, so Paper generates the chunk anew and may save it while the server stops; the stored record
+ * is then quarantined first, as always.
  */
 final class Quarantine {
 
@@ -122,7 +127,7 @@ final class Quarantine {
         metrics.recordError();
         log.log(Level.SEVERE, where + " could not be read (" + message(error) + "), but the slot had already been"
                 + " written again before the failure was known; the unreadable version could not be quarantined");
-        applyPolicy(where, serverRead);
+        applyPolicy(where, error, serverRead);
     }
 
     /** A chunk of an {@code .mca} file (lazy mode) could not be read; the file must be kept. */
@@ -136,16 +141,38 @@ final class Quarantine {
         metrics.recordError();
         log.log(Level.SEVERE, where + " cannot be read: " + message(error) + ". If the server regenerates the"
                 + " chunk, the stored data is copied to " + dir + " before it is replaced");
-        applyPolicy(where, serverRead);
+        applyPolicy(where, error, serverRead);
     }
 
-    private void applyPolicy(String where, boolean serverRead) {
-        if (serverRead && policy == CorruptChunkPolicy.SHUTDOWN && shutdownRequested.compareAndSet(false, true)) {
+    /**
+     * Stops the server, once, for a failed read by the server: with {@code on-corrupt-chunk: shutdown}, and for a
+     * dictionary that cannot be resolved whatever the setting (ruling R25: every chunk compressed with it would be
+     * regenerated in turn, as players walk).
+     */
+    private void applyPolicy(String where, IOException error, boolean serverRead) {
+        if (!serverRead) {
+            return;
+        }
+        boolean missingDictionary = MissingDictionaryException.isCauseOf(error);
+        if (!missingDictionary && policy != CorruptChunkPolicy.SHUTDOWN) {
+            return;
+        }
+        if (!shutdownRequested.compareAndSet(false, true)) {
+            return;
+        }
+        String meanwhile = "Paper has generated that chunk anew, and it may be saved while the server stops; the"
+                + " stored data is then copied to " + dir + " first";
+        if (missingDictionary) {
+            shutdown.shutdown("Strata: " + where + " needs a zstd dictionary that cannot be found or loaded ("
+                    + message(error) + "). Every chunk compressed with it would fail to read and be generated anew,"
+                    + " so the server is stopped, whatever 'on-corrupt-chunk' says. " + meanwhile + ". Restore "
+                    + dir.resolveSibling("dicts") + " from a backup (or use the Strata version whose jar bundles that"
+                    + " dictionary), then start the server again");
+        } else {
             shutdown.shutdown("Strata: stored data of " + where + " cannot be read, and 'on-corrupt-chunk' is"
-                    + " shutdown, so the server is stopped before the chunk can be regenerated. Run"
-                    + " 'strata-cli verify' on the world, restore the region from a backup, or set"
-                    + " 'on-corrupt-chunk: quarantine' to let the server regenerate it (the old data is then kept in "
-                    + dir + ")");
+                    + " shutdown, so the server is stopped. " + meanwhile + ". Run 'strata-cli verify' on the world"
+                    + " and restore the region from a backup, or set 'on-corrupt-chunk: quarantine' to let the server"
+                    + " go on and regenerate such chunks (the old data is then kept in " + dir + ")");
         }
     }
 

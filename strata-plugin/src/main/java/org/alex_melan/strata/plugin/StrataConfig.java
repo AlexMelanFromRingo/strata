@@ -20,7 +20,7 @@ import org.jspecify.annotations.Nullable;
  * @param checkpointEvery {@code checkpoint-every}: records between automatic checkpoints of a region file, at least 1
  * @param compactionGarbageRatio {@code compaction.garbage-ratio}: share of dead bytes (0..1) that triggers compaction
  * @param compactionMinGarbageBytes {@code compaction.min-garbage-bytes}: dead bytes needed before compaction, at least 0
- * @param worlds {@code worlds}: names of the worlds Strata is installed into; {@code "*"} means all
+ * @param worlds {@code worlds}: names of the worlds Strata is installed into, without case; {@code "*"} means all
  * @param paperCompatibility {@code paper-compatibility}: strict, fingerprint or allow-untested
  * @param onCorruptChunk {@code on-corrupt-chunk}: quarantine or shutdown
  */
@@ -72,6 +72,10 @@ public record StrataConfig(
         }
         double ratio = decimal(c, "compaction.garbage-ratio", d.compactionGarbageRatio(), 0, 1);
         long minGarbage = integer(c, "compaction.min-garbage-bytes", d.compactionMinGarbageBytes(), 0, Long.MAX_VALUE);
+        if (ratio == 0 && minGarbage == 0) {
+            throw new InvalidConfigException("'compaction.garbage-ratio' and 'compaction.min-garbage-bytes' are both 0,"
+                    + " which would rewrite a region file after every write; set at least one of them above 0");
+        }
         List<String> worlds = worlds(c.get("worlds"), d.worlds());
         Compatibility compatibility = named(c.get("paper-compatibility"), "paper-compatibility",
                 Compatibility.class, d.paperCompatibility());
@@ -81,9 +85,28 @@ public record StrataConfig(
                 onCorrupt);
     }
 
-    /** Whether Strata is installed into the world with this name. */
+    /** Whether Strata is installed into the world with this name; names are compared without case, everywhere. */
     public boolean appliesTo(String worldName) {
-        return worlds.contains("*") || worlds.contains(worldName);
+        return worlds.stream().anyMatch(w -> w.equals("*") || w.equalsIgnoreCase(worldName));
+    }
+
+    /** The keys {@link #from} reads, with those of the {@code compaction} section; {@code debug} is the command's. */
+    private static final java.util.Set<String> KNOWN_KEYS = java.util.Set.of("mode", "zstd-level", "verify-writes",
+            "checkpoint-every", "compaction", "compaction.garbage-ratio", "compaction.min-garbage-bytes", "worlds",
+            "paper-compatibility", "on-corrupt-chunk", "debug");
+
+    /**
+     * The keys of {@code c} that Strata does not know (a typo would otherwise silently leave a setting at its default),
+     * in file order, those of the {@code compaction} section as {@code compaction.<key>}.
+     */
+    public static List<String> unknownKeys(ConfigurationSection c) {
+        List<String> unknown = new ArrayList<>();
+        for (String key : c.getKeys(true)) {
+            if (!KNOWN_KEYS.contains(key)) {
+                unknown.add(key);
+            }
+        }
+        return unknown;
     }
 
     /** Container tuning for a region file; {@code sync} comes from Paper's {@code sync-chunk-writes}. */
