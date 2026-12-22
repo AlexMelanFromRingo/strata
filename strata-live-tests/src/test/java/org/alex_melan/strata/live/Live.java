@@ -19,7 +19,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -157,11 +159,7 @@ final class Live {
             }
             RegionCoords r = RegionFileNames.parse(file.getFileName().toString(), "strata").orElseThrow();
             try (RegionContainer c = RegionContainer.openReadOnly(file, r.x(), r.z())) {
-                for (int index : c.presentIndexes().toArray()) {
-                    ChunkEntry e = c.entry(index % 32, index / 32).orElseThrow();
-                    if (e.tombstone()) {
-                        continue;
-                    }
+                for (int index : c.presentIndexes().toArray()) { // chunks only: tombstones are not "present"
                     chunks.put(key(world, file.getParent(), r.x(), r.z(), index),
                             ChunkCodec.decode(c.read(index % 32, index / 32), dicts));
                 }
@@ -188,22 +186,29 @@ final class Live {
     }
 
     /**
-     * What a server with Strata in LAZY mode reads, by {@link #key}: per slot the latest Strata record (a chunk; a
-     * tombstone means no chunk), else the chunk of the region's {@code .mca}.
+     * What a server with Strata in LAZY mode reads, by {@link #key} (the plugin's {@code RegionBridge} rule, which the
+     * CLI follows since R17): per slot the latest Strata record wins (a chunk; a tombstone means no chunk, even where
+     * the region's {@code .mca} still has one), else the chunk of the region's {@code .mca}. Every slot is visited
+     * through {@link RegionContainer#entry}: {@link RegionContainer#presentIndexes} leaves tombstones out.
+     *
+     * @throws AssertionError if a slot's latest record is corrupted (the world has no defined content there)
      */
     static Map<String, byte[]> effectiveChunks(Path world) throws IOException {
         Map<String, byte[]> chunks = new TreeMap<>(readAllMca(world));
         DictionaryStore dicts = DictionaryStore.forWorld(world);
-        for (Path file : files(world, ".strata")) {
-            if (file.startsWith(world.resolve("strata"))) {
-                continue;
-            }
+        for (Path file : strataRegionFiles(world)) {
             RegionCoords r = RegionFileNames.parse(file.getFileName().toString(), "strata").orElseThrow();
             try (RegionContainer c = RegionContainer.openReadOnly(file, r.x(), r.z())) {
-                for (int index : c.presentIndexes().toArray()) {
-                    ChunkEntry e = c.entry(index % 32, index / 32).orElseThrow();
+                for (int index = 0; index < 1024; index++) {
+                    Optional<ChunkEntry> entry = c.entry(index % 32, index / 32);
+                    if (entry.isEmpty()) {
+                        continue; // no record: the .mca chunk, if any, stays
+                    }
                     String key = key(world, file.getParent(), r.x(), r.z(), index);
-                    if (e.tombstone()) {
+                    if (entry.get().corrupted()) {
+                        throw new AssertionError(key + ": corrupted record");
+                    }
+                    if (entry.get().tombstone()) {
                         chunks.remove(key);
                     } else {
                         chunks.put(key, ChunkCodec.decode(c.read(index % 32, index / 32), dicts));
@@ -212,6 +217,28 @@ final class Live {
             }
         }
         return chunks;
+    }
+
+    /** The slots whose latest Strata record is a tombstone, by {@link #key}. */
+    static Set<String> tombstones(Path world) throws IOException {
+        Set<String> keys = new TreeSet<>();
+        for (Path file : strataRegionFiles(world)) {
+            RegionCoords r = RegionFileNames.parse(file.getFileName().toString(), "strata").orElseThrow();
+            try (RegionContainer c = RegionContainer.openReadOnly(file, r.x(), r.z())) {
+                for (int index = 0; index < 1024; index++) {
+                    if (c.entry(index % 32, index / 32).map(ChunkEntry::tombstone).orElse(false)) {
+                        keys.add(key(world, file.getParent(), r.x(), r.z(), index));
+                    }
+                }
+            }
+        }
+        return keys;
+    }
+
+    /** The {@code .strata} region files of the world, outside Strata's own folder. */
+    private static List<Path> strataRegionFiles(Path world) throws IOException {
+        Path own = world.resolve("strata");
+        return files(world, ".strata").stream().filter(p -> !p.startsWith(own)).toList();
     }
 
     /**

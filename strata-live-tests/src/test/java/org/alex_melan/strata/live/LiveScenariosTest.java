@@ -16,6 +16,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import java.util.zip.Deflater;
@@ -854,7 +855,7 @@ class LiveScenariosTest {
      * ({@code --universe} pointing at A's folder). B's bootstrapper must leave the world exactly as it is (it is A's),
      * B must not start, and A's {@code level.dat} must stay armed and byte for byte the same.
      */
-    @Order(12)
+    @Order(13)
     @ParameterizedTest(name = "{0}")
     @MethodSource("versions")
     void aSecondServerLeavesAHeldWorldAlone(Paper paper) throws Exception {
@@ -900,7 +901,7 @@ class LiveScenariosTest {
      * L9: {@code worlds: [world]} while the nether holds Strata data: the bootstrapper keeps the guard and Paper
      * refuses the world.
      */
-    @Order(13)
+    @Order(14)
     @ParameterizedTest(name = "{0}")
     @MethodSource("versions")
     void excludedWorldWithDataKeepsTheGuard(Paper paper) throws Exception {
@@ -928,7 +929,7 @@ class LiveScenariosTest {
      * {@code worlds}, its Strata data keeps the whole world protected: the bootstrapper refuses and Paper does not open
      * it (Paper 26.x keeps API worlds in the main world, {@code dimensions/minecraft/arena}).
      */
-    @Order(14)
+    @Order(15)
     @ParameterizedTest(name = "{0}")
     @MethodSource("versions")
     void worldsCreatedByPluginsGetStrataBeforeTheirFirstChunk(Paper paper) throws Exception {
@@ -980,7 +981,7 @@ class LiveScenariosTest {
      * Checklist 17: {@code mode: OFF} on an UNARMED world with Strata data: the plugin arms it and halts the JVM
      * (exit code 1) before "Done", with the reason flushed to {@code logs/latest.log}.
      */
-    @Order(15)
+    @Order(16)
     @ParameterizedTest(name = "{0}")
     @MethodSource("versions")
     void modeOffOnAnUnarmedStrataWorldHalts(Paper paper) throws Exception {
@@ -1002,7 +1003,7 @@ class LiveScenariosTest {
      * {@code default.properties} names a dictionary that does not exist): halt with exit code 1 before "Done", the
      * reason in {@code logs/latest.log}, the world armed, no {@code .mca}.
      */
-    @Order(16)
+    @Order(17)
     @ParameterizedTest(name = "{0}")
     @MethodSource("versions")
     void brokenDictionaryHaltsBeforeDone(Paper paper) throws Exception {
@@ -1031,7 +1032,7 @@ class LiveScenariosTest {
      * deleted must have been copied to {@code strata/quarantine/} first ("quarantine gap" instrument). No class
      * loading failure at the shutdown save.
      */
-    @Order(17)
+    @Order(18)
     @ParameterizedTest(name = "{0}")
     @MethodSource("versions")
     void damagedRecordsAreQuarantinedBeforeTheyAreOverwritten(Paper paper) throws Exception {
@@ -1068,7 +1069,7 @@ class LiveScenariosTest {
      * ({@code Bukkit.shutdown()} from Paper's I/O or compression thread); the shutdown save quarantines before it
      * overwrites; no class loading failure after Paper closed the plugin's class loader.
      */
-    @Order(18)
+    @Order(19)
     @ParameterizedTest(name = "{0}")
     @MethodSource("versions")
     void corruptChunkShutdownPolicyStopsTheServer(Paper paper) throws Exception {
@@ -1103,7 +1104,7 @@ class LiveScenariosTest {
      * property, only the first the flag. JFR's {@code jdk.FileForce} events count {@code force()} calls on
      * {@code .strata} files: about one per chunk written when Paper syncs, few (checkpoints, flushes) when it does not.
      */
-    @Order(19)
+    @Order(20)
     @ParameterizedTest(name = "{0}")
     @MethodSource("versions")
     void syncChunkWritesReachesStrata(Paper paper) throws Exception {
@@ -1148,7 +1149,7 @@ class LiveScenariosTest {
      * Checklist 16 (ruling R16): a plugin enabled into a running server ({@code /reload}) that refuses (here: an
      * invalid {@code config.yml}) while the worlds hold Strata data must stop the server gracefully, never halt it.
      */
-    @Order(20)
+    @Order(21)
     @ParameterizedTest(name = "{0}")
     @MethodSource("versions")
     void reloadIntoARunningServerNeverHalts(Paper paper) throws Exception {
@@ -1178,7 +1179,7 @@ class LiveScenariosTest {
     // =================================================================================================================
 
     /** L12: a world armed by a 26.1.2 run is refused by plain 26.3 (its data fixer keeps {@code Version.Series}). */
-    @Order(21)
+    @Order(22)
     @Test
     void worldArmedOn26_1_2IsRefusedByPlain26_3() throws Exception {
         assumeTrue(selected("26.1.2") && selected("26.3"), "needs both versions");
@@ -1202,7 +1203,7 @@ class LiveScenariosTest {
      * {@code strata convert}, starts on Paper with Strata: Paper's migration of the nether and the end runs while the
      * guard is lifted.
      */
-    @Order(22)
+    @Order(23)
     @ParameterizedTest(name = "{0}")
     @MethodSource("versions")
     void vanillaWorldConvertedByTheCliStartsWithStrata(Paper paper) throws Exception {
@@ -1257,7 +1258,7 @@ class LiveScenariosTest {
      * <p>Fails on HEAD 8e0d411: the CLI treats every {@code .mca}/{@code .strata} pair as an interrupted conversion
      * that must hold identical chunks (escalated in the Task 13 report).
      */
-    @Order(23)
+    @Order(24)
     @ParameterizedTest(name = "{0}")
     @MethodSource("versions")
     void cliHandlesALazilyMigratedWorld(Paper paper) throws Exception {
@@ -1266,6 +1267,10 @@ class LiveScenariosTest {
         Path world = dir.resolve("world");
         Live.copyTree(requireSnapshot(paper, LAZY_WORLD), world);
         Map<String, byte[]> effective = Live.effectiveChunks(world);
+        Set<String> hidden = new TreeSet<>(Live.tombstones(world));
+        hidden.retainAll(Live.readAllMca(world).keySet()); // tombstones that hide an .mca copy
+        Live.note(paper.version(), scenario, hidden.size() + " .mca chunks hidden by Strata tombstones: "
+                + hidden.stream().limit(5).toList());
         Live.CliResult verify = Live.cli(dir, "verify", world.toString());
         Live.note(paper.version(), scenario, "strata verify: exit " + verify.exitCode() + ": "
                 + verify.output().lines().limit(6).toList());
@@ -1278,8 +1283,95 @@ class LiveScenariosTest {
         assertThat(Live.files(world, ".strata")).isEmpty();
         Map<String, byte[]> mca = Live.readAllMca(world);
         assertThat(mca.keySet()).isEqualTo(effective.keySet());
+        assertThat(hidden.stream().filter(mca::containsKey).toList()).as("chunks hidden by tombstones").isEmpty();
         for (Map.Entry<String, byte[]> e : effective.entrySet()) {
             assertThat(mca.get(e.getKey())).as(e.getKey()).isEqualTo(e.getValue());
+        }
+    }
+
+    /**
+     * A Strata tombstone over an {@code .mca} copy, made on purpose (E1 follow-up): in a LAZY world that Paper stored
+     * in {@code .mca} files, the entities of one chunk are killed, so Paper saves its entity chunk as a DELETE and
+     * Strata writes a tombstone (R11) while the region's entities {@code .mca} still holds the old entities.
+     * {@code strata verify} and {@code strata export} must keep that chunk deleted: the exported {@code .mca} has no
+     * such chunk, and every other chunk is exactly what the LAZY world held.
+     */
+    @Order(25)
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("versions")
+    void deletedEntitiesStayDeletedThroughTheCli(Paper paper) throws Exception {
+        String scenario = "tombstoneThroughExport";
+        try (PaperServer server = fromSnapshot(paper, "tombstone", MCA_WORLD)) {
+            Path world = server.world();
+            Path entities = Live.overworld(world, StorageType.ENTITIES);
+            String target = null;
+            for (Map.Entry<String, byte[]> e : Live.readAllMca(world).entrySet()) {
+                boolean entityChunk = e.getKey().startsWith(world.relativize(entities) + "|");
+                if (entityChunk && Live.nbt(e.getValue()).get("Entities")
+                        instanceof org.alex_melan.strata.format.nbt.ListTag list && !list.isEmpty()) {
+                    target = e.getKey();
+                    break;
+                }
+            }
+            assertThat(target).as("an entity chunk with entities in the .mca world").isNotNull();
+            long chunk = chunkOf(target);
+            int bx = (int) (chunk >> 32) * 16;
+            int bz = (int) chunk * 16;
+            String box = "x=" + bx + ",y=-64,z=" + bz + ",dx=15,dy=383,dz=15";
+            Pattern test = Pattern.compile("Test (passed|failed)");
+
+            server.start(true);
+            server.awaitStarted(START);
+            server.command("forceload add " + bx + " " + bz);
+            server.awaitLog(Pattern.compile("(?i)force ?load"), Duration.ofMinutes(1));
+            boolean loaded = false;
+            for (int i = 0; i < 60 && !loaded; i++) {
+                server.command("execute if entity @e[type=!player," + box + "]");
+                loaded = server.awaitLog(test, Duration.ofMinutes(1)).group(1).equals("passed");
+                if (!loaded) {
+                    PaperServer.sleep(1000);
+                }
+            }
+            assertThat(loaded).as("the chunk's entities are loaded").isTrue();
+            int emptyInARow = 0;
+            for (int i = 0; i < 20 && emptyInARow < 2; i++) {
+                server.command("kill @e[type=!player," + box + "]");
+                PaperServer.sleep(1500); // dying mobs drop their loot; the next round kills it
+                server.command("execute if entity @e[type=!player," + box + "]");
+                emptyInARow = server.awaitLog(test, Duration.ofMinutes(1)).group(1).equals("failed")
+                        ? emptyInARow + 1 : 0;
+            }
+            assertThat(emptyInARow).as("no entity left in the chunk").isEqualTo(2);
+            server.command("forceload remove all");
+            server.awaitLog(Pattern.compile("(?i)force ?load|unmarked"), Duration.ofMinutes(1));
+            PaperServer.sleep(3000);
+            Live.saveAllFlush(server);
+            assertThat(server.stop()).isZero();
+            assertNoForbiddenLines(server, List.of());
+
+            Set<String> tombstones = Live.tombstones(world);
+            Map<String, byte[]> mcaBefore = Live.readAllMca(world);
+            Live.note(paper.version(), scenario, "killed the entities of " + target + " (blocks " + bx + ", " + bz
+                    + "); tombstone written: " + tombstones.contains(target) + "; .mca copy still there: "
+                    + mcaBefore.containsKey(target) + "; " + tombstones.size() + " tombstones in the world");
+            assertThat(tombstones).as("Paper's DELETE became a tombstone").contains(target);
+            assertThat(mcaBefore).as("the entities .mca still holds the old chunk").containsKey(target);
+            Map<String, byte[]> effective = Live.effectiveChunks(world);
+            assertThat(effective).doesNotContainKey(target);
+
+            Live.CliResult verify = Live.cli(server.dir(), "verify", world.toString());
+            assertThat(verify.exitCode()).as(verify.output()).isZero();
+            Live.CliResult export = Live.cli(server.dir(), "export", world.toString());
+            Live.note(paper.version(), scenario, "strata verify: exit " + verify.exitCode() + "; strata export: exit "
+                    + export.exitCode() + ": " + export.output().lines().limit(3).toList());
+            assertThat(export.exitCode()).as(export.output()).isZero();
+            assertThat(Live.files(world, ".strata")).isEmpty();
+            Map<String, byte[]> mca = Live.readAllMca(world);
+            assertThat(mca).as("the deleted chunk stays deleted after export").doesNotContainKey(target);
+            assertThat(mca.keySet()).isEqualTo(effective.keySet());
+            for (Map.Entry<String, byte[]> e : effective.entrySet()) {
+                assertThat(mca.get(e.getKey())).as(e.getKey()).isEqualTo(e.getValue());
+            }
         }
     }
 
