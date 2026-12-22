@@ -1,6 +1,5 @@
 package org.alex_melan.strata.format.container;
 
-import static java.nio.file.StandardOpenOption.READ;
 import static org.alex_melan.strata.format.container.RecordCodec.RECORD_HEADER_BYTES;
 
 import java.io.EOFException;
@@ -17,7 +16,7 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * File I/O helpers for {@link RegionContainer} and its helpers: positional whole-buffer reads and writes, checks of
- * records on disk, directory sync.
+ * records on disk.
  */
 final class RecordIo {
 
@@ -146,22 +145,6 @@ final class RecordIo {
             base += n - 3; // a magic number may straddle two windows
         }
         return -1;
-    }
-
-    /**
-     * Makes a change to the directory holding {@code file} (a new file, a rename, a deletion) durable. Best effort:
-     * some platforms (Windows) cannot open a directory as a channel, and a failure here must not fail the caller.
-     */
-    static void syncDirectory(Path file) {
-        Path dir = file.toAbsolutePath().getParent();
-        if (dir == null) {
-            return;
-        }
-        try (FileChannel d = FileChannel.open(dir, READ)) {
-            d.force(true);
-        } catch (IOException | UnsupportedOperationException e) {
-            // Not supported here; the file data itself is already forced.
-        }
     }
 
     /** Closes {@code ch}, recording a failure on {@code primary} instead of throwing it. */

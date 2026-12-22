@@ -792,7 +792,7 @@ class RegionContainerCrashTest {
             region.write(1, 0, filled('b', 100), 1);
 
             assertThat(fs.events()).containsExactly(
-                    "write 0 " + HEADER, "force", // once, at creation: one fsync per new region file
+                    "write 0 " + HEADER, "force", "force folder", // once, at creation of the region file
                     "write " + HEADER + " " + RECORD_HEADER, "write " + (HEADER + RECORD_HEADER) + " 100",
                     "write " + (HEADER + RECORD_HEADER + 100) + " " + RECORD_HEADER,
                     "write " + (HEADER + 2 * RECORD_HEADER + 100) + " 100");

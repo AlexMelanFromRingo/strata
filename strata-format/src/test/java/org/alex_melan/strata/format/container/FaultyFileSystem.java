@@ -7,6 +7,7 @@ import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.ReadableByteChannel;
 import java.nio.channels.WritableByteChannel;
+import java.nio.file.Files;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -27,7 +28,10 @@ import java.util.function.IntPredicate;
  *       the middle of file I/O). The wrapper channel itself stays open;
  *   <li>{@link #failNextWriteAt(long, int)}: the next write at exactly that file position writes that many bytes for
  *       real and then throws;
- *   <li>{@link #failForceAfter(int)}: a {@code force} throws (what an I/O error during fsync looks like).
+ *   <li>{@link #failForceAfter(int)}: a {@code force} of a file throws (what an I/O error during fsync looks like);
+ *   <li>{@link #failFolderForce(int)}: that many forces of a folder throw;
+ *   <li>{@link #failNextMove()}: the next replacement of a file by another throws and moves nothing;
+ *   <li>{@link #failOpenAfter(int)}: a file cannot be opened.
  * </ul>
  *
  * Each fault fires once and disarms itself.
@@ -48,6 +52,10 @@ final class FaultyFileSystem implements RegionContainer.ChannelFactory {
     private long bytesRead;
     /** Forces that still succeed before one fails; negative when disarmed. */
     private int forcesBeforeFailure = -1;
+    private int folderForceFailures;
+    private boolean moveFails;
+    /** Files that can still be opened before one cannot; negative when disarmed. */
+    private int opensBeforeFailure = -1;
     private final List<String> events = new ArrayList<>();
     private final List<Op> journal = new ArrayList<>();
 
@@ -81,6 +89,20 @@ final class FaultyFileSystem implements RegionContainer.ChannelFactory {
     /** Arms the fault: after {@code successes} more forces, one throws without forcing anything. */
     synchronized void failForceAfter(int successes) {
         forcesBeforeFailure = successes;
+    }
+
+    /** Arms the fault: the next {@code times} forces of a folder throw. */
+    synchronized void failFolderForce(int times) {
+        folderForceFailures = times;
+    }
+
+    synchronized void failNextMove() {
+        moveFails = true;
+    }
+
+    /** Arms the fault: after {@code successes} more files were opened, one cannot be. */
+    synchronized void failOpenAfter(int successes) {
+        opensBeforeFailure = successes;
     }
 
     /** How many operations the journal holds; see {@link #powerLossImage}. */
@@ -129,7 +151,10 @@ final class FaultyFileSystem implements RegionContainer.ChannelFactory {
         return bytesRead;
     }
 
-    /** Writes ({@code "write <position> <length>"}) and forces ({@code "force"}) so far, in order. */
+    /**
+     * What was done so far, in order: writes ({@code "write <position> <length>"}), forces of a file ({@code "force"})
+     * and of a folder ({@code "force folder"}), replacements ({@code "move"}).
+     */
     synchronized List<String> events() {
         return List.copyOf(events);
     }
@@ -148,7 +173,37 @@ final class FaultyFileSystem implements RegionContainer.ChannelFactory {
 
     @Override
     public FileChannel open(Path p, OpenOption... o) throws IOException {
-        return new FaultyChannel(FileChannel.open(p, o));
+        boolean folder = Files.isDirectory(p);
+        if (!folder) {
+            synchronized (this) {
+                if (opensBeforeFailure == 0) {
+                    opensBeforeFailure = -1;
+                    throw new IOException("injected failure to open " + p);
+                }
+                opensBeforeFailure -= opensBeforeFailure > 0 ? 1 : 0;
+            }
+        }
+        return new FaultyChannel(FileChannel.open(p, o), folder);
+    }
+
+    @Override
+    public synchronized void replace(Path from, Path to) throws IOException {
+        if (moveFails) {
+            moveFails = false;
+            throw new IOException("injected failure to move " + from);
+        }
+        RegionContainer.ChannelFactory.super.replace(from, to);
+        events.add("move");
+    }
+
+    private synchronized void forceFolder(FileChannel folder) throws IOException {
+        if (folderForceFailures > 0) {
+            folderForceFailures--;
+            events.add("failed force folder");
+            throw new IOException("Input/output error");
+        }
+        folder.force(true);
+        events.add("force folder");
     }
 
     @FunctionalInterface
@@ -225,9 +280,11 @@ final class FaultyFileSystem implements RegionContainer.ChannelFactory {
     private final class FaultyChannel extends FileChannel {
 
         private final FileChannel delegate;
+        private final boolean folder;
 
-        FaultyChannel(FileChannel delegate) {
+        FaultyChannel(FileChannel delegate, boolean folder) {
             this.delegate = delegate;
+            this.folder = folder;
         }
 
         @Override
@@ -294,6 +351,10 @@ final class FaultyFileSystem implements RegionContainer.ChannelFactory {
 
         @Override
         public void force(boolean metaData) throws IOException {
+            if (folder) {
+                forceFolder(delegate);
+                return;
+            }
             beforeForce();
             delegate.force(metaData);
             forced();

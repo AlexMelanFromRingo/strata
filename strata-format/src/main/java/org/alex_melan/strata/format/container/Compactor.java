@@ -19,6 +19,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Objects;
 import java.util.zip.CRC32C;
+import org.alex_melan.strata.format.container.RecordCodec.RecordType;
 import org.alex_melan.strata.format.container.RegionContainer.ChannelFactory;
 
 /**
@@ -65,6 +66,8 @@ final class Compactor {
         }
     }
 
+    private static final byte[] NO_BODY = new byte[0];
+
     private Compactor() {}
 
     /**
@@ -87,10 +90,20 @@ final class Compactor {
             byte[] buffer = new byte[RecordIo.BUFFER_BYTES];
             long pos = FILE_HEADER_BYTES;
             for (Source s : sources) {
-                bodyCrcs[s.index()] = copyRecord(src, srcNonce, out, nonce, s, pos, buffer);
                 ChunkEntry e = s.entry();
-                entries[s.index()] = new ChunkEntry(s.index(), e.tombstone(), e.codec(), e.dictId(), e.rawLength(),
-                        pos, e.bodyLength(), e.timestamp(), false);
+                if (e.tombstone()) {
+                    // The index knows all that a tombstone says: a fresh one does not depend on the old one's bytes.
+                    byte[] tombstone = RecordCodec.encodeRecordHeader(nonce, RecordType.TOMBSTONE, 0, s.index(), 0,
+                            e.timestamp(), 0, NO_BODY);
+                    writeFully(out, tombstone, pos);
+                    bodyCrcs[s.index()] = RecordCodec.bodyCrc(nonce, NO_BODY, 0, 0);
+                    entries[s.index()] = new ChunkEntry(s.index(), true, null, 0, 0, pos, 0, e.timestamp(), false);
+                    pos += RECORD_HEADER_BYTES;
+                    continue;
+                }
+                bodyCrcs[s.index()] = copyRecord(src, srcNonce, out, nonce, s, pos, buffer);
+                entries[s.index()] = new ChunkEntry(s.index(), false, e.codec(), e.dictId(), e.rawLength(), pos,
+                        e.bodyLength(), e.timestamp(), false);
                 pos += RECORD_HEADER_BYTES + e.bodyLength();
             }
             byte[] body = CheckpointCodec.encode(entries, bodyCrcs, 0);
@@ -111,12 +124,12 @@ final class Compactor {
         }
     }
 
-    /** A nonce for the copy: new, and never the old file's. */
+    /** A nonce for the copy that tells its records from the old file's: their checksums see only the nonce's own. */
     private static long newNonce(long old) {
         long nonce;
         do {
             nonce = RecordCodec.newNonce();
-        } while (nonce == old);
+        } while (RecordCodec.bodyCrc(nonce, NO_BODY, 0, 0) == RecordCodec.bodyCrc(old, NO_BODY, 0, 0));
         return nonce;
     }
 

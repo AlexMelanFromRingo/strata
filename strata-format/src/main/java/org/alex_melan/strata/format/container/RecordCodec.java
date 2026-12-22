@@ -36,7 +36,9 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>The nonce binds every record to its file: a record image from another region file, or from this region's file as
  * it was before a compaction (which writes a new file with a new nonce), never verifies here, so recovery cannot take
- * stale or foreign bytes for a record. A header with nonce 0 was written by a pre-release build and is refused.
+ * stale or foreign bytes for a record. (All the checksums see of the nonce is its own CRC32C, so two files are told
+ * apart by 32 bits; {@link NonceRecovery} makes use of that.) A header with nonce 0 was written by a pre-release build
+ * and is refused.
  *
  * <p>The flag "appends forced" says that every record appended since the checkpoint the header points to (since the
  * file was created, if it points to none) was forced to disk before the next one was appended. A crash cannot leave a
