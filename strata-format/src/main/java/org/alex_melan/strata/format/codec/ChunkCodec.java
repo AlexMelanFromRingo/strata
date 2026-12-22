@@ -20,8 +20,8 @@ import org.jspecify.annotations.Nullable;
 /**
  * Encodes chunk payloads (uncompressed NBT bytes) into {@link EncodedChunk}s and back. Lossless: decoding returns
  * exactly the bytes that were encoded, or fails with a {@link StrataFormatException}; it never returns partial,
- * empty or substitute data. Only {@link CodecId#DENSE} may return the keys of a compound in another order, with the same
- * content otherwise ({@link NbtEquality#semanticEquals}).
+ * empty or substitute data. Only {@link CodecId#DENSE} may return the keys of a compound in another order, with the
+ * same content otherwise ({@link NbtEquality#semanticEquals}).
  *
  * <p>Zstd frames are written with a content checksum, and dense chunks with a checksum of the decoded bytes, so a
  * damaged body is always detected on decode instead of silently yielding different bytes. All methods are stateless
