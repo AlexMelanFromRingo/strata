@@ -6,14 +6,14 @@ import java.util.Objects;
 /**
  * One encoded chunk payload.
  *
- * <p>{@code dictId == 0} means no dictionary. {@code rawLength} is the length of the original bytes, so a decoder can
+ * <p>{@code dictId == 0} means no dictionary; {@link CodecId#DENSE} always names its model. {@code rawLength} is the length of the original bytes, so a decoder can
  * allocate once and detect a body that does not decode to exactly that many bytes.
  *
  * <p>The record holds the {@code body} array itself (no defensive copies) and compares, hashes and prints it by
  * content. Treat it as immutable.
  *
  * @param codec the codec that produced {@code body}
- * @param dictId id of the zstd dictionary used, or 0 for none
+ * @param dictId id of the zstd dictionary, or of the dense model, that was used; 0 for none
  * @param rawLength length in bytes of the uncompressed payload, never negative
  * @param body the encoded bytes
  */

@@ -8,17 +8,24 @@ import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import org.alex_melan.strata.format.MissingDictionaryException;
 import org.alex_melan.strata.format.StrataFormatException;
+import org.alex_melan.strata.format.codec.dense.DenseCodec;
+import org.alex_melan.strata.format.codec.dense.DenseModel;
+import org.alex_melan.strata.format.codec.dense.DenseModels;
+import org.alex_melan.strata.format.nbt.NbtEquality;
 import org.jspecify.annotations.Nullable;
 
 /**
  * Encodes chunk payloads (uncompressed NBT bytes) into {@link EncodedChunk}s and back. Lossless: decoding returns
  * exactly the bytes that were encoded, or fails with a {@link StrataFormatException}; it never returns partial,
- * empty or substitute data.
+ * empty or substitute data. Only {@link CodecId#DENSE} may return the keys of a compound in another order, with the same
+ * content otherwise ({@link NbtEquality#semanticEquals}).
  *
- * <p>Zstd frames are written with a content checksum, so a damaged body is always detected on decode instead of
- * silently yielding different bytes. All methods are stateless and thread-safe.
+ * <p>Zstd frames are written with a content checksum, and dense chunks with a checksum of the decoded bytes, so a
+ * damaged body is always detected on decode instead of silently yielding different bytes. All methods are stateless
+ * and thread-safe.
  */
 public final class ChunkCodec {
 
@@ -47,7 +54,8 @@ public final class ChunkCodec {
      *     ignored for {@link CodecId#RAW}
      * @param dict dictionary to compress with, or {@code null} for none; ignored for {@link CodecId#RAW}
      * @throws IndexOutOfBoundsException if the range does not lie within {@code raw}
-     * @throws IllegalArgumentException if {@code len} exceeds {@link #MAX_RAW_LENGTH}
+     * @throws IllegalArgumentException if {@code len} exceeds {@link #MAX_RAW_LENGTH}, or for {@link CodecId#DENSE},
+     *     which cannot take just any bytes: see {@link #encodeDense}
      */
     public static EncodedChunk encode(
             byte[] raw, int off, int len, CodecId codec, int level, @Nullable ZstdDictionary dict) {
@@ -56,23 +64,79 @@ public final class ChunkCodec {
         return switch (codec) {
             case RAW -> new EncodedChunk(CodecId.RAW, 0, len, Arrays.copyOfRange(raw, off, off + len));
             case ZSTD -> encodeZstd(raw, off, len, level, dict);
+            case DENSE -> throw new IllegalArgumentException("the dense codec has its own method");
         };
     }
 
     /**
-     * Decodes a chunk back to its original bytes (a fresh array the caller may modify).
+     * Encodes a chunk with {@link CodecId#DENSE} and the newest model: a fraction of the size of zstd, but many times
+     * slower. The result has been decoded again and compared with {@code raw}.
      *
-     * @param dicts supplies the dictionary named by {@code chunk.dictId()}; only consulted when that id is not 0. An
+     * @param raw the uncompressed NBT of a chunk (of a {@code region} file)
+     * @param worldSeed the seed of the world, if it is known: it explains the bedrock and where the deepslate begins. A
+     *     wrong one does no harm
+     * @return empty if the dense codec cannot represent the chunk
+     * @throws StrataFormatException if this copy of Strata has no usable model
+     */
+    public static Optional<EncodedChunk> encodeDense(byte[] raw, OptionalLong worldSeed) throws StrataFormatException {
+        if (raw.length > MAX_RAW_LENGTH) {
+            return Optional.empty();
+        }
+        DenseModel model = DenseModels.newest();
+        byte[] body = DenseCodec.encode(raw, model, worldSeed.isPresent() ? worldSeed.getAsLong() : null);
+        return Optional.ofNullable(body).map(b -> new EncodedChunk(CodecId.DENSE, model.id(), raw.length, b));
+    }
+
+    /**
+     * The same chunk with {@link CodecId#DENSE}; empty if that would not make it smaller.
+     *
+     * @param chunk a chunk (of a {@code region} file) as it is stored
+     * @throws StrataFormatException if {@code chunk} cannot be decoded (see {@link #decode}), or as
+     *     {@link #encodeDense}
+     */
+    public static Optional<EncodedChunk> denser(EncodedChunk chunk, DictionaryResolver dicts, OptionalLong worldSeed)
+            throws StrataFormatException {
+        if (chunk.codec() == CodecId.DENSE) {
+            return Optional.empty();
+        }
+        return encodeDense(decode(chunk, dicts), worldSeed)
+                .filter(dense -> dense.body().length < chunk.body().length);
+    }
+
+    /**
+     * Whether the dictionary or model that a stored chunk names can be loaded; true if it names none.
+     *
+     * @param codec the chunk's codec
+     * @param dictId the id that the chunk names, as in {@link EncodedChunk#dictId()}
+     */
+    public static boolean canResolve(CodecId codec, int dictId, DictionaryResolver dicts) {
+        try {
+            return switch (codec) {
+                case RAW -> true;
+                case ZSTD -> dictId == 0 || dicts.resolve(dictId).isPresent();
+                case DENSE -> DenseModels.byId(dictId).id() == dictId;
+            };
+        } catch (UncheckedIOException | IllegalArgumentException | StrataFormatException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Decodes a chunk back to its original bytes (a fresh array the caller may modify); see the class description for
+     * what that means for {@link CodecId#DENSE}.
+     *
+     * @param dicts supplies the zstd dictionary named by {@code chunk.dictId()}; only consulted when there is one. An
      *     {@link UncheckedIOException} it throws (a dictionary that exists but cannot be loaded) is reported as a
      *     {@code StrataFormatException} whose cause is the underlying {@code IOException}
      * @throws StrataFormatException if the chunk is malformed or corrupt, or the decoded length differs from
-     *     {@code chunk.rawLength()}; a {@link MissingDictionaryException} if the dictionary it names cannot be
+     *     {@code chunk.rawLength()}; a {@link MissingDictionaryException} if the dictionary or model it names cannot be
      *     resolved (missing, unloadable, or the resolver returned another one)
      */
     public static byte[] decode(EncodedChunk chunk, DictionaryResolver dicts) throws StrataFormatException {
         return switch (chunk.codec()) {
             case RAW -> decodeRaw(chunk);
             case ZSTD -> decodeZstd(chunk, dicts);
+            case DENSE -> decodeDense(chunk);
         };
     }
 
@@ -107,6 +171,14 @@ public final class ChunkCodec {
                     + " bytes but rawLength is " + chunk.rawLength());
         }
         return chunk.body().clone();
+    }
+
+    private static byte[] decodeDense(EncodedChunk chunk) throws StrataFormatException {
+        if (chunk.rawLength() > MAX_RAW_LENGTH) {
+            throw new StrataFormatException(
+                    "Dense chunk of " + chunk.rawLength() + " bytes, more than the limit of 500 MiB");
+        }
+        return DenseCodec.decode(chunk.body(), chunk.rawLength(), DenseModels.byId(chunk.dictId()));
     }
 
     private static byte[] decodeZstd(EncodedChunk chunk, DictionaryResolver dicts) throws StrataFormatException {

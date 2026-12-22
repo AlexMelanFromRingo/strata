@@ -12,6 +12,7 @@ import org.alex_melan.strata.cli.WorldScanner.RegionFiles;
 import org.alex_melan.strata.cli.WorldScanner.StorageDir;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
+import org.alex_melan.strata.format.codec.CodecId;
 import org.alex_melan.strata.format.container.ChunkEntry;
 import org.jspecify.annotations.Nullable;
 import picocli.CommandLine.Command;
@@ -116,7 +117,7 @@ final class StatsCommand extends ReadCommand {
             return "corrupted";
         }
         String name = entry.codec().name().toLowerCase(java.util.Locale.ROOT);
-        return entry.dictId() != 0 ? name + "+dict" : name;
+        return entry.codec() == CodecId.ZSTD && entry.dictId() != 0 ? name + "+dict" : name;
     }
 
     private static void print(PrintWriter out, Map<StorageType, Totals> byType) {

@@ -2,12 +2,14 @@ package org.alex_melan.strata.format.codec;
 
 import org.alex_melan.strata.format.StrataFormatException;
 
-/** How a chunk payload is stored. The numeric ids are part of the on-disk format; id 2 is reserved for the dense codec. */
+/** How a chunk payload is stored. The numeric ids are part of the on-disk format. */
 public enum CodecId {
     /** Stored verbatim. */
     RAW(0),
     /** A single zstd frame, optionally compressed with a dictionary. */
-    ZSTD(1);
+    ZSTD(1),
+    /** A prediction from a model that comes with Strata, plus what the prediction got wrong; only for chunks. */
+    DENSE(2);
 
     private final int id;
 

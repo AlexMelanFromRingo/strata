@@ -82,7 +82,7 @@ class ChunkEnvelopeTest {
     @Test
     void envelopeWithUnknownCodecIsAnError() {
         byte[] wrapped = ChunkEnvelope.wrap(new EncodedChunk(CodecId.RAW, 0, 2, new byte[] {1, 2}));
-        wrapped[1] = 2; // reserved for the dense codec, not implemented
+        wrapped[1] = 3;
 
         assertThatThrownBy(() -> ChunkEnvelope.unwrap(ByteBuffer.wrap(wrapped)))
                 .isInstanceOf(StrataFormatException.class)

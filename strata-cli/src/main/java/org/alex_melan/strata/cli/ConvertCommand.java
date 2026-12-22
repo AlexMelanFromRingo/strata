@@ -80,6 +80,9 @@ import picocli.CommandLine.ParameterException;
  * disk, into {@code <world>/strata/quarantine/} ({@link McaQuarantine}). Without the option such a region is refused,
  * and the refusal names the option.
  *
+ * <p>With {@code --dense}, the {@code .strata} file of each region is recompressed when the region is done, whether it
+ * was converted by this run or an earlier one ({@link Densifier}).
+ *
  * <h2>The world guard</h2>
  *
  * <p>Before the first region, the world is armed ({@link org.alex_melan.strata.format.guard.WorldGuard}, spec 6.6): a
@@ -118,6 +121,15 @@ final class ConvertCommand extends WorldCommand {
                     + " stopping its region.")
     boolean quarantineUnreadable;
 
+    @Option(names = "--dense",
+            description = "Afterwards store the chunks much more densely, as recompress does: several times slower,"
+                    + " about a third of the size.")
+    boolean dense;
+
+    @Option(names = "--threads", paramLabel = "<n>",
+            description = "With --dense: how many chunks to work on at a time (default: the number of processors).")
+    int threads = Runtime.getRuntime().availableProcessors();
+
     /** For tests: called with the closed temporary file right before it is proven against the merged region. */
     Consumer<Path> beforeProof = tmp -> {};
 
@@ -150,6 +162,7 @@ final class ConvertCommand extends WorldCommand {
         if (level < 1 || level > 22) {
             throw new ParameterException(spec.commandLine(), "--level must be between 1 and 22, not " + level);
         }
+        RecompressCommand.requireThreads(this, threads);
     }
 
     @Override
@@ -169,10 +182,18 @@ final class ConvertCommand extends WorldCommand {
         if (!regions.isEmpty() && !WorldProtection.armBeforeConverting(ctx)) {
             return;
         }
-        for (RegionFiles region : regions) {
-            convertRegion(ctx, region);
+        try (Densifier densifier = new Densifier(ctx, threads)) {
+            for (RegionFiles region : regions) {
+                convertRegion(ctx, region);
+                if (dense) {
+                    densifier.region(region); // region by region: a big world needs little extra space on the disk
+                }
+            }
+            printSummary(ctx);
+            if (dense) {
+                densifier.printSummary();
+            }
         }
-        printSummary(ctx);
         WorldProtection.settle(ctx);
     }
 

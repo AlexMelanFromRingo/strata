@@ -3,12 +3,16 @@ package org.alex_melan.strata.format.codec;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -16,6 +20,10 @@ import java.util.concurrent.Future;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.MissingDictionaryException;
 import org.alex_melan.strata.format.StrataFormatException;
+import org.alex_melan.strata.format.codec.dense.DenseModels;
+import org.alex_melan.strata.format.nbt.CompoundTag;
+import org.alex_melan.strata.format.nbt.NbtEquality;
+import org.alex_melan.strata.format.nbt.NbtIo;
 import org.alex_melan.strata.format.testutil.SampleNbt;
 import org.alex_melan.strata.format.testutil.TestDicts;
 import org.junit.jupiter.api.Test;
@@ -97,7 +105,7 @@ class ChunkCodecTest {
         Arrays.fill(padded, (byte) 0x77);
         System.arraycopy(data, 0, padded, 40, data.length);
 
-        for (CodecId codec : CodecId.values()) {
+        for (CodecId codec : List.of(CodecId.RAW, CodecId.ZSTD)) {
             EncodedChunk e = ChunkCodec.encode(padded, 40, data.length, codec, 3, null);
 
             assertThat(e.rawLength()).as("%s", codec).isEqualTo(data.length);
@@ -145,7 +153,7 @@ class ChunkCodecTest {
         byte[] raw = new byte[0];
         ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
 
-        for (CodecId codec : CodecId.values()) {
+        for (CodecId codec : List.of(CodecId.RAW, CodecId.ZSTD)) {
             EncodedChunk plain = ChunkCodec.encode(raw, 0, 0, codec, 3, null);
             EncodedChunk withDict = ChunkCodec.encode(raw, 0, 0, codec, 3, dict);
 
@@ -441,5 +449,69 @@ class ChunkCodecTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void denseChunksRoundTripByContentAndNameTheirModel() throws Exception {
+        byte[] raw = SampleNbt.chunkLike(3);
+
+        EncodedChunk e = ChunkCodec.encodeDense(raw, OptionalLong.of(3)).orElseThrow();
+
+        assertThat(e.codec()).isEqualTo(CodecId.DENSE);
+        assertThat(e.dictId()).isEqualTo(DenseModels.newest().id());
+        assertThat(e.rawLength()).isEqualTo(raw.length);
+        byte[] decoded = ChunkCodec.decode(e, NO_DICTIONARIES);
+        assertThat(decoded).hasSameSizeAs(raw);
+        assertThat(NbtEquality.semanticEquals(parse(decoded), parse(raw))).isTrue();
+        assertThat(ChunkEnvelope.unwrap(ByteBuffer.wrap(ChunkEnvelope.wrap(e)))).isEqualTo(e);
+    }
+
+    private static CompoundTag parse(byte[] raw) throws IOException {
+        return NbtIo.readNamedRoot(new DataInputStream(new ByteArrayInputStream(raw)));
+    }
+
+    @Test
+    void whatIsNoNbtHasNoDenseForm() throws Exception {
+        assertThat(ChunkCodec.encodeDense(new byte[] {1, 2, 3}, OptionalLong.empty())).isEmpty();
+        assertThatThrownBy(() -> ChunkCodec.encode(new byte[3], 0, 3, CodecId.DENSE, 3, null))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void denserReturnsOnlyWhatIsSmaller() throws Exception {
+        byte[] raw = SampleNbt.chunkLike(3);
+        EncodedChunk stored = ChunkCodec.encode(raw, 0, raw.length, CodecId.RAW, 3, null);
+        EncodedChunk dense = ChunkCodec.denser(stored, NO_DICTIONARIES, OptionalLong.empty()).orElseThrow();
+
+        assertThat(dense.body().length).isLessThan(raw.length);
+        assertThat(ChunkCodec.denser(dense, NO_DICTIONARIES, OptionalLong.empty())).isEmpty();
+        byte[] tiny = {10, 0, 0, 0}; // an empty compound
+        EncodedChunk empty = ChunkCodec.encode(tiny, 0, tiny.length, CodecId.RAW, 3, null);
+        assertThat(ChunkCodec.denser(empty, NO_DICTIONARIES, OptionalLong.empty())).isEmpty();
+        EncodedChunk damaged = new EncodedChunk(CodecId.ZSTD, 0, 5, new byte[] {1});
+        assertThatThrownBy(() -> ChunkCodec.denser(damaged, NO_DICTIONARIES, OptionalLong.empty()))
+                .isInstanceOf(StrataFormatException.class);
+    }
+
+    @Test
+    void anUnknownDenseModelIsMissingAndNotDamage() {
+        EncodedChunk chunk = new EncodedChunk(CodecId.DENSE, 5, 100, new byte[20]);
+        assertThatThrownBy(() -> ChunkCodec.decode(chunk, NO_DICTIONARIES))
+                .isInstanceOf(MissingDictionaryException.class);
+    }
+
+    @Test
+    void knowsWhetherADictionaryOrModelCanBeLoaded() throws Exception {
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        DictionaryResolver one = id -> id == dict.id() ? Optional.of(dict) : Optional.empty();
+        assertThat(ChunkCodec.canResolve(CodecId.RAW, 0, NO_DICTIONARIES)).isTrue();
+        assertThat(ChunkCodec.canResolve(CodecId.ZSTD, 0, NO_DICTIONARIES)).isTrue();
+        assertThat(ChunkCodec.canResolve(CodecId.ZSTD, dict.id(), one)).isTrue();
+        assertThat(ChunkCodec.canResolve(CodecId.ZSTD, 5, one)).isFalse();
+        assertThat(ChunkCodec.canResolve(CodecId.ZSTD, 5, id -> {
+            throw new UncheckedIOException(new IOException("damaged"));
+        })).isFalse();
+        assertThat(ChunkCodec.canResolve(CodecId.DENSE, DenseModels.newest().id(), NO_DICTIONARIES)).isTrue();
+        assertThat(ChunkCodec.canResolve(CodecId.DENSE, dict.id(), one)).isFalse();
     }
 }

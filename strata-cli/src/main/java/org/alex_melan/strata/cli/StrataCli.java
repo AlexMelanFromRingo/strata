@@ -11,6 +11,7 @@ import picocli.CommandLine.Command;
 @Command(name = "strata", mixinStandardHelpOptions = true, versionProvider = StrataCli.Version.class,
         description = "Dense storage for Minecraft worlds.", subcommands = {
             ConvertCommand.class,
+            RecompressCommand.class,
             ExportCommand.class,
             VerifyCommand.class,
             StatsCommand.class,
