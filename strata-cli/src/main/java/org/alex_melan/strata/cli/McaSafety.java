@@ -16,20 +16,27 @@ final class McaSafety {
     /**
      * An {@code .mca} whose header lists no chunk may be removed or replaced without a trace only if it really is
      * empty: a file of 0 bytes (what vanilla leaves behind), or exactly 8192 bytes that are all zero, and no
-     * {@code .mcc} file belongs to the region. The reader takes any longer file with a zero header as an empty region,
-     * but there the header may have been wiped while the sectors (and {@code .mcc} files) still hold chunks that can be
-     * recovered by scanning them; such a region is reported and everything is kept. Returns normally if the file is
-     * empty.
+     * {@code .mcc} file belongs to the region that may hold a chunk. The reader takes any longer file with a zero header
+     * as an empty region, but there the header may have been wiped while the sectors (and {@code .mcc} files) still hold
+     * chunks that can be recovered by scanning them; such a region is reported and everything is kept. An {@code .mcc}
+     * that is dead data ({@link MergedRegion.MccKind#DEAD}: a {@code .strata} record or tombstone covers its chunk) does
+     * not count: an export of a region whose every chunk was deleted writes such an empty {@code .mca} and deletes the
+     * old {@code .mcc} files only after it, so a failed deletion or a crash in between leaves exactly this. Returns
+     * normally if the file is empty.
      *
-     * @throws RegionFailure if the file holds more than an empty header, or a {@code .mcc} file exists
+     * @param mccFiles the region's {@code .mcc} files, sorted by the view that has this {@code .mca}
+     * @throws RegionFailure if the file holds more than an empty header, or a {@code .mcc} file that is not dead data
+     *     exists
      */
-    static void requireNoDataBehindEmptyHeader(WorldContext ctx, Path mca, FileStates before) throws IOException {
+    static void requireNoDataBehindEmptyHeader(WorldContext ctx, Path mca, MergedRegion.MccFiles mccFiles)
+            throws IOException {
         long size = Files.size(mca);
-        if (before.externals().isEmpty() && (size == 0 || size == EMPTY_HEADER_BYTES && allZero(mca))) {
+        long needed = mccFiles.files().stream().filter(m -> m.kind() != MergedRegion.MccKind.DEAD).count();
+        if (mccFiles.determined() && needed == 0 && (size == 0 || size == EMPTY_HEADER_BYTES && allZero(mca))) {
             return;
         }
         throw new RegionFailure(ctx.label(mca) + ": the header lists no chunks, but the file has data (" + size
-                + " bytes" + (before.externals().isEmpty() ? "" : ", " + before.externals().size() + " .mcc files")
+                + " bytes" + (needed == 0 ? "" : ", " + needed + " .mcc files that no .strata entry covers")
                 + "); it may be damaged, so nothing was changed");
     }
 

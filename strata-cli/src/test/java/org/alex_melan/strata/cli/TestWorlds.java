@@ -205,17 +205,24 @@ final class TestWorlds {
         return world.relativize(mca).toString().replace('\\', '/') + "#" + x + "," + z;
     }
 
+    /** The world's own {@code .mca} files: not the copies that --quarantine-unreadable keeps in Strata's folder. */
     private static Iterable<Path> mcaFiles(Path world) throws IOException {
+        Path quarantine = world.resolve("strata").resolve("quarantine");
         try (Stream<Path> walk = Files.walk(world)) {
-            return walk.filter(p -> p.getFileName().toString().endsWith(".mca")).sorted().toList();
+            return walk.filter(p -> p.getFileName().toString().endsWith(".mca"))
+                    .filter(p -> !p.startsWith(quarantine))
+                    .sorted()
+                    .toList();
         }
     }
 
-    /** All regular files below {@code world} whose name ends with {@code suffix}, sorted. */
+    /** All regular files below {@code world} whose name ends with {@code suffix}, sorted; quarantined copies aside. */
     static java.util.List<Path> files(Path world, String suffix) throws IOException {
+        Path quarantine = world.resolve("strata").resolve("quarantine");
         try (Stream<Path> walk = Files.walk(world)) {
             return walk.filter(Files::isRegularFile)
                     .filter(p -> p.getFileName().toString().endsWith(suffix))
+                    .filter(p -> !p.startsWith(quarantine))
                     .sorted()
                     .toList();
         }

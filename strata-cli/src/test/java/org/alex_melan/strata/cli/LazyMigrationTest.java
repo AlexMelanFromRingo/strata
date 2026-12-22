@@ -392,15 +392,133 @@ class LazyMigrationTest {
 
         assertThat(run("verify", w.toString())).as(err).isZero();
         assertThat(err).contains("warning").contains(REGION + "/r.-1.0.mca chunk (" + (index & 31) + ","
-                + (index >> 5) + "): ");
+                + (index >> 5) + "): ").contains("--quarantine-unreadable");
         for (String command : List.of("convert", "export")) {
             assertThat(run(command, w.toString())).as(command).isEqualTo(1);
             assertThat(err).as(command).contains(REGION + "/r.-1.0.mca chunk (" + (index & 31) + "," + (index >> 5)
-                    + "): ");
+                    + "): ").contains("--quarantine-unreadable");
             Map<String, byte[]> after = regionData(w);
             assertThat(after.keySet()).as(command).isEqualTo(before.keySet());
             before.forEach((p, bytes) -> assertThat(after.get(p)).as(command + " " + p).isEqualTo(bytes));
         }
+    }
+
+    // ---- ruling R28: --quarantine-unreadable --------------------------------------------------------------------
+
+    /** The files below {@code <world>/strata/quarantine}, relative to it, with their bytes. */
+    private static Map<String, byte[]> quarantine(Path w) throws IOException {
+        Map<String, byte[]> files = new TreeMap<>();
+        Path dir = w.resolve("strata").resolve("quarantine");
+        if (!Files.isDirectory(dir)) {
+            return files;
+        }
+        try (java.util.stream.Stream<Path> walk = Files.walk(dir)) {
+            for (Path p : walk.filter(Files::isRegularFile).toList()) {
+                files.put(dir.relativize(p).toString().replace('\\', '/'), Files.readAllBytes(p));
+            }
+        }
+        return files;
+    }
+
+    private static byte[] only(Map<String, byte[]> files, String suffix) {
+        List<byte[]> matches = files.entrySet().stream().filter(e -> e.getKey().endsWith(suffix))
+                .map(Map.Entry::getValue).toList();
+        assertThat(matches).as(suffix + " in " + files.keySet()).hasSize(1);
+        return matches.get(0);
+    }
+
+    @Test
+    void withQuarantineUnreadableConvertKeepsACopyOfTheOldMcaAndGoesOn(@TempDir Path w) throws IOException {
+        Lazy lazy = lazyWorld(w, true);
+        Path mca = file(w, REGION, -1, 0, "mca");
+        zeroTheLengthOf(mca, lazy.newerA()); // covered by a newer record: a server never reads it
+        byte[] old = Files.readAllBytes(mca);
+
+        assertThat(run("convert", "--quarantine-unreadable", w.toString())).as(err).isZero();
+
+        assertThat(mca).doesNotExist();
+        Map<String, byte[]> kept = quarantine(w);
+        assertThat(only(kept, REGION + "/r.-1.0.mca")).isEqualTo(old);
+        assertThat(new String(only(kept, REGION + "/r.-1.0.mca.txt"), java.nio.charset.StandardCharsets.UTF_8))
+                .contains("chunk (" + (lazy.newerA() & 31) + "," + (lazy.newerA() >> 5) + ")");
+        assertThat(out).contains("quarantine");
+        assertThat(run("export", w.toString())).as(err).isZero();
+        assertThat(TestWorlds.allRawChunks(w)).isEqualTo(lazy.effective());
+    }
+
+    @Test
+    void withQuarantineUnreadableExportKeepsACopyOfTheOldMcaAndItsMccFiles(@TempDir Path w) throws IOException {
+        Lazy lazy = lazyWorld(w, true); // region (0, 0): its oversized chunk is tombstoned, its .mcc dead
+        Path mca = file(w, REGION, 0, 0, "mca");
+        zeroTheLengthOf(mca, lazy.newerInRegionZero());
+        byte[] old = Files.readAllBytes(mca);
+        Path mcc = w.resolve(REGION).resolve("c." + TestWorlds.OVERSIZED_X + "." + TestWorlds.OVERSIZED_Z + ".mcc");
+        byte[] oldMcc = Files.readAllBytes(mcc);
+
+        assertThat(run("export", "--quarantine-unreadable", w.toString())).as(err).isZero();
+
+        Map<String, byte[]> kept = quarantine(w);
+        assertThat(only(kept, REGION + "/r.0.0.mca")).isEqualTo(old);
+        assertThat(only(kept, REGION + "/" + mcc.getFileName())).isEqualTo(oldMcc);
+        assertThat(glob(w, ".strata")).isEmpty();
+        Map<String, Chunk> now = TestWorlds.allRawChunks(w);
+        assertThat(now).isEqualTo(lazy.effective());
+    }
+
+    @Test
+    void quarantineUnreadableNeverCoversAChunkThatAServerReads(@TempDir Path w) throws IOException {
+        Lazy lazy = lazyWorld(w, true);
+        Path mca = file(w, REGION, -1, 0, "mca");
+        int[] bad = zeroTheLengthOfAChunk(mca, new int[] {lazy.newerA() & 31, lazy.newerA() >> 5},
+                new int[] {lazy.deletedB() & 31, lazy.deletedB() >> 5}); // a chunk only the .mca has
+        Map<String, byte[]> before = regionData(w);
+
+        for (String command : List.of("convert", "export")) {
+            assertThat(run(command, "--quarantine-unreadable", w.toString())).as(command).isEqualTo(1);
+            assertThat(err).as(command).contains(REGION + "/r.-1.0.mca chunk (" + bad[0] + "," + bad[1] + "): ");
+            Map<String, byte[]> after = regionData(w);
+            assertThat(after.keySet()).as(command).isEqualTo(before.keySet());
+            before.forEach((p, bytes) -> assertThat(after.get(p)).as(command + " " + p).isEqualTo(bytes));
+        }
+        assertThat(quarantine(w)).isEmpty();
+    }
+
+    @Test
+    void aTruncatedMcaWithoutMccFilesIsQuarantinedWithTheFlagAndRefusedWithoutIt(@TempDir Path w)
+            throws IOException {
+        Lazy lazy = lazyWorld(w, true);
+        Path truncated = file(w, POI, 0, 0, "mca"); // the poi region has a .strata (a tombstone) too
+        Files.write(truncated, new byte[100]);
+        byte[] old = Files.readAllBytes(truncated);
+
+        assertThat(run("export", w.toString())).isEqualTo(1);
+        assertThat(err).contains(POI + "/r.0.0.mca: ").contains("--quarantine-unreadable");
+        assertThat(truncated).hasBinaryContent(old);
+
+        assertThat(run("export", "--quarantine-unreadable", w.toString())).as(err).isZero();
+        assertThat(only(quarantine(w), POI + "/r.0.0.mca")).isEqualTo(old);
+        assertThat(glob(w, ".strata")).isEmpty();
+        Map<String, Chunk> expected = new TreeMap<>(lazy.effective());
+        expected.keySet().removeIf(k -> k.startsWith(POI + "/r.0.0.mca#")); // only the .strata's chunks are left
+        Map<String, Chunk> now = TestWorlds.allRawChunks(w);
+        now.keySet().removeIf(k -> k.startsWith(POI + "/r.0.0.mca#"));
+        assertThat(now).isEqualTo(expected);
+    }
+
+    @Test
+    void convertQuarantinesATruncatedMcaOnlyRegionWithTheFlag(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        Path truncated = file(w, POI, -1, 0, "mca");
+        Files.write(truncated, new byte[] {1, 2, 3});
+
+        assertThat(run("convert", w.toString())).isEqualTo(1);
+        assertThat(err).contains("--quarantine-unreadable");
+        assertThat(truncated).exists();
+
+        assertThat(run("convert", "--quarantine-unreadable", w.toString())).as(err).isZero();
+        assertThat(truncated).doesNotExist();
+        assertThat(file(w, POI, -1, 0, "strata")).doesNotExist();
+        assertThat(only(quarantine(w), POI + "/r.-1.0.mca")).containsExactly(1, 2, 3);
     }
 
     @Test

@@ -63,7 +63,8 @@ final class VerifyCommand extends ReadCommand {
             MergedRegion.Validation validation = view.validate();
             for (String note : validation.notes()) {
                 ctx.reporter().warning(note + " (the .strata covers this chunk, so a server never reads it, but convert"
-                        + " and export will not remove or replace this .mca until it is repaired)");
+                        + " and export will not remove or replace this .mca until it is repaired, or until they are"
+                        + " run with --quarantine-unreadable, which keeps a copy of it in strata/quarantine/ first)");
             }
             if (validation.errors().isEmpty()) {
                 regions++;

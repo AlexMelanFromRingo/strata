@@ -11,6 +11,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
@@ -22,6 +23,7 @@ import org.alex_melan.strata.cli.WorldScanner.StorageDir;
 import org.alex_melan.strata.format.StorageType;
 import org.alex_melan.strata.format.anvil.AnvilRegionReader;
 import org.alex_melan.strata.format.anvil.AnvilRegionWriter;
+import org.jspecify.annotations.Nullable;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 import picocli.CommandLine.ParameterException;
@@ -67,6 +69,15 @@ import picocli.CommandLine.ParameterException;
  *       region for good. The next run finds it again and retries.
  * </ol>
  *
+ * <p>The view, and with it every reader of the old {@code .mca}, is closed before any file of the world is moved or
+ * deleted: a file that is open cannot be replaced on Windows.
+ *
+ * <p>With {@code --quarantine-unreadable} (ruling R28), an old {@code .mca} whose only problems are chunks that the
+ * {@code .strata} covers (no server reads them), or whose header is cut short while the region has no {@code .mcc}
+ * file, does not stop its region: the file and its {@code .mcc} files are first copied, forced to disk, into
+ * {@code <world>/strata/quarantine/} ({@link McaQuarantine}). Without the option such a region is refused, and the
+ * refusal names the option.
+ *
  * <p>A region that fails is reported and skipped; the others are still exported, and the exit code is 1.
  *
  * <p>When no {@code .strata} file is left in the world, it is disarmed
@@ -93,6 +104,12 @@ final class ExportCommand extends WorldCommand {
     @Option(names = "--keep-strata", description = "Do not delete the .strata files after they are proven.")
     boolean keepStrata;
 
+    @Option(names = "--quarantine-unreadable",
+            description = "An old .mca whose only unreadable chunks are ones the .strata replaces (or whose header is"
+                    + " cut short, without .mcc files) is copied to strata/quarantine/ and then replaced, instead of"
+                    + " stopping its region.")
+    boolean quarantineUnreadable;
+
     private record Selector(StorageType type, int x, int z, String text) {
         boolean matches(RegionFiles region) {
             return region.storage().type() == type && region.x() == x && region.z() == z;
@@ -118,9 +135,11 @@ final class ExportCommand extends WorldCommand {
     Disk.Deleter deleter = Files::deleteIfExists;
 
     private final List<Selector> selectors = new ArrayList<>();
+    private @Nullable McaQuarantine quarantine;
     private int exported;
     private int alreadyExported;
     private int failed;
+    private int leftoversKept;
     private long chunks;
 
     @Override
@@ -150,6 +169,7 @@ final class ExportCommand extends WorldCommand {
 
     @Override
     void run(WorldContext ctx) {
+        quarantine = new McaQuarantine(ctx, "export");
         Set<Selector> matched = new HashSet<>();
         for (StorageDir storage : ctx.storageDirs()) {
             List<RegionFiles> regions;
@@ -182,6 +202,10 @@ final class ExportCommand extends WorldCommand {
         Done done;
         try {
             strataBefore = Disk.stamp(strata);
+            if (strataBefore == null) {
+                throw new RegionFailure(label + ": vanished before it could be exported (is a server or another tool"
+                        + " changing this world?); nothing was written for this region");
+            }
             done = exportMerged(ctx, region, strata);
         } catch (RegionFailure f) {
             failed++;
@@ -193,7 +217,7 @@ final class ExportCommand extends WorldCommand {
             return;
         }
         if (!done.leftoversRemoved()) {
-            failed++;
+            leftoversKept++;
             ctx.reporter().error(label + ": .mcc files that are no longer needed could not be removed (see above), so"
                     + " the .strata was kept: its records and tombstones are what makes them dead data. Run the"
                     + " export again to retry");
@@ -209,7 +233,7 @@ final class ExportCommand extends WorldCommand {
         }
         if (!keepStrata) {
             try {
-                if (!strataBefore.equals(Disk.stamp(strata))) {
+                if (!Objects.equals(strataBefore, Disk.stamp(strata))) {
                     throw new IOException("changed while it was being exported (is a server running on this world?)");
                 }
                 Files.delete(strata);
@@ -233,55 +257,123 @@ final class ExportCommand extends WorldCommand {
     /** What one region came to; {@code leftoversRemoved} is false if an {@code .mcc} that nothing needs stayed. */
     private record Done(Kind kind, int chunks, boolean leftoversRemoved) {}
 
+    /**
+     * What the view decided, to be carried out once it is closed: {@code staged} is the proven new {@code .mca} for
+     * {@link Kind#WRITTEN}; {@code keep} are the {@code .mcc} files that stay.
+     */
+    private record Plan(Kind kind, int chunks, @Nullable Path staged, MergedRegion.MccFiles mccFiles,
+            Set<String> keep) {}
+
     private Done exportMerged(WorldContext ctx, RegionFiles region, Path strata) throws IOException {
         Path existing = region.mca();
         Path dir = region.storage().dir();
         Path mca = region.mcaPath();
-        String label = ctx.label(strata);
-        FileStates before = existing == null ? null : FileStates.of(existing);
         Path staging = dir.resolve("r." + region.x() + "." + region.z() + ".export.tmp");
         Throwable cleanup = new IOException("removing the staging folder");
         Disk.deleteTreeQuietly(staging, cleanup); // left by a run that crashed; nothing else ever writes this name
-        try (MergedRegion view = MergedRegion.open(ctx, existing, strata, region.x(), region.z())) {
-            if (existing != null && view.mcaIndexes().length == 0) {
-                McaSafety.requireNoDataBehindEmptyHeader(ctx, existing, before);
-            }
-            // An .mcc that the header does not list and no record or tombstone covers may be the only copy of a chunk
-            // whose header entry was damaged: it stops the region. Every other .mcc is in use or dead data (the
-            // leftover of an interrupted export or convert, or a stale vanilla artifact), deleted after the proof.
-            MergedRegion.MccFiles mccFiles = view.mccFiles();
-            view.requireNoStray(mccFiles);
-            if (existing != null) {
-                List<String> problems = view.validate().all();
-                if (!problems.isEmpty()) {
-                    throw new RegionFailure(problems);
+        try {
+            FileStates before = existing == null ? null : FileStates.of(existing);
+            // An .mca whose header is cut short (and that has no .mcc file) holds nothing that can be read: with
+            // --quarantine-unreadable it is kept in the quarantine and the region is exported as if it were not there.
+            Path truncated = null;
+            if (existing != null && McaQuarantine.truncatedWithoutMcc(existing, before)) {
+                String reason = McaQuarantine.truncatedReason(existing);
+                if (!quarantineUnreadable) {
+                    throw new RegionFailure(ctx.label(existing) + ": " + reason + "; nothing was changed ("
+                            + McaQuarantine.HINT + ")");
                 }
-                if (RegionProof.proveMca(ctx, view, existing, ctx.label(existing)).isEmpty()) {
-                    boolean removed = McaSafety.removeLeftovers(ctx, mccFiles,
-                            mccFiles.names(MergedRegion.MccKind.REFERENCED), deleter);
-                    return new Done(Kind.ALREADY_THERE, 0, removed);
+                Objects.requireNonNull(quarantine).keep(existing, List.of(), List.of(ctx.label(existing) + ": "
+                        + reason));
+                truncated = existing;
+            }
+            Plan plan;
+            try (MergedRegion view = MergedRegion.open(ctx, truncated != null ? null : existing, strata, region.x(),
+                    region.z())) {
+                plan = plan(ctx, view, truncated != null ? null : existing, before, staging, mca, ctx.label(strata));
+            }
+            // Every reader of the old .mca is closed now: a file that is open cannot be replaced or deleted everywhere
+            // (Windows refuses the move of the new .mca over it).
+            return switch (plan.kind()) {
+                case ALREADY_THERE -> new Done(Kind.ALREADY_THERE, 0,
+                        McaSafety.removeLeftovers(ctx, plan.mccFiles(), plan.keep(), deleter));
+                case NOTHING -> {
+                    if (truncated != null) {
+                        Objects.requireNonNull(before).requireUnchanged("exported");
+                        Files.delete(truncated); // its copy is in the quarantine; the region has no chunk
+                        Disk.syncDirectory(dir);
+                    }
+                    yield new Done(Kind.NOTHING, 0,
+                            McaSafety.removeLeftovers(ctx, plan.mccFiles(), plan.keep(), deleter));
                 }
-            }
-            int count = view.chunkIndexes().length;
-            if (count == 0 && existing == null) {
-                return new Done(Kind.NOTHING, 0, McaSafety.removeLeftovers(ctx, mccFiles, Set.of(), deleter));
-            }
-            Path staged = staging.resolve(mca.getFileName());
-            Files.createDirectories(staging);
-            writeStaged(view, label, staged);
-            beforeProof.accept(staged);
-            List<String> problems = RegionProof.proveMca(ctx, view, staged, ctx.label(mca));
-            if (!problems.isEmpty()) {
-                List<String> lines = new ArrayList<>(problems);
-                lines.add(label + ": the " + mca.getFileName() + " that was just written does not match, so it was not"
-                        + " put in place; the .strata was kept");
-                throw new RegionFailure(lines);
-            }
-            requireReadableAtEveryStep(ctx, view, staged);
-            return new Done(Kind.WRITTEN, count, publish(ctx, staged, mca, before, mccFiles));
+                case WRITTEN -> new Done(Kind.WRITTEN, plan.chunks(),
+                        publish(ctx, Objects.requireNonNull(plan.staged()), mca, before, plan.mccFiles()));
+            };
         } finally {
             Disk.deleteTreeQuietly(staging, cleanup);
         }
+    }
+
+    /**
+     * Reads, checks and (if the region needs a new {@code .mca}) writes and proves it in {@code staging}, with the
+     * view open; nothing in the world is changed here.
+     *
+     * @param existing the old {@code .mca} as the view has it (null if there is none, or it is quarantined)
+     */
+    private Plan plan(WorldContext ctx, MergedRegion view, @Nullable Path existing, @Nullable FileStates before,
+            Path staging, Path mca, String label) throws IOException {
+        // An .mcc that the header does not list and no record or tombstone covers may be the only copy of a chunk
+        // whose header entry was damaged: it stops the region. Every other .mcc is in use or dead data (the leftover
+        // of an interrupted export or convert, or a stale vanilla artifact), deleted after the proof.
+        MergedRegion.MccFiles mccFiles = view.mccFiles();
+        if (existing != null && view.mcaIndexes().length == 0) {
+            McaSafety.requireNoDataBehindEmptyHeader(ctx, existing, mccFiles);
+        }
+        view.requireNoStray(mccFiles);
+        if (existing != null) {
+            MergedRegion.Validation validation = view.validate();
+            if (!validation.errors().isEmpty()) {
+                throw new RegionFailure(validation.all());
+            }
+            if (!validation.notes().isEmpty()) {
+                quarantineCovered(ctx, existing, Objects.requireNonNull(before), validation.notes());
+            }
+            if (RegionProof.proveMca(ctx, view, existing, ctx.label(existing)).isEmpty()) {
+                return new Plan(Kind.ALREADY_THERE, 0, null, mccFiles, mccFiles.names(MergedRegion.MccKind.REFERENCED));
+            }
+        }
+        int count = view.chunkIndexes().length;
+        if (count == 0 && existing == null) {
+            return new Plan(Kind.NOTHING, 0, null, mccFiles, Set.of());
+        }
+        Path staged = staging.resolve(mca.getFileName());
+        Files.createDirectories(staging);
+        writeStaged(view, label, staged);
+        beforeProof.accept(staged);
+        List<String> problems = RegionProof.proveMca(ctx, view, staged, ctx.label(mca));
+        if (!problems.isEmpty()) {
+            List<String> lines = new ArrayList<>(problems);
+            lines.add(label + ": the " + mca.getFileName() + " that was just written does not match, so it was not"
+                    + " put in place; the .strata was kept");
+            throw new RegionFailure(lines);
+        }
+        requireReadableAtEveryStep(ctx, view, staged);
+        return new Plan(Kind.WRITTEN, count, staged, mccFiles, Set.of());
+    }
+
+    /**
+     * Chunks of the old {@code .mca} that cannot be read, all of them covered by the {@code .strata} (no server reads
+     * them): the region stops, unless {@code --quarantine-unreadable} has the old files copied to the quarantine first
+     * (ruling R28).
+     */
+    private void quarantineCovered(WorldContext ctx, Path existing, FileStates before, List<String> notes)
+            throws IOException {
+        if (!quarantineUnreadable) {
+            List<String> lines = new ArrayList<>(notes);
+            lines.add(ctx.label(existing) + ": the .strata replaces these chunks, so no server reads them, but"
+                    + " replacing the file would throw them away; nothing was changed (" + McaQuarantine.HINT + ")");
+            throw new RegionFailure(lines);
+        }
+        Objects.requireNonNull(quarantine).keep(existing, before.externals(), notes);
     }
 
     /**
@@ -376,7 +468,7 @@ final class ExportCommand extends WorldCommand {
      *
      * @return false if one of them could not be deleted
      */
-    private boolean publish(WorldContext ctx, Path staged, Path mca, FileStates before,
+    private boolean publish(WorldContext ctx, Path staged, Path mca, @Nullable FileStates before,
             MergedRegion.MccFiles mccFiles) throws IOException {
         if (before != null) {
             before.requireUnchanged("exported");
@@ -412,9 +504,19 @@ final class ExportCommand extends WorldCommand {
             parts.add(Text.count(alreadyExported) + " regions already had an .mca file with exactly these chunks"
                     + (keepStrata ? "" : "; their .strata files were removed"));
         }
+        if (leftoversKept > 0) {
+            parts.add(Text.count(leftoversKept) + " regions were exported, but .mcc files that are no longer needed"
+                    + " could not be removed, so their .strata files were kept (see the errors); run the export again"
+                    + " to finish them");
+        }
         if (failed > 0) {
             parts.add(Text.count(failed) + " regions were NOT exported (see the errors); their files were left"
                     + " as they were");
+        }
+        McaQuarantine kept = quarantine;
+        if (kept != null && kept.files() > 0) {
+            parts.add("Copies of " + Text.count(kept.files()) + " files with data that could not be read were kept"
+                    + " in " + kept.label() + " (--quarantine-unreadable)");
         }
         if (parts.isEmpty()) {
             parts.add("Nothing to export");

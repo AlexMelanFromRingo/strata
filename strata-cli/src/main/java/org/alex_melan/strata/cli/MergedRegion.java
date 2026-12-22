@@ -124,6 +124,8 @@ final class MergedRegion implements AutoCloseable {
                 } catch (StrataFormatException e) {
                     throw new RegionFailure(ctx.label(strata) + ": " + Text.chunkReason(e, strata, 0, 0));
                 }
+                // Crash damage after the last checkpoint was skipped: those chunks read as their previous versions.
+                container.recoveryWarning().ifPresent(w -> ctx.reporter().warning(w));
             }
             return new MergedRegion(ctx, mca, strata, reader, container);
         } catch (Throwable t) {

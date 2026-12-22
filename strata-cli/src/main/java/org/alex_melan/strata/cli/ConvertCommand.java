@@ -71,6 +71,12 @@ import picocli.CommandLine.ParameterException;
  * still {@code .mcc} files (a convert that crashed between the two deletions) is cleaned the same way. A
  * {@code .strata} that already covers every chunk of the {@code .mca} is forced to disk before the {@code .mca} goes.
  *
+ * <p>With {@code --quarantine-unreadable} (ruling R28), an {@code .mca} whose only problems are chunks that the
+ * {@code .strata} covers (a record or a tombstone: no server reads them), or whose header is cut short while the region
+ * has no {@code .mcc} file, does not stop its region: the file and its {@code .mcc} files are first copied, forced to
+ * disk, into {@code <world>/strata/quarantine/} ({@link McaQuarantine}). Without the option such a region is refused,
+ * and the refusal names the option.
+ *
  * <h2>The world guard</h2>
  *
  * <p>Before the first region, the world is armed ({@link org.alex_melan.strata.format.guard.WorldGuard}, spec 6.6): a
@@ -103,6 +109,12 @@ final class ConvertCommand extends WorldCommand {
     @Option(names = "--no-dict", description = "Do not use the world's default dictionaries.")
     boolean noDict;
 
+    @Option(names = "--quarantine-unreadable",
+            description = "An .mca whose only unreadable chunks are ones the .strata replaces (or whose header is cut"
+                    + " short, without .mcc files) is copied to strata/quarantine/ and then removed, instead of"
+                    + " stopping its region.")
+    boolean quarantineUnreadable;
+
     /** For tests: called with the closed temporary file right before it is proven against the merged region. */
     Consumer<Path> beforeProof = tmp -> {};
 
@@ -116,6 +128,7 @@ final class ConvertCommand extends WorldCommand {
     Consumer<Path> afterMcaDeleted = mca -> {};
 
     private final Set<StorageType> unusableDictionary = EnumSet.noneOf(StorageType.class);
+    private @Nullable McaQuarantine quarantine;
     private int converted;
     private int completed;
     private int alreadyConverted;
@@ -134,6 +147,7 @@ final class ConvertCommand extends WorldCommand {
 
     @Override
     void run(WorldContext ctx) {
+        quarantine = new McaQuarantine(ctx, "convert");
         List<RegionFiles> regions = new ArrayList<>();
         for (StorageDir storage : ctx.storageDirs()) {
             try {
@@ -211,18 +225,36 @@ final class ConvertCommand extends WorldCommand {
         String strataBefore = strata == null ? null : Disk.stamp(strata);
         Files.deleteIfExists(tmp); // left by a run that crashed; nothing else ever writes this name
 
+        if (McaQuarantine.truncatedWithoutMcc(mca, before)) {
+            // Nothing in it can be read: with --quarantine-unreadable it is kept in the quarantine and removed.
+            String reason = McaQuarantine.truncatedReason(mca);
+            if (!quarantineUnreadable) {
+                throw new RegionFailure(ctx.label(mca) + ": " + reason + "; nothing was changed ("
+                        + McaQuarantine.HINT + ")");
+            }
+            Objects.requireNonNull(quarantine).keep(mca, List.of(), List.of(ctx.label(mca) + ": " + reason));
+            emptyFiles++;
+            if (!keepOriginal) {
+                if (strata != null) {
+                    sync.force(strata);
+                }
+                deleteOriginals(ctx, mca, before, new MergedRegion.MccFiles(List.of(), true));
+            }
+            return;
+        }
+
         boolean emptyMca = false;
         boolean rewritten = false;
         int count = 0;
-        MergedRegion.MccFiles mccFiles = new MergedRegion.MccFiles(List.of(), true);
+        MergedRegion.MccFiles mccFiles;
         try (MergedRegion view = MergedRegion.open(ctx, mca, strata, region.x(), region.z())) {
+            // An .mcc that the header does not list and no record or tombstone covers may be the only copy of a chunk
+            // whose header entry was damaged: it stops the region. Every other .mcc is in use or dead data.
+            mccFiles = view.mccFiles();
             if (view.mcaIndexes().length == 0) {
-                McaSafety.requireNoDataBehindEmptyHeader(ctx, mca, before);
+                McaSafety.requireNoDataBehindEmptyHeader(ctx, mca, mccFiles);
                 emptyMca = true;
             } else {
-                // An .mcc that the header does not list and no record or tombstone covers may be the only copy of a
-                // chunk whose header entry was damaged: it stops the region. Every other .mcc is in use or dead data.
-                mccFiles = view.mccFiles();
                 if (!keepOriginal) {
                     view.requireNoStray(mccFiles);
                 } else if (!mccFiles.ofKind(MergedRegion.MccKind.STRAY).isEmpty()) {
@@ -230,9 +262,12 @@ final class ConvertCommand extends WorldCommand {
                             + " --keep-original refuses this region until the header is repaired")));
                 }
                 if (!view.hasUncoveredMcaChunks()) {
-                    List<String> problems = view.validate().all();
-                    if (!problems.isEmpty()) {
-                        throw new RegionFailure(problems);
+                    MergedRegion.Validation validation = view.validate();
+                    if (!validation.errors().isEmpty()) {
+                        throw new RegionFailure(validation.all());
+                    }
+                    if (!validation.notes().isEmpty()) {
+                        quarantineCovered(ctx, mca, before, validation.notes());
                     }
                     count = view.chunkIndexes().length;
                     if (!keepOriginal) {
@@ -242,7 +277,11 @@ final class ConvertCommand extends WorldCommand {
                     }
                 } else {
                     ZstdDictionary dictionary = dictionaryFor(ctx, region.storage().type());
-                    count = writeTemporary(ctx, region, view, tmp, dictionary);
+                    List<String> notes = new ArrayList<>();
+                    count = writeTemporary(ctx, region, view, tmp, dictionary, notes);
+                    if (!notes.isEmpty()) {
+                        quarantineCovered(ctx, mca, before, notes);
+                    }
                     beforeProof.accept(tmp);
                     List<String> problems =
                             RegionProof.proveStrata(ctx, view, tmp, region.x(), region.z(), ctx.label(target));
@@ -283,6 +322,22 @@ final class ConvertCommand extends WorldCommand {
         }
     }
 
+    /**
+     * Chunks of the {@code .mca} that cannot be read, all of them covered by the {@code .strata} (no server reads
+     * them): the region stops, unless {@code --quarantine-unreadable} has the old files copied to the quarantine first
+     * (ruling R28).
+     */
+    private void quarantineCovered(WorldContext ctx, Path mca, FileStates before, List<String> notes)
+            throws IOException {
+        if (!quarantineUnreadable) {
+            List<String> lines = new ArrayList<>(notes);
+            lines.add(ctx.label(mca) + ": the .strata replaces these chunks, so no server reads them, but removing the"
+                    + " file would throw them away; nothing was changed (" + McaQuarantine.HINT + ")");
+            throw new RegionFailure(lines);
+        }
+        Objects.requireNonNull(quarantine).keep(mca, before.externals(), notes);
+    }
+
     /** The default dictionary of a storage type; null if there is none or with {@code --no-dict}. */
     private @Nullable ZstdDictionary dictionaryFor(WorldContext ctx, StorageType type) throws RegionFailure {
         if (noDict) {
@@ -306,11 +361,13 @@ final class ConvertCommand extends WorldCommand {
      * chunk that the {@code .mca} still has. Every chunk of the {@code .mca}, covered or not, is read, so that nothing
      * unreadable is thrown away with it.
      *
+     * @param notes receives a line for each covered {@code .mca} chunk that cannot be read (no server reads it)
      * @return the number of chunks of the merged region
-     * @throws RegionFailure naming every chunk that could not be read or encoded; the caller deletes {@code tmp}
+     * @throws RegionFailure naming every chunk of the merged region that could not be read or encoded (and the
+     *     covered ones that could not be read either); the caller deletes {@code tmp}
      */
     private int writeTemporary(WorldContext ctx, RegionFiles region, MergedRegion view, Path tmp,
-            @Nullable ZstdDictionary dictionary) throws IOException {
+            @Nullable ZstdDictionary dictionary, List<String> notes) throws IOException {
         RegionContainer container = RegionContainer.open(tmp, region.x(), region.z(), TEMPORARY_FILE);
         try {
             List<String> problems = new ArrayList<>();
@@ -343,15 +400,21 @@ final class ConvertCommand extends WorldCommand {
                             container.write(x, z, record, entry.timestamp());
                         }
                     }
-                    if (inMca) {
-                        view.readMca(index); // covered, never read by a server, but not to be thrown away unread
-                    }
                 } catch (ChunkProblem p) {
                     problems.add(p.line());
                 }
+                if (entry != null && inMca) {
+                    try {
+                        view.readMca(index); // covered, never read by a server, but not to be thrown away unread
+                    } catch (ChunkProblem p) {
+                        notes.add(p.line());
+                    }
+                }
             }
             if (!problems.isEmpty()) {
-                throw new RegionFailure(problems);
+                List<String> all = new ArrayList<>(problems);
+                all.addAll(notes);
+                throw new RegionFailure(all);
             }
             container.close();
         } catch (Throwable t) {
@@ -415,6 +478,11 @@ final class ConvertCommand extends WorldCommand {
         if (failed > 0) {
             parts.add(Text.count(failed) + " regions were NOT converted (see the errors); their files were left"
                     + " as they were");
+        }
+        McaQuarantine kept = quarantine;
+        if (kept != null && kept.files() > 0) {
+            parts.add("Copies of " + Text.count(kept.files()) + " files with data that could not be read were kept"
+                    + " in " + kept.label() + " (--quarantine-unreadable)");
         }
         if (parts.isEmpty()) {
             parts.add("Nothing to convert");

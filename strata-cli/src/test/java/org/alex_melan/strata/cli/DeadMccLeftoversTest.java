@@ -454,6 +454,102 @@ class DeadMccLeftoversTest {
         assertThat(TestWorlds.allRawChunks(w)).isEqualTo(effective);
     }
 
+    // ---- C-I2: an export of a region whose every chunk is deleted leaves an empty .mca and a dead .mcc ----------
+
+    /** Every chunk of r.0.0.mca, the oversized one in its .mcc included, has a tombstone in the .strata. */
+    private static Map<String, Chunk> everyChunkTombstoned(Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        Map<String, Chunk> effective = TestWorlds.allRawChunks(w);
+        Path mca = file(w, REGION, 0, 0, "mca");
+        int[] all;
+        try (AnvilRegionReader reader = AnvilRegionReader.open(mca)) {
+            all = reader.presentIndexes().toArray();
+        }
+        try (RegionContainer container = RegionContainer.open(file(w, REGION, 0, 0, "strata"), 0, 0, NO_SYNC)) {
+            for (int index : all) {
+                container.delete(index & 31, index >> 5, NEWER);
+            }
+        }
+        effective.keySet().removeIf(k -> k.startsWith(REGION + "/r.0.0.mca#"));
+        return effective;
+    }
+
+    @Test
+    void anEmptiedRegionWhoseOldMccCouldNotBeDeletedIsFinishedByTheNextExport(@TempDir Path w) throws IOException {
+        Map<String, Chunk> effective = everyChunkTombstoned(w);
+        Path leftover = mccOf(w, 0, 0, OVERSIZED);
+        Path strata = file(w, REGION, 0, 0, "strata");
+
+        int exit = runWith(cli -> ((ExportCommand) cli.getSubcommands().get("export").getCommand()).deleter = FAILS,
+                "export", w.toString());
+
+        assertThat(exit).isEqualTo(1);
+        assertThat(leftover).exists();
+        assertThat(strata).exists();
+        assertThat(out).as("the .mca was replaced: not 'left as they were'")
+                .doesNotContain("left as they were")
+                .contains("could not be removed");
+
+        assertThat(run("export", w.toString())).as(err).isZero();
+        assertThat(err).doesNotContain("header lists no chunks");
+        assertThat(leftover).doesNotExist();
+        assertThat(strata).doesNotExist();
+        assertThat(WorldGuard.isArmed(w)).as("the world can be disarmed").isFalse();
+        assertThat(TestWorlds.allRawChunks(w)).isEqualTo(effective);
+    }
+
+    @Test
+    void anEmptiedRegionThatCrashedAfterTheMcaMoveIsFinishedByTheNextExport(@TempDir Path w) throws IOException {
+        Map<String, Chunk> effective = everyChunkTombstoned(w);
+        Path leftover = mccOf(w, 0, 0, OVERSIZED);
+
+        int exit = runWith(cli -> ((ExportCommand) cli.getSubcommands().get("export").getCommand()).afterMcaMoved =
+                CRASH, "export", w.toString());
+        assertThat(exit).isEqualTo(1);
+        assertThat(leftover).exists();
+        assertThat(Files.size(file(w, REGION, 0, 0, "mca"))).as("the new, empty .mca is in place").isLessThan(8193);
+
+        assertThat(run("export", w.toString())).as(err).isZero();
+        assertThat(leftover).doesNotExist();
+        assertThat(file(w, REGION, 0, 0, "strata")).doesNotExist();
+        assertThat(WorldGuard.isArmed(w)).isFalse();
+        assertThat(TestWorlds.allRawChunks(w)).isEqualTo(effective);
+    }
+
+    @Test
+    void anEmptiedRegionLeftWithADeadMccIsAlsoFinishedByConvert(@TempDir Path w) throws IOException {
+        everyChunkTombstoned(w);
+        Path leftover = mccOf(w, 0, 0, OVERSIZED);
+        runWith(cli -> ((ExportCommand) cli.getSubcommands().get("export").getCommand()).deleter = FAILS,
+                "export", w.toString());
+        assertThat(leftover).exists();
+
+        assertThat(run("convert", w.toString())).as(err).isZero();
+
+        assertThat(err).doesNotContain("header lists no chunks");
+        assertThat(leftover).doesNotExist();
+        assertThat(file(w, REGION, 0, 0, "mca")).doesNotExist();
+    }
+
+    @Test
+    void anEmptyHeaderNextToAnMccThatNothingCoversIsStillRefused(@TempDir Path w) throws IOException {
+        everyChunkTombstoned(w);
+        runWith(cli -> ((ExportCommand) cli.getSubcommands().get("export").getCommand()).deleter = FAILS,
+                "export", w.toString());
+        int unknown = 0;
+        try (RegionContainer container = RegionContainer.openReadOnly(file(w, REGION, 0, 0, "strata"), 0, 0)) {
+            while (container.entry(unknown & 31, unknown >> 5).isPresent()) {
+                unknown++;
+            }
+        }
+        Path stray = mccOf(w, 0, 0, unknown); // the .strata knows nothing about its chunk: it may be the only copy
+        Files.write(stray, new byte[] {1, 2, 3});
+
+        assertThat(run("export", w.toString())).isEqualTo(1);
+        assertThat(stray).exists();
+        assertThat(file(w, REGION, 0, 0, "strata")).exists();
+    }
+
     @Test
     void aStrayMccNextToACorruptedRecordSaysSo(@TempDir Path w) throws IOException {
         TestWorlds.synthetic(w);

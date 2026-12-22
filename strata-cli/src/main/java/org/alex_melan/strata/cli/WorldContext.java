@@ -1,12 +1,15 @@
 package org.alex_melan.strata.cli;
 
+import static java.nio.file.StandardOpenOption.CREATE_NEW;
 import static java.nio.file.StandardOpenOption.READ;
+import static java.nio.file.StandardOpenOption.WRITE;
 
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.EnumMap;
@@ -93,6 +96,87 @@ final class WorldContext {
         @SuppressWarnings("unchecked")
         Optional<ZstdDictionary> dictionary = (Optional<ZstdDictionary>) cached;
         return dictionary;
+    }
+
+    /** The world is in use by another process (a running server); the message says so. */
+    static final class InUseException extends Exception {
+        private static final long serialVersionUID = 1L;
+
+        InUseException(String message) {
+            super(message);
+        }
+    }
+
+    /**
+     * Locks {@code session.lock} exclusively for a command that changes the world, for as long as the returned handle
+     * is open: Minecraft locks the same file when it opens the world and refuses to start if it cannot, so no server
+     * can start on the world while the command replaces its files (a server that wrote to a file the command then
+     * replaced would lose those writes). A missing file is created for the run, and deleted again (while still locked)
+     * when the handle is closed. Where the file system has no locks, or the file cannot be opened for writing, the
+     * world is only checked as by {@link #inUse()}.
+     *
+     * @throws InUseException if another process (or this one) holds the lock: a server is running on the world
+     */
+    AutoCloseable lockForChanges() throws InUseException {
+        Path lock = root.resolve("session.lock");
+        String message = "the world is in use: " + label(lock) + " is locked by another process";
+        FileChannel channel;
+        boolean created;
+        try {
+            try {
+                channel = FileChannel.open(lock, CREATE_NEW, WRITE);
+                created = true;
+            } catch (FileAlreadyExistsException exists) {
+                channel = FileChannel.open(lock, WRITE);
+                created = false;
+            }
+        } catch (IOException e) {
+            Optional<String> inUse = inUse(); // e.g. a read-only file: at least look
+            if (inUse.isPresent()) {
+                throw new InUseException(inUse.get());
+            }
+            return () -> {};
+        }
+        FileChannel open = channel;
+        boolean ours = created;
+        try {
+            FileLock held = open.tryLock();
+            if (held == null) {
+                throw new InUseException(message);
+            }
+            return () -> {
+                try {
+                    if (ours) {
+                        Files.deleteIfExists(lock); // still locked: no server can have started on it meanwhile
+                    }
+                } catch (IOException e) {
+                    // an empty session.lock is harmless: Minecraft creates one in every world
+                } finally {
+                    try {
+                        held.release();
+                    } finally {
+                        open.close();
+                    }
+                }
+            };
+        } catch (OverlappingFileLockException e) {
+            closeQuietly(channel);
+            throw new InUseException(message); // locked by this very process
+        } catch (InUseException e) {
+            closeQuietly(channel);
+            throw e;
+        } catch (IOException e) {
+            closeQuietly(channel);
+            return () -> {}; // a file system without locks: nothing to go by
+        }
+    }
+
+    private static void closeQuietly(FileChannel channel) {
+        try {
+            channel.close();
+        } catch (IOException e) {
+            // nothing was written through it
+        }
     }
 
     /**

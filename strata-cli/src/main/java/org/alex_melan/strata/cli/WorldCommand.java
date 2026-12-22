@@ -16,8 +16,9 @@ import picocli.CommandLine.Spec;
  * world.
  *
  * <p>Every command looks at {@code session.lock} first: Minecraft keeps it locked while a server runs, and a world
- * under a server is neither converted nor exported nor given a dictionary. Only the read-only commands
- * ({@link ReadCommand}) can be told to go on with {@code --allow-live}.
+ * under a server is neither converted nor exported nor given a dictionary. A command that changes the world keeps
+ * {@code session.lock} locked itself until it is done, so that no server can start on the world in the middle of the
+ * run. Only the read-only commands ({@link ReadCommand}) can be told to go on with {@code --allow-live}.
  */
 abstract class WorldCommand implements Callable<Integer> {
 
@@ -45,12 +46,21 @@ abstract class WorldCommand implements Callable<Integer> {
                 err.println("error: " + e.getMessage());
                 return EXIT_USAGE;
             }
-            Optional<String> inUse = ctx.inUse();
-            if (inUse.isPresent()) {
-                if (!readOnly()) {
-                    err.println("error: " + inUse.get() + " (stop the server first)");
+            if (!readOnly()) {
+                AutoCloseable lock;
+                try {
+                    lock = ctx.lockForChanges();
+                } catch (WorldContext.InUseException e) {
+                    err.println("error: " + e.getMessage() + " (stop the server first)");
                     return EXIT_DATA_ERRORS;
                 }
+                try (lock) {
+                    run(ctx);
+                }
+                return ctx.reporter().hasErrors() ? EXIT_DATA_ERRORS : EXIT_OK;
+            }
+            Optional<String> inUse = ctx.inUse();
+            if (inUse.isPresent()) {
                 if (!allowLive()) {
                     err.println("error: " + inUse.get() + " (stop the server first, or use --allow-live to read it"
                             + " anyway)");

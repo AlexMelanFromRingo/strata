@@ -391,6 +391,167 @@ class ConvertExportTest {
     }
 
     @Test
+    void everyCommandThatChangesTheWorldHoldsTheSessionLockForTheWholeRun(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        Path lock = w.resolve("session.lock");
+        List<String> seen = new java.util.ArrayList<>();
+        Consumer<Path> probe = file -> seen.add(lockState(lock));
+
+        assertThat(runWith(cli -> ((ConvertCommand) cli.getSubcommands().get("convert").getCommand()).beforeProof =
+                probe, "convert", w.toString())).as(err).isZero();
+        assertThat(runWith(cli -> ((ExportCommand) cli.getSubcommands().get("export").getCommand()).beforeProof =
+                probe, "export", w.toString())).as(err).isZero();
+
+        assertThat(seen).isNotEmpty().containsOnly("held by this process");
+        assertThat(lockState(lock)).as("released after the run").isEqualTo("free");
+    }
+
+    @Test
+    void aWorldWithoutSessionLockGetsOneWhileACommandChangesIt(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        Path lock = w.resolve("session.lock");
+        assertThat(lock).doesNotExist();
+        List<String> seen = new java.util.ArrayList<>();
+
+        assertThat(runWith(cli -> ((ConvertCommand) cli.getSubcommands().get("convert").getCommand()).beforeProof =
+                file -> seen.add(lockState(lock)), "convert", w.toString())).as(err).isZero();
+
+        assertThat(seen).isNotEmpty().containsOnly("held by this process");
+        assertThat(run("verify", w.toString())).as("read-only commands work as before").isZero();
+    }
+
+    /** Whether {@code session.lock} can be locked now: what a server starting at this moment would find. */
+    private static String lockState(Path lock) {
+        try (FileChannel channel = FileChannel.open(lock, WRITE, java.nio.file.StandardOpenOption.CREATE);
+                FileLock held = channel.tryLock()) {
+            return held == null ? "held by another process" : "free";
+        } catch (java.nio.channels.OverlappingFileLockException e) {
+            return "held by this process";
+        } catch (IOException e) {
+            return "error: " + e;
+        }
+    }
+
+    @Test
+    void exportClosesEveryReaderOfTheOldMcaBeforeItReplacesIt(@TempDir Path w) throws IOException {
+        Path fd = Path.of("/proc/self/fd");
+        org.junit.jupiter.api.Assumptions.assumeTrue(Files.isDirectory(fd), "needs /proc/self/fd");
+        TestWorlds.synthetic(w);
+        Path mca = file(w, REGION, -1, 0, "mca");
+        try (RegionContainer container = RegionContainer.open(file(w, REGION, -1, 0, "strata"), -1, 0, NO_SYNC)) {
+            byte[] raw = TestWorlds.payload(4242);
+            container.write(0, 31, ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, null), 1_800_000_000);
+        }
+        List<List<Path>> openWhenMoved = new java.util.ArrayList<>();
+
+        int exit = runWith(cli -> ((ExportCommand) cli.getSubcommands().get("export").getCommand())
+                .afterExternalsMoved = target -> openWhenMoved.add(openDescriptorsOf(fd, target)),
+                "export", "--region", "region:-1,0", w.toString());
+
+        assertThat(exit).as(err).isZero();
+        assertThat(openWhenMoved).as("the .mca is replaced while nothing holds it open (Windows refuses that)")
+                .containsExactly(List.of());
+        assertThat(mca).exists();
+    }
+
+    /** The open file descriptors of this process that refer to {@code file}. */
+    private static List<Path> openDescriptorsOf(Path fd, Path file) {
+        try (Stream<Path> links = Files.list(fd)) {
+            Path target = file.toRealPath();
+            return links.filter(link -> {
+                try {
+                    return Files.readSymbolicLink(link).equals(target);
+                } catch (IOException e) {
+                    return false; // closed meanwhile (the listing itself)
+                }
+            }).toList();
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
+
+    @Test
+    void aStrataFileThatVanishesBeforeItsTurnIsReportedNotACrash(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        assertThat(run("convert", w.toString())).as(err).isZero();
+        boolean[] done = {false};
+
+        // While the first region of a folder is exported, the .strata files of the regions after it disappear (as if
+        // something else were changing the world): they were listed, but are gone when their turn comes.
+        int exit = runWith(cli -> ((ExportCommand) cli.getSubcommands().get("export").getCommand()).beforeProof =
+                staged -> {
+                    if (done[0]) {
+                        return;
+                    }
+                    String current = staged.getFileName().toString().replace(".mca", ".strata");
+                    try (Stream<Path> siblings = Files.list(staged.getParent().getParent())) {
+                        for (Path other : siblings.filter(p -> p.getFileName().toString().endsWith(".strata")
+                                && !p.getFileName().toString().equals(current)).toList()) {
+                            Files.delete(other);
+                            done[0] = true;
+                        }
+                    } catch (IOException e) {
+                        throw new java.io.UncheckedIOException(e);
+                    }
+                }, "export", w.toString());
+
+        assertThat(exit).isEqualTo(1);
+        assertThat(err).doesNotContain("NullPointerException").contains("vanished");
+    }
+
+    @Test
+    void verifyWarnsAboutCrashDamageThatTheStrataFileRolledBack(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        Path strata = file(w, REGION, 3, 3, "strata");
+        Path image = w.resolve("image");
+        long hole;
+        try (RegionContainer container = RegionContainer.open(strata, 3, 3, NO_SYNC)) {
+            byte[] raw = TestWorlds.payload(1);
+            container.write(0, 0, ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, null), 1);
+            container.flush(); // a checkpoint; what follows was not forced when the power went
+            hole = container.fileBytes();
+            container.write(1, 0, ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, null), 2);
+            container.write(2, 0, ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, null), 2);
+            Files.copy(strata, image);
+        }
+        Files.move(image, strata, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        try (FileChannel channel = FileChannel.open(strata, WRITE)) {
+            channel.write(ByteBuffer.allocate(32), hole); // the header of the record of chunk (1, 0)
+        }
+
+        assertThat(run("verify", w.toString())).as(err).isZero();
+
+        assertThat(err).contains("warning").contains("r.3.3.strata").contains("1 damaged record")
+                .contains(String.valueOf(hole));
+    }
+
+    @Test
+    void convertRefusesARegionWhoseHeaderPointsTwoChunksAtTheSameSectors(@TempDir Path w) throws IOException {
+        TestWorlds.synthetic(w);
+        Path mca = file(w, REGION, -1, 0, "mca");
+        int a;
+        int b;
+        try (AnvilRegionReader reader = AnvilRegionReader.open(mca)) {
+            int[] present = reader.presentIndexes().toArray();
+            a = present[0];
+            b = present[1];
+        }
+        try (FileChannel channel = FileChannel.open(mca, READ, WRITE)) {
+            ByteBuffer entry = ByteBuffer.allocate(4);
+            channel.read(entry, 4L * b);
+            channel.write(entry.flip(), 4L * a); // A now points at B's sectors; A's own data is no longer referenced
+        }
+        byte[] before = Files.readAllBytes(mca);
+
+        assertThat(run("convert", w.toString())).isEqualTo(1);
+
+        assertThat(err).contains(REGION + "/r.-1.0.mca chunk (" + (a & 31) + "," + (a >> 5) + "): ")
+                .contains("overlapping allocation");
+        assertThat(mca).hasBinaryContent(before);
+        assertThat(file(w, REGION, -1, 0, "strata")).doesNotExist();
+    }
+
+    @Test
     void verifyAndStatsNeverChangeAFileThatNeedsRepair(@TempDir Path w) throws IOException {
         TestWorlds.synthetic(w);
         assertThat(run("convert", w.toString())).as(err).isZero();
