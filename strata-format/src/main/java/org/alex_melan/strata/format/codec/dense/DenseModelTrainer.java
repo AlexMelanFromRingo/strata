@@ -33,8 +33,8 @@ public final class DenseModelTrainer {
     private static final int TABLE_BITS = Integer.getInteger("tb", 20);
     private static final int MAX_VOCABULARY = 6000;
     private static final int LEAST_USES = 4;
-    /** The first pass over the held-out samples learns fast; the last one, which counts, as decoders do. */
-    private static final int[] LEARN_SHIFTS = {13, 14, DenseCodec.LEARN_SHIFT};
+    /** The learning rate of the weights in each pass over the held-out samples, as a power of two: ever slower. */
+    private static final int[] LEARN_SHIFTS = {13, 14, 15};
 
     /** A sample chunk: its uncompressed NBT and the seed of its world. */
     public record Sample(byte[] raw, long seed) {}
@@ -73,12 +73,13 @@ public final class DenseModelTrainer {
             (i % 5 == 4 ? mixed : counted).add(samples.get(i));
         }
         parallel(counted, sample -> run(
-                sample, empty, new CountingContexts(counts), new CountingCells(cellCounts)));
+                sample, empty, RangeCoder.encoder(),
+                new Workspace(empty, new CountingContexts(counts), new CountingCells(cellCounts))));
         byte[] cellTable = freeze(cellCounts);
         byte[] table = freeze(counts);
         log.accept("tables: from " + counted.size() + " chunks, " + used(cellTable) + " + " + used(table) + " entries");
 
-        Arrays.fill(cellWeights, (1 << Contexts.WEIGHT_SHIFT) / 24);
+        Arrays.fill(cellWeights, (1 << Contexts.WEIGHT_SHIFT) / 10);
         Arrays.fill(weights, (1 << Contexts.WEIGHT_SHIFT) / 6);
         for (int i = 0; i < Contexts.SETS; i++) {
             weights[i * Contexts.WIDTH + Contexts.WIDTH - 1] = 0;
@@ -90,10 +91,13 @@ public final class DenseModelTrainer {
         for (int pass = 0; pass < LEARN_SHIFTS.length; pass++) {
             boolean last = pass == LEARN_SHIFTS.length - 1;
             double bits = 0;
+            Workspace workspace = new Workspace(
+                    model,
+                    new LearningContexts(table, weights, LEARN_SHIFTS[pass]),
+                    new LearningCells(cellTable, cellWeights, LEARN_SHIFTS[pass]));
             for (Sample sample : mixed) {
                 RangeCoder coder = RangeCoder.encoder();
-                run(sample, model, new Contexts(coder, table, weights, LEARN_SHIFTS[pass]),
-                        new CellPredictor(coder, cellTable, cellWeights, LEARN_SHIFTS[pass]));
+                run(sample, model, coder, workspace);
                 bits += coder.finish().length * 8.0;
                 if (last) {
                     add(cellSum, cellWeights);
@@ -123,7 +127,8 @@ public final class DenseModelTrainer {
         return NbtIo.readNamedRoot(new DataInputStream(new ByteArrayInputStream(sample.raw)));
     }
 
-    private static void run(Sample sample, DenseModel model, Contexts cm, CellPredictor cells) throws IOException {
+    private static void run(Sample sample, DenseModel model, RangeCoder coder, Workspace workspace)
+            throws IOException {
         CompoundTag root = parse(sample);
         ChunkParts parts = new ChunkParts(root, model.states);
         if (parts.sections() == 0) {
@@ -131,8 +136,8 @@ public final class DenseModelTrainer {
         }
         Gradient gradient = DenseCodec.gradient(root, parts, sample.seed, model.states);
         DenseCodec.code(
-                cm, cells, model, gradient, DenseCodec.coordinate(root, "xPos"), DenseCodec.coordinate(root, "zPos"),
-                sample.raw.length, root, parts, Set.of(), new ArrayList<>(), null);
+                workspace, coder, model, gradient, DenseCodec.coordinate(root, "xPos"),
+                DenseCodec.coordinate(root, "zPos"),                 sample.raw.length, root, parts, Set.of(), new ArrayList<>(), null);
     }
 
     private interface Task {
@@ -256,7 +261,7 @@ public final class DenseModelTrainer {
         private final int shift;
 
         CountingContexts(AtomicLongArray counts) {
-            super(RangeCoder.encoder(), new byte[2], new int[0], 0);
+            super(new byte[2], new int[0]);
             this.counts = counts;
             this.shift = 32 - Integer.numberOfTrailingZeros(counts.length());
         }
@@ -276,15 +281,80 @@ public final class DenseModelTrainer {
         private final int shift;
 
         CountingCells(AtomicLongArray counts) {
-            super(RangeCoder.encoder(), new byte[2], new int[0], 0);
+            super(new byte[2], new int[0]);
             this.counts = counts;
             this.shift = 32 - Integer.numberOfTrailingZeros(counts.length());
         }
 
         @Override
-        int bit(int bit, int shape, int surroundings, int material) {
-            for (int context : frozenContext) {
-                counts.getAndAdd(context >>> shift, bit == 0 ? 1 : 1L << 32);
+        int bit(int bit, int shape, int material) {
+            long one = bit == 0 ? 1 : 1L << 32;
+            counts.getAndAdd(frozen0 >>> shift, one);
+            counts.getAndAdd(frozen1 >>> shift, one);
+            counts.getAndAdd(frozen2 >>> shift, one);
+            counts.getAndAdd(frozen3 >>> shift, one);
+            return bit;
+        }
+    }
+
+    /** Moves the weights after every bit so that the prediction would have been a little better. */
+    private static final class LearningContexts extends Contexts {
+
+        private final int[] weights;
+        private final int shift;
+        private final int[] in = new int[WIDTH];
+
+        LearningContexts(byte[] frozen, int[] weights, int shift) {
+            super(frozen, weights);
+            this.weights = weights;
+            this.shift = shift;
+        }
+
+        @Override
+        int bit(int bit, int set, int inputs, int node) {
+            inputs(in, inputs, node);
+            int w = set * WIDTH;
+            long dot = (long) weights[w + WIDTH - 1] << 8;
+            for (int i = 0; i < 2 * inputs; i++) {
+                dot += (long) in[i] * weights[w + i];
+            }
+            super.bit(bit, set, inputs, node);
+            int error = (bit << 16) - Logistic.squash((int) (dot >> WEIGHT_SHIFT));
+            for (int i = 0; i < 2 * inputs; i++) {
+                weights[w + i] += in[i] * error >> shift;
+            }
+            weights[w + WIDTH - 1] += error << 8 >> shift;
+            return bit;
+        }
+    }
+
+    private static final class LearningCells extends CellPredictor {
+
+        private final int[] weights;
+        private final int shift;
+        private final int[] in = new int[WIDTH];
+
+        LearningCells(byte[] frozen, int[] weights, int shift) {
+            super(frozen, weights);
+            this.weights = weights;
+            this.shift = shift;
+        }
+
+        @Override
+        int bit(int bit, int shape, int material) {
+            inputs(in);
+            int s = shapeSet(shape);
+            int m = materialSet(material);
+            long dot = 0;
+            for (int i = 0; i < WIDTH; i++) {
+                dot += (long) in[i] * (weights[s + i] + weights[m + i]);
+            }
+            super.bit(bit, shape, material);
+            int error = (bit << 16) - Logistic.squash((int) (dot >> Contexts.WEIGHT_SHIFT));
+            for (int i = 0; i < WIDTH; i++) {
+                int change = in[i] * error >> shift;
+                weights[s + i] += change;
+                weights[m + i] += change;
             }
             return bit;
         }

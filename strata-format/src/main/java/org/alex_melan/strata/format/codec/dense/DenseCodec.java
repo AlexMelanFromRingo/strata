@@ -39,9 +39,6 @@ public final class DenseCodec {
     /** The time limit for everything but terrain, in coded bits: about a third of the decoding time of a big chunk. */
     private static final int MAX_DECISIONS = 24_000;
 
-    /** The rate at which the mixers learn within a chunk. */
-    static final int LEARN_SHIFT = 15;
-
     private DenseCodec() {}
 
     /**
@@ -96,12 +93,13 @@ public final class DenseCodec {
             Map<String, Long> spent)
             throws StrataFormatException {
         RangeCoder coder = RangeCoder.encoder();
-        Contexts cm = new Contexts(coder, model.table, model.weights.clone(), LEARN_SHIFT);
-        CellPredictor cells = new CellPredictor(coder, model.cellTable, model.cellWeights.clone(), LEARN_SHIFT);
         int x = coordinate(root, "xPos");
         int z = coordinate(root, "zPos");
         List<byte[]> blobs = new ArrayList<>();
-        byte[] nbt = code(cm, cells, model, gradient, x, z, rawLength, root, parts, blobFields, blobs, spent);
+        Workspace workspace = model.borrow();
+        byte[] nbt = code(
+                workspace, coder, model, gradient, x, z, rawLength, root, parts, blobFields, blobs, spent);
+        model.giveBack(workspace);
         CRC32C crc = new CRC32C();
         crc.update(nbt);
 
@@ -154,11 +152,11 @@ public final class DenseCodec {
                 }
             }
             RangeCoder coder = RangeCoder.decoder(body, body.length - in.available(), in.available());
-            Contexts cm = new Contexts(coder, model.table, model.weights.clone(), LEARN_SHIFT);
-            CellPredictor cells = new CellPredictor(coder, model.cellTable, model.cellWeights.clone(), LEARN_SHIFT);
+            Workspace workspace = model.borrow();
             byte[] nbt = code(
-                    cm, cells, model, gradient, x >>> 1 ^ -(x & 1), z >>> 1 ^ -(z & 1), rawLength, null, null, Set.of(),
-                    blobs, null);
+                    workspace, coder, model, gradient, x >>> 1 ^ -(x & 1), z >>> 1 ^ -(z & 1), rawLength, null, null,
+                    Set.of(), blobs, null);
+            model.giveBack(workspace);
             CRC32C actual = new CRC32C();
             actual.update(nbt);
             if ((int) actual.getValue() != crc) {
@@ -174,8 +172,8 @@ public final class DenseCodec {
 
     /** Both directions: codes the chunk and returns its NBT. */
     static byte[] code(
-            Contexts cm,
-            CellPredictor cells,
+            Workspace workspace,
+            RangeCoder coder,
             DenseModel model,
             Gradient gradient,
             int chunkX,
@@ -187,6 +185,9 @@ public final class DenseCodec {
             List<byte[]> blobs,
             @Nullable Map<String, Long> spent)
             throws StrataFormatException {
+        Contexts cm = workspace.cm;
+        cm.start(coder);
+        workspace.cells.start(coder);
         Names names = new Names(cm, model.vocabulary, model.vocabularyIndex, rawLength);
         NbtCoder nbt = new NbtCoder(cm, names, rawLength, chunkX, chunkZ, parts, blobFields, blobs);
         NbtOut skeleton = new NbtOut(rawLength);
@@ -212,8 +213,8 @@ public final class DenseCodec {
         for (int i = 0; i < volume.length; i++) {
             volume[i] = sections.get(i).y - lowest;
         }
-        BlockCoder blocks = new BlockCoder(
-                cm, cells, model, nbt, gradient, chunkX, chunkZ, count, lowest * 16, parts == null ? null : parts.literals);
+        BlockCoder blocks = workspace.blocks;
+        blocks.start(nbt, gradient, chunkX, chunkZ, count, lowest * 16, parts == null ? null : parts.literals);
         int[][] palettes = new int[count][];
         int[] forms = new int[count];
         if (parts != null) {
@@ -248,10 +249,13 @@ public final class DenseCodec {
                 heights[i] = HeightmapCoder.unpack(parts.heightmap(i));
             }
         }
-        heights = new HeightmapCoder(cm, model.states, blocks.cell).code(nbt.heightmaps, heights);
+        heights = new HeightmapCoder(cm, model.states, blocks.cell, blocks.cellCount()).code(nbt.heightmaps, heights);
 
-        byte[][][] light = {light(false, cm, model, blocks, sections, volume, count, parts),
-            light(true, cm, model, blocks, sections, volume, count, parts)};
+        workspace.light.start(blocks.cell, blocks.cellCount());
+        byte[][][] light = {
+            light(false, workspace.light, sections, volume, count, parts),
+            light(true, workspace.light, sections, volume, count, parts)
+        };
 
         NbtOut[] deferred = new NbtOut[nbt.deferred.size()];
         for (int i = 0; i < deferred.length; i++) {
@@ -290,9 +294,7 @@ public final class DenseCodec {
 
     private static byte[][] light(
             boolean sky,
-            Contexts cm,
-            DenseModel model,
-            BlockCoder blocks,
+            LightCoder coder,
             List<NbtCoder.SectionInfo> sections,
             int[] volume,
             int count,
@@ -314,7 +316,7 @@ public final class DenseCodec {
                 }
             }
         }
-        return any ? new LightCoder(cm, model.states, blocks.cell).code(sky, present, actual) : new byte[0][];
+        return any ? coder.code(sky, present, actual) : new byte[0][];
     }
 
     private static void blocks(NbtOut out, BlockCoder blocks, int section, int[][] palettes, int[] forms)

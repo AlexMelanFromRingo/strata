@@ -4,99 +4,96 @@ import java.util.Arrays;
 
 /**
  * Predicts one yes-or-no question about a block whose neighbours differ, the hard part of a chunk: "is it the same as
- * this neighbour?". Like {@link Contexts}, but with more opinions, and mixed with the sum of three weight sets: one
- * chosen by the shape of the neighbourhood, one by its wider surroundings and one by the block in question.
+ * this neighbour?". Four frozen opinions and two that adapt within the chunk are weighed by the sum of two weight sets:
+ * one chosen by the shape of the neighbourhood, one by the block in question.
+ *
+ * <p>Most of the decoding time is spent here, so the code is written out instead of looping.
  */
 class CellPredictor {
 
-    static final int STATIC = 9;
-    static final int ADAPTIVE = 4;
-    /** Weights per set, the bias included. */
-    static final int WIDTH = STATIC + ADAPTIVE + 1;
+    static final int FROZEN = 4;
+    static final int ADAPTIVE = 2;
+    /** Weights per set: one per opinion, and a bias. */
+    static final int WIDTH = 8;
 
     static final int SHAPES = 3 * 6 * 20;
-    static final int SURROUNDINGS = 3 * 64;
     static final int MATERIALS = 2 * 256;
-    static final int SETS = SHAPES + SURROUNDINGS + MATERIALS;
+    static final int SETS = SHAPES + MATERIALS;
 
     private static final int ADAPTIVE_BITS = 13;
-    private static final int COUNT_LIMIT = 30;
-    private static final int[] RATE = new int[COUNT_LIMIT + 1];
-    private static final int[] TRUST = new int[COUNT_LIMIT + 1];
-
-    static {
-        for (int n = 0; n <= COUNT_LIMIT; n++) {
-            RATE[n] = 655360 / (10 * n + 16);
-            TRUST[n] = Math.min(n + 1, 6) * 37;
-        }
-        TRUST[0] = 0;
-    }
 
     /** The hashed contexts of the next question. */
-    final int[] frozenContext = new int[STATIC];
+    int frozen0;
 
-    final int[] adaptiveContext = new int[ADAPTIVE];
+    int frozen1;
+    int frozen2;
+    int frozen3;
+    int adaptive0;
+    int adaptive1;
 
-    private final RangeCoder coder;
+    private RangeCoder coder = RangeCoder.encoder();
     private final byte[] frozen;
     private final int frozenShift;
     private final int[] weights;
-    private final int learnShift;
-    private final char[] p = new char[ADAPTIVE << ADAPTIVE_BITS];
-    private final byte[] n = new byte[ADAPTIVE << ADAPTIVE_BITS];
-    private final int[] in = new int[WIDTH];
-    private final int[] slot = new int[ADAPTIVE];
-    long decisions;
+    private final int[] adaptive = new int[ADAPTIVE << ADAPTIVE_BITS];
 
-    CellPredictor(RangeCoder coder, byte[] frozen, int[] weights, int learnShift) {
-        this.coder = coder;
+    /**
+     * @param frozen the trained table; its length is a power of two
+     * @param weights the trained weights
+     */
+    CellPredictor(byte[] frozen, int[] weights) {
         this.frozen = frozen;
         this.frozenShift = 32 - Integer.numberOfTrailingZeros(frozen.length);
         this.weights = weights;
-        this.learnShift = learnShift;
-        this.in[WIDTH - 1] = 256;
-        Arrays.fill(p, (char) 0x8000);
     }
 
-    int bit(int bit, int shape, int surroundings, int material) {
-        int[] in = this.in;
+    /** Forgets everything about the last chunk. */
+    void start(RangeCoder coder) {
+        this.coder = coder;
+        Arrays.fill(adaptive, Adaptive.UNSEEN);
+    }
+
+    /** The first weight of a neighbourhood's set. */
+    static int shapeSet(int shape) {
+        return shape * WIDTH;
+    }
+
+    /** The first weight of a block's set. */
+    static int materialSet(int material) {
+        return (SHAPES + material) * WIDTH;
+    }
+
+    int bit(int bit, int shape, int material) {
+        byte[] table = frozen;
         int[] w = weights;
-        for (int i = 0; i < STATIC; i++) {
-            in[i] = frozen[frozenContext[i] >>> frozenShift] << 4;
-        }
-        for (int i = 0; i < ADAPTIVE; i++) {
-            int s = (i << ADAPTIVE_BITS) + (adaptiveContext[i] >>> 32 - ADAPTIVE_BITS);
-            slot[i] = s;
-            in[STATIC + i] = Logistic.stretch(p[s]) * TRUST[n[s]] >> 8;
-        }
-        int w1 = shape * WIDTH;
-        int w2 = (SHAPES + surroundings) * WIDTH;
-        int w3 = (SHAPES + SURROUNDINGS + material) * WIDTH;
-        long dot = 0;
-        for (int i = 0; i < WIDTH; i++) {
-            dot += (long) in[i] * (w[w1 + i] + w[w2 + i] + w[w3 + i]);
-        }
-        int p1 = Logistic.squash((int) (dot >> Contexts.WEIGHT_SHIFT));
-        int result = coder.code(bit, p1);
-        decisions++;
-        int error = (result << 16) - p1;
-        if (Math.abs(error) > 256) {
-            for (int i = 0; i < WIDTH; i++) {
-                int change = in[i] * error >> learnShift;
-                w[w1 + i] += change;
-                w[w2 + i] += change;
-                w[w3 + i] += change;
-            }
-        }
-        int target = result == 0 ? 0 : 65535;
-        for (int i = 0; i < ADAPTIVE; i++) {
-            int s = slot[i];
-            int count = n[s];
-            p[s] += (char) ((target - p[s]) * (long) RATE[count] >> 16);
-            if (count < COUNT_LIMIT) {
-                n[s] = (byte) (count + 1);
-            }
-        }
+        int[] a = adaptive;
+        int s = shapeSet(shape);
+        int m = materialSet(material);
+        int i0 = adaptive0 >>> 32 - ADAPTIVE_BITS;
+        int i1 = (1 << ADAPTIVE_BITS) + (adaptive1 >>> 32 - ADAPTIVE_BITS);
+        int a0 = a[i0];
+        int a1 = a[i1];
+        long dot = (long) (table[frozen0 >>> frozenShift] << 4) * (w[s] + w[m])
+                + (long) (table[frozen1 >>> frozenShift] << 4) * (w[s + 1] + w[m + 1])
+                + (long) (table[frozen2 >>> frozenShift] << 4) * (w[s + 2] + w[m + 2])
+                + (long) (table[frozen3 >>> frozenShift] << 4) * (w[s + 3] + w[m + 3])
+                + (long) Adaptive.opinion(a0) * (w[s + 4] + w[m + 4])
+                + (long) Adaptive.opinion(a1) * (w[s + 5] + w[m + 5])
+                + ((long) (w[s + 6] + w[m + 6]) << 8);
+        int result = coder.code(bit, Logistic.squash((int) (dot >> Contexts.WEIGHT_SHIFT)));
+        a[i0] = Adaptive.update(a0, result);
+        a[i1] = Adaptive.update(a1, result);
         return result;
+    }
+
+    /** What the mixer sees next, for the trainer. */
+    void inputs(int[] in) {
+        in[0] = frozen[frozen0 >>> frozenShift] << 4;
+        in[1] = frozen[frozen1 >>> frozenShift] << 4;
+        in[2] = frozen[frozen2 >>> frozenShift] << 4;
+        in[3] = frozen[frozen3 >>> frozenShift] << 4;
+        in[4] = Adaptive.opinion(adaptive[adaptive0 >>> 32 - ADAPTIVE_BITS]);
+        in[5] = Adaptive.opinion(adaptive[(1 << ADAPTIVE_BITS) + (adaptive1 >>> 32 - ADAPTIVE_BITS)]);
+        in[6] = 256;
     }
 }

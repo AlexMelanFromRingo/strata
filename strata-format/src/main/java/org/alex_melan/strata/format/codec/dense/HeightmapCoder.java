@@ -21,11 +21,13 @@ final class HeightmapCoder {
     private final Contexts cm;
     private final StateTable states;
     private final char[] cell;
+    private final int cells;
 
-    HeightmapCoder(Contexts cm, StateTable states, char[] cell) {
+    HeightmapCoder(Contexts cm, StateTable states, char[] cell, int cells) {
         this.cm = cm;
         this.states = states;
         this.cell = cell;
+        this.cells = cells;
     }
 
     /** Codes the maps with the given names, 256 values each. */
@@ -101,7 +103,7 @@ final class HeightmapCoder {
     /** The four kinds of heights: one more than the highest cell with the property, counted from the lowest cell. */
     private int[][] heights(boolean old) {
         int[][] heights = new int[4][256];
-        int top = cell.length >> 8;
+        int top = cells >> 8;
         while (top > 0 && isLayerOf(top - 1, cell[(top << 8) - 1]) && isAir(cell[(top << 8) - 1])) {
             top--;
         }

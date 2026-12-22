@@ -25,21 +25,31 @@ final class LightCoder {
 
     private final Contexts cm;
     private final StateTable states;
-    private final char[] cell;
-    private final int size;
     private final int[][] queue = new int[16][256];
     private final int[] queued = new int[16];
+    private byte[] level = new byte[0];
+    private char[] cell = new char[0];
+    private int cells;
+    private int size;
 
-    LightCoder(Contexts cm, StateTable states, char[] cell) {
+    LightCoder(Contexts cm, StateTable states) {
         this.cm = cm;
         this.states = states;
+    }
+
+    /** Prepares for a chunk with the first {@code cells} of the given blocks. */
+    void start(char[] cell, int cells) {
         this.cell = cell;
-        this.size = cell.length + 2 * ChunkParts.CELLS;
+        this.cells = cells;
+        this.size = cells + 2 * ChunkParts.CELLS;
+        if (size > level.length) {
+            level = new byte[size];
+        }
     }
 
     private int light(int index) {
         int i = index - ChunkParts.CELLS;
-        return i >= 0 && i < cell.length ? states.light(cell[i]) : 0;
+        return i >= 0 && i < cells ? states.light(cell[i]) : 0;
     }
 
     /**
@@ -49,13 +59,15 @@ final class LightCoder {
      * @param actual the light of those sections, two cells a byte; null when decoding
      */
     byte[][] code(boolean sky, boolean[] present, byte @Nullable [][] actual) {
-        byte[] level = new byte[size];
+        byte[] level = this.level;
+        Arrays.fill(level, 0, size, (byte) 0);
         if (sky) {
             fromSky(level);
         } else {
             fromBlocks(level);
         }
         spread(level, null);
+        Arrays.fill(differs, false);
         for (int section = present.length - 1; section >= 0; section--) {
             if (present[section]) {
                 edges(sky, section, level, actual == null ? null : actual[section]);
@@ -84,7 +96,7 @@ final class LightCoder {
     private void fromBlocks(byte[] level) {
         int previous = -1;
         int emission = 0;
-        for (int i = 0; i < cell.length; i++) {
+        for (int i = 0; i < cells; i++) {
             if (cell[i] != previous) {
                 previous = cell[i];
                 emission = states.light(previous) >> 4 & 15;

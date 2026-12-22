@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.zip.CRC32C;
 import org.alex_melan.strata.format.StrataFormatException;
 
@@ -24,6 +25,9 @@ public final class DenseModel {
     private static final int VERSION = 1;
     private static final int MAX_SIZE = 64 << 20;
 
+    private static final int MAX_WORKSPACES = Runtime.getRuntime().availableProcessors();
+
+    private final ConcurrentLinkedDeque<Workspace> workspaces = new ConcurrentLinkedDeque<>();
     private final int id;
     private final byte[] file;
     private final byte[] stateText;
@@ -84,6 +88,18 @@ public final class DenseModel {
         CRC32C crc = new CRC32C();
         crc.update(this.file);
         this.id = (int) crc.getValue() == 0 ? 1 : (int) crc.getValue();
+    }
+
+    /** A workspace of a thread that is done with it, or a new one. */
+    Workspace borrow() {
+        Workspace free = workspaces.pollLast();
+        return free == null ? new Workspace(this) : free;
+    }
+
+    void giveBack(Workspace workspace) {
+        if (workspaces.size() < MAX_WORKSPACES) {
+            workspaces.addLast(workspace);
+        }
     }
 
     /** Names the model in every chunk that needs it; derived from the content, never 0. */
