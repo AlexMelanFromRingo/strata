@@ -52,3 +52,18 @@ tasks.register<Test>("liveTest") {
         exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
     }
 }
+
+// The stage-1 measurements (Task 14): the generated corpus and the MSPT pairs, on real servers. Hours, not minutes:
+// never part of `build` or `liveTest`. ./gradlew :strata-live-tests:bench --args="<command> ..." (see BenchDriver).
+tasks.register<JavaExec>("bench") {
+    group = "verification"
+    description = "Runs BenchDriver: generates the corpus or runs the MSPT pairs on real Paper servers (slow)."
+    classpath = sourceSets["test"].runtimeClasspath
+    mainClass = "org.alex_melan.strata.live.BenchDriver"
+    dependsOn(pluginJar, cliJar)
+    val runRoot = rootProject.layout.projectDirectory.dir("run").asFile
+    systemProperty("strata.live.run", runRoot.absolutePath)
+    systemProperty("strata.live.pluginJar", pluginJar.get().outputs.files.singleFile.absolutePath)
+    systemProperty("strata.live.cliJar", cliJar.get().outputs.files.singleFile.absolutePath)
+    maxHeapSize = "1g"
+}

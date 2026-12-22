@@ -51,11 +51,21 @@ final class HelperPlugin {
 
     /** Builds the plugin jar into {@code target}, compiling against every jar of the Paperclip cache. */
     static void build(Path paperCache, Path work, Path target) throws IOException {
-        Path src = work.resolve("src/strata/livehelper/Helper.java");
+        compile(paperCache, work, target, "strata/livehelper/Helper.java", SOURCE, PLUGIN_YML);
+    }
+
+    /**
+     * Compiles one plugin class ({@code source}, at {@code sourcePath} below the source root, e.g.
+     * {@code strata/livehelper/Helper.java}) against every jar of the Paperclip cache and packs it with
+     * {@code pluginYml} into the jar {@code target}.
+     */
+    static void compile(Path paperCache, Path work, Path target, String sourcePath, String source, String pluginYml)
+            throws IOException {
+        Path src = work.resolve("src").resolve(sourcePath);
         Path classes = work.resolve("classes");
         Files.createDirectories(src.getParent());
         Files.createDirectories(classes);
-        Files.writeString(src, SOURCE);
+        Files.writeString(src, source);
         List<String> jars = new ArrayList<>();
         try (Stream<Path> walk = Files.walk(paperCache.resolve("libraries"))) {
             walk.filter(p -> p.toString().endsWith(".jar")).forEach(p -> jars.add(p.toString()));
@@ -71,7 +81,7 @@ final class HelperPlugin {
         Files.createDirectories(target.getParent());
         try (JarOutputStream jar = new JarOutputStream(Files.newOutputStream(target))) {
             jar.putNextEntry(new JarEntry("plugin.yml"));
-            jar.write(PLUGIN_YML.getBytes(StandardCharsets.UTF_8));
+            jar.write(pluginYml.getBytes(StandardCharsets.UTF_8));
             jar.closeEntry();
             try (Stream<Path> walk = Files.walk(classes)) {
                 for (Path p : (Iterable<Path>) walk.filter(Files::isRegularFile)::iterator) {

@@ -41,8 +41,12 @@ class WorldBackendTest {
         WorldBackend backend = strata(Mode.LAZY).world(world);
         ChunkEncoder encoder = backend.encoder(StorageType.CHUNK);
         assertThat(encoder.dictId()).isEqualTo(dict.id());
-        assertThat(backend.encoder(StorageType.ENTITIES).dictId()).isZero();
-        assertThat(backend.encoder(StorageType.POI).dictId()).isZero();
+        // the world names no default for entities and poi: the dictionaries bundled in the jar are used
+        DictionaryStore bundled = DictionaryStore.forWorld(Files.createDirectories(tmp.resolve("other")));
+        for (StorageType type : new StorageType[] {StorageType.ENTITIES, StorageType.POI}) {
+            assertThat(backend.encoder(type).dictId()).as(type.dirName()).isNotZero()
+                    .isEqualTo(bundled.defaultFor(type).orElseThrow().id());
+        }
 
         // The choice is not re-read per chunk: changing the world's default afterwards does not change the encoder.
         Files.delete(world.resolve("strata/dicts/default.properties"));

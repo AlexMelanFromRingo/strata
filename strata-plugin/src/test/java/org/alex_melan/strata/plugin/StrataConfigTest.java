@@ -30,7 +30,7 @@ class StrataConfigTest {
 
         assertThat(c).isEqualTo(StrataConfig.DEFAULTS);
         assertThat(c.mode()).isEqualTo(Mode.LAZY);
-        assertThat(c.zstdLevel()).isEqualTo(3);
+        assertThat(c.zstdLevel()).isEqualTo(8);
         assertThat(c.verifyWrites()).isTrue();
         assertThat(c.checkpointEvery()).isEqualTo(256);
         assertThat(c.compactionGarbageRatio()).isEqualTo(0.25);

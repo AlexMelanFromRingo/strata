@@ -7,8 +7,9 @@
 #   OFF         - Strata does nothing. Refused (the server stops) while a world holds Strata data.
 mode: LAZY
 
-# zstd compression level, 1 (fastest) to 22 (smallest).
-zstd-level: 3
+# zstd compression level, 1 (fastest) to 22 (smallest). The default, 8, is the highest level that encodes a chunk no
+# slower than Paper's own deflate compression (measured on generated and built worlds).
+zstd-level: 8
 
 # Decode every chunk right after encoding it and compare, before it is written.
 verify-writes: true

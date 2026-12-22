@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import org.alex_melan.strata.format.codec.ChunkCodec;
 import org.alex_melan.strata.format.container.ContainerOptions;
 import org.bukkit.configuration.ConfigurationSection;
 import org.jspecify.annotations.Nullable;
@@ -35,8 +36,8 @@ public record StrataConfig(
         CorruptChunkPolicy onCorruptChunk) {
 
     /** The values used for missing keys; the shipped {@code config.yml} spells out the same values. */
-    public static final StrataConfig DEFAULTS = new StrataConfig(Mode.LAZY, 3, true, 256, 0.25, 262_144,
-            List.of("*"), Compatibility.FINGERPRINT, CorruptChunkPolicy.QUARANTINE);
+    public static final StrataConfig DEFAULTS = new StrataConfig(Mode.LAZY, ChunkCodec.DEFAULT_LEVEL, true, 256,
+            0.25, 262_144, List.of("*"), Compatibility.FINGERPRINT, CorruptChunkPolicy.QUARANTINE);
 
     /** A value in {@code config.yml} that Strata cannot use; the message names the key. */
     public static final class InvalidConfigException extends Exception {

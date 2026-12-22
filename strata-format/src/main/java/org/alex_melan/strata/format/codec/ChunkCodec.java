@@ -21,6 +21,15 @@ import org.jspecify.annotations.Nullable;
  */
 public final class ChunkCodec {
 
+    /**
+     * The zstd level used unless one is configured ({@code zstd-level} in the plugin's {@code config.yml},
+     * {@code strata-cli convert --level}): the highest level whose encoding of a chunk with the bundled dictionary takes
+     * no longer than Paper's deflate (level 6) on the same chunks, p50 on one thread (spec 3, goal 4), with a margin
+     * that also covers the decode of {@code verify-writes}. Measured in {@code docs/research/2026-12-stage1-results.md}
+     * (Task 14): level 9 ties deflate-6 and would save only 0.3-0.4 % more.
+     */
+    public static final int DEFAULT_LEVEL = 8;
+
     private ChunkCodec() {}
 
     /**

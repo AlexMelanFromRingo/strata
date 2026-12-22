@@ -98,7 +98,7 @@ final class ConvertCommand extends WorldCommand {
 
     @Option(names = "--level", paramLabel = "<n>",
             description = "zstd compression level, 1 to 22 (default: ${DEFAULT-VALUE}).")
-    int level = 3;
+    int level = ChunkCodec.DEFAULT_LEVEL;
 
     @Option(names = "--no-dict", description = "Do not use the world's default dictionaries.")
     boolean noDict;

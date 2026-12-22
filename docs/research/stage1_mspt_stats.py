@@ -1,0 +1,64 @@
+"""Stage-1 MSPT benchmark statistics (Task 14).
+
+Reads the runs.tsv written by BenchDriver (strata-live-tests, `bench --args="mspt ..."`), pairs the two runs of each
+pair and evaluates them with the isocore methodology (~/Java/26.1_code/scripts/bench_stats.py: paired Wilcoxon,
+bootstrap CI of the median ratio, 3 % practical floor, at least 20 pairs).
+
+bench_stats answers "is B faster than A"; a storage layer must not be slower, so every metric is evaluated both ways:
+  faster: evaluate(vanilla, strata)  -> passes if Strata is significantly and practically faster
+  slower: evaluate(strata, vanilla)  -> passes if vanilla is significantly and practically faster (a regression)
+ratio = vanilla / strata (> 1: Strata faster). For an A/A series (aa) the two slots are vanilla-a and vanilla-b.
+
+usage: python3 stage1_mspt_stats.py <bench_stats dir> <runs.tsv> [<runs.tsv> ...]
+"""
+from __future__ import annotations
+
+import csv
+import sys
+from collections import defaultdict
+
+import numpy as np
+
+sys.path.insert(0, sys.argv[1])
+from bench_stats import evaluate  # noqa: E402
+
+METRICS = ["pregen_s", "mspt_mean", "mspt_p50", "mspt_p95", "mspt_p99"]
+
+
+def load(path):
+    pairs = defaultdict(dict)
+    with open(path, newline="") as f:
+        for row in csv.DictReader(f, delimiter="\t"):
+            pairs[int(row["pair"])][row["variant"]] = row
+    return pairs
+
+
+def main():
+    for path in sys.argv[2:]:
+        pairs = load(path)
+        variants = sorted({v for p in pairs.values() for v in p})
+        a, b = ("vanilla", "strata") if "strata" in variants else (variants[0], variants[1])
+        complete = [p for p in sorted(pairs) if a in pairs[p] and b in pairs[p]]
+        print(f"== {path}: {len(complete)} complete pairs, A={a}, B={b}")
+        print("metric\tA_median\tB_median\tratio_A/B\tCI95\tp(Wilcoxon)\tB_faster\tB_slower")
+        for metric in METRICS:
+            va = np.array([float(pairs[p][a][metric]) for p in complete])
+            vb = np.array([float(pairs[p][b][metric]) for p in complete])
+            faster = evaluate(va, vb)
+            slower = evaluate(vb, va)
+            if "median_ratio" not in faster:
+                print(f"{metric}\t{faster.get('reason')}")
+                continue
+            print(f"{metric}\t{np.median(va):.3f}\t{np.median(vb):.3f}\t{faster['median_ratio']:.4f}"
+                  f"\t[{faster['ci_low']:.4f}, {faster['ci_high']:.4f}]\t{faster['p_value']:.3g}"
+                  f"\t{faster['passes']}\t{slower['passes']}")
+        # the order within a pair alternates; show whether the slot (first/second run) matters
+        first = [float(pairs[p][a]["pregen_s"]) / float(pairs[p][b]["pregen_s"]) for p in complete if p % 2 == 0]
+        second = [float(pairs[p][a]["pregen_s"]) / float(pairs[p][b]["pregen_s"]) for p in complete if p % 2 == 1]
+        if first and second:
+            print(f"pregen ratio A/B by order: A first {np.median(first):.4f} (n={len(first)}),"
+                  f" B first {np.median(second):.4f} (n={len(second)})")
+
+
+if __name__ == "__main__":
+    main()

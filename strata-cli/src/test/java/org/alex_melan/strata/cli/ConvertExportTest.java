@@ -407,7 +407,8 @@ class ConvertExportTest {
         assertThat(run("train-dict", w.toString(), "--type", "region", "--size", "8192")).as(err).isZero();
 
         Map<Path, byte[]> after = contentsOf(w);
-        after.keySet().removeIf(p -> p.startsWith(w.resolve("strata/dicts"))); // the dictionary train-dict installed
+        // the dictionary train-dict installed (convert had copied the bundled defaults already)
+        after.keySet().removeIf(p -> p.startsWith(w.resolve("strata/dicts")) && !before.containsKey(p));
         assertThat(after.keySet()).isEqualTo(before.keySet());
         before.forEach((path, bytes) -> assertThat(after.get(path)).as(path.toString()).isEqualTo(bytes));
         assertThat(compactTmp).exists();
@@ -435,7 +436,7 @@ class ConvertExportTest {
             assertThat(run("verify", w.toString())).as(err).isZero();
             assertThat(out).contains("OK");
             assertThat(run("stats", w.toString())).as(err).isZero();
-            assertThat(out).contains("zstd=99");
+            assertThat(out).contains("zstd+dict=99"); // the bundled default dictionary
         } finally {
             for (Path p : all) {
                 Files.setPosixFilePermissions(p, Files.isDirectory(p)
@@ -863,7 +864,10 @@ class ConvertExportTest {
         assertThat(run("convert", w.toString())).as(err).isZero();
 
         assertThat(dictIdsIn(file(w, REGION, -1, 0, "strata"), -1, 0)).containsOnly(dictId);
-        assertThat(dictIdsIn(file(w, POI, 0, 0, "strata"), 0, 0)).containsOnly(0); // no default for poi
+        // the world names no default for poi: the bundled one is used
+        int bundledPoi = DictionaryStore.forWorld(w).defaultFor(StorageType.POI).orElseThrow().id();
+        assertThat(bundledPoi).isNotEqualTo(dictId);
+        assertThat(dictIdsIn(file(w, POI, 0, 0, "strata"), 0, 0)).containsOnly(bundledPoi);
         assertThat(run("verify", w.toString())).as(err).isZero();
         assertThat(run("export", w.toString())).as(err).isZero();
         assertThat(TestWorlds.allRawChunks(w)).isEqualTo(recorded);
@@ -934,7 +938,7 @@ class ConvertExportTest {
         assertThat(run("convert", "--keep-original", w.toString())).as(err).isZero();
         assertThat(run("stats", w.toString())).as(err).isZero();
         assertThat(out).containsPattern("(?m)^region\\s+4\\s+99\\s")
-                .contains("zstd=99")
+                .contains("zstd+dict=99") // the bundled default dictionary
                 .containsPattern("\\d+\\.\\d\\dx");
     }
 
