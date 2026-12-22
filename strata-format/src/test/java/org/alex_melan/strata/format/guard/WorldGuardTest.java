@@ -403,21 +403,82 @@ class WorldGuardTest {
     }
 
     @Test
-    void onlyAMissingStartFolderEndsTheScan(@TempDir Path w) throws IOException {
-        Path child = w.resolve("dimensions/minecraft/the_end/region/r.0.0.mca");
+    void unreadableFoldersThatStrataNeverWritesDoNotCount(@TempDir Path w) throws IOException {
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
+        Files.createDirectories(w.resolve("dimensions/minecraft/overworld/region"));
+        List<Path> locked = new ArrayList<>();
+        for (String name : List.of("lost+found", ".snapshots", "backups/old")) {
+            Path folder = Files.createDirectories(w.resolve(name));
+            Files.write(folder.resolve("r.0.0.strata"), new byte[1]); // not where a server reads region files
+            locked.add(folder);
+        }
+        try {
+            for (Path folder : locked) {
+                Assumptions.assumeTrue(lockOut(folder), "permissions do not apply here");
+            }
 
-        // a file or folder that vanished while the scan ran: there is nothing in it to find, go on
-        assertThat(WorldGuard.afterScanFailure(child, w, new NoSuchFileException(child.toString())))
-                .isEqualTo(java.nio.file.FileVisitResult.CONTINUE);
-        assertThat(WorldGuard.afterScanFailure(child, w, new java.nio.file.FileSystemLoopException(child.toString())))
-                .isEqualTo(java.nio.file.FileVisitResult.CONTINUE);
-        // the folder itself is missing: the caller decides (it means "no data" there)
-        assertThatThrownBy(() -> WorldGuard.afterScanFailure(w, w, new NoSuchFileException(w.toString())))
-                .isInstanceOf(NoSuchFileException.class);
-        // anything else hides what the folder may hold: never "no data"
-        assertThatThrownBy(() -> WorldGuard.afterScanFailure(child, w,
-                new java.nio.file.AccessDeniedException(child.toString())))
-                .isInstanceOf(java.nio.file.AccessDeniedException.class);
+            assertThat(WorldGuard.hasStrataData(w)).isFalse();
+        } finally {
+            for (Path folder : locked) {
+                unlock(folder);
+            }
+        }
+    }
+
+    @Test
+    void strataFilesOutsideTheStorageFoldersOfTheWorldDoNotCount(@TempDir Path w) throws IOException {
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
+        for (String place : List.of("backup/region", "dimensions/minecraft/overworld/region/old",
+                "dimensions/minecraft/region", "world-copy/dimensions/minecraft/overworld/region")) {
+            Path folder = Files.createDirectories(w.resolve(place));
+            Files.write(folder.resolve("r.0.0.strata"), new byte[1]);
+        }
+        assertThat(WorldGuard.hasStrataData(w)).isFalse();
+
+        for (String place : List.of("region", "entities", "poi", "DIM-1/region", "DIM1/poi",
+                "dimensions/minecraft/the_end/entities", "dimensions/myplugin/arena/region")) {
+            Path world = Files.createDirectories(w.resolve("w-" + place.replace('/', '_')));
+            NbtIo.writeGzipAtomic(world.resolve("level.dat"), levelDat("main"));
+            Path folder = Files.createDirectories(world.resolve(place));
+            Files.write(folder.resolve("r.0.0.strata"), new byte[1]);
+            assertThat(WorldGuard.hasStrataData(world)).as(place).isTrue();
+        }
+    }
+
+    @Test
+    void anUnreadableStorageFolderOrStrataFolderMayHideStrataData(@TempDir Path w) throws IOException {
+        NbtIo.writeGzipAtomic(w.resolve("level.dat"), levelDat("main"));
+        for (String place : List.of("dimensions/minecraft/overworld/poi", "dimensions/minecraft", "DIM1", "strata")) {
+            Path folder = Files.createDirectories(w.resolve(place));
+            try {
+                Assumptions.assumeTrue(lockOut(folder), "permissions do not apply here");
+
+                assertThatThrownBy(() -> WorldGuard.hasStrataData(w)).as(place).isInstanceOf(IOException.class);
+            } finally {
+                unlock(folder);
+            }
+        }
+    }
+
+    @Test
+    void aStorageFolderItselfCanBeAsked(@TempDir Path w) throws IOException {
+        Path region = Files.createDirectories(w.resolve("region"));
+        assertThat(WorldGuard.storageFolderHoldsStrataData(region)).isFalse();
+        Files.write(region.resolve("r.0.0.strata"), new byte[1]);
+        assertThat(WorldGuard.storageFolderHoldsStrataData(region)).isTrue();
+        assertThat(WorldGuard.storageFolderHoldsStrataData(w.resolve("missing"))).isFalse();
+    }
+
+    private static boolean lockOut(Path folder) throws IOException {
+        if (!folder.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+            return false;
+        }
+        Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("---------"));
+        return !Files.isReadable(folder);
+    }
+
+    private static void unlock(Path folder) throws IOException {
+        Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("rwx------"));
     }
 
     @Test

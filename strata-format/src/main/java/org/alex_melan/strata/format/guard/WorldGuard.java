@@ -13,16 +13,12 @@ import java.io.Reader;
 import java.io.StringWriter;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
-import java.nio.file.FileSystemLoopException;
-import java.nio.file.FileVisitOption;
-import java.nio.file.FileVisitResult;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
+import java.nio.file.NotDirectoryException;
 import java.nio.file.Path;
-import java.nio.file.SimpleFileVisitor;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
-import java.util.EnumSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -200,17 +196,26 @@ public final class WorldGuard {
         }
     }
 
+    /** The folders a server keeps region files in, below a world or dimension folder. */
+    private static final List<String> STORAGE_FOLDERS = List.of("region", "entities", "poi");
+
     /**
-     * Whether the world holds Strata data: a regular file named {@code *.strata} anywhere below {@code worldRoot}
-     * (every dimension and storage folder, in the 26.x layout and the old one), except in Strata's own folder
-     * {@code <world>/strata}. Symbolic links are followed (hosts move dimension folders to other disks); temporary
-     * files ({@code *.strata.tmp}, {@code *.compact.tmp}) do not count. Stops at the first file found. Files and
-     * folders that vanish while the scan runs are skipped.
+     * Whether the world holds Strata data (controller ruling R27): a regular file named {@code *.strata} directly in a
+     * storage folder ({@code region}, {@code entities}, {@code poi}) where a server with Strata writes them: in
+     * {@code worldRoot} itself, in {@code DIM-1} and {@code DIM1} (the old layout), and in every
+     * {@code dimensions/<namespace>/<name>} (the 26.x layout). {@code worldRoot} may also be one dimension folder. Symbolic
+     * links are followed (hosts move dimension folders to other disks); temporary files ({@code *.strata.tmp},
+     * {@code *.compact.tmp}) do not count. Files that vanish while the scan runs are skipped.
+     *
+     * <p>Nothing else in the folder counts, and nothing else can fail the scan: a backup copy, {@code lost+found} or
+     * {@code .snapshots} of the file system, Strata's own folder {@code <world>/strata} (its quarantine). A server
+     * never reads region files there, so a world is not protected, and a stop is not decided, because of them.
      *
      * @throws java.nio.file.NoSuchFileException if {@code worldRoot} itself does not exist: the only failure that
      *     means "no Strata data"
-     * @throws IOException if a folder cannot be read: the answer would be a guess; callers must take it as "Strata data
-     *     may be there"
+     * @throws IOException if {@code worldRoot}, a folder on the way to a storage folder, a storage folder or
+     *     {@code <world>/strata} exists but cannot be read: the answer would be a guess; callers must take it as
+     *     "Strata data may be there"
      */
     public static boolean hasStrataData(Path worldRoot) throws IOException {
         return hasStrataData(worldRoot, file -> {});
@@ -218,44 +223,65 @@ public final class WorldGuard {
 
     /** {@link #hasStrataData(Path)}; {@code beforeVisit} sees every file first (tests: files vanish mid-scan). */
     static boolean hasStrataData(Path worldRoot, Consumer<Path> beforeVisit) throws IOException {
-        Path own = worldRoot.resolve(STRATA_FOLDER);
-        boolean[] found = {false};
-        Files.walkFileTree(worldRoot, EnumSet.of(FileVisitOption.FOLLOW_LINKS), Integer.MAX_VALUE,
-                new SimpleFileVisitor<>() {
-                    @Override
-                    public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
-                        return dir.equals(own) ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
-                    }
-
-                    @Override
-                    public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-                        beforeVisit.accept(file);
-                        if (attrs.isRegularFile() && file.getFileName().toString().endsWith(".strata")) {
-                            found[0] = true;
-                            return FileVisitResult.TERMINATE;
-                        }
-                        return FileVisitResult.CONTINUE;
-                    }
-
-                    @Override
-                    public FileVisitResult visitFileFailed(Path file, IOException e) throws IOException {
-                        return afterScanFailure(file, worldRoot, e);
-                    }
-                });
-        return found[0];
+        try (DirectoryStream<Path> readable = Files.newDirectoryStream(worldRoot)) {
+            // the world folder exists and can be read
+        }
+        List<Path> bases = new ArrayList<>();
+        bases.add(worldRoot);
+        bases.add(worldRoot.resolve("DIM-1"));
+        bases.add(worldRoot.resolve("DIM1"));
+        for (Path namespace : subfolders(worldRoot.resolve("dimensions"))) {
+            bases.addAll(subfolders(namespace));
+        }
+        for (Path base : bases) {
+            for (String storage : STORAGE_FOLDERS) {
+                if (holdsStrataFiles(base.resolve(storage), beforeVisit)) {
+                    return true;
+                }
+            }
+        }
+        subfolders(worldRoot.resolve(STRATA_FOLDER)); // Strata's own folder: if it cannot be read, nothing is certain
+        return false;
     }
 
     /**
-     * What the scan does when {@code file} cannot be visited: a link back to a folder that is visited anyway, and a
-     * file or folder below {@code start} that vanished while the scan ran (a server renames its temporary files away),
-     * hold nothing to find, so the scan goes on. A missing {@code start} itself, and every other failure, are thrown:
-     * the first means "no such folder", the others hide what the folder may hold.
+     * Whether a storage folder ({@code region}, {@code entities} or {@code poi}) holds a {@code *.strata} file. A missing
+     * folder holds none.
+     *
+     * @throws IOException if the folder exists but cannot be read
      */
-    static FileVisitResult afterScanFailure(Path file, Path start, IOException e) throws IOException {
-        if (e instanceof FileSystemLoopException || e instanceof NoSuchFileException && !file.equals(start)) {
-            return FileVisitResult.CONTINUE;
+    public static boolean storageFolderHoldsStrataData(Path storageFolder) throws IOException {
+        return holdsStrataFiles(storageFolder, file -> {});
+    }
+
+    private static boolean holdsStrataFiles(Path folder, Consumer<Path> beforeVisit) throws IOException {
+        try (DirectoryStream<Path> children = Files.newDirectoryStream(folder)) {
+            for (Path child : children) {
+                beforeVisit.accept(child);
+                if (child.getFileName().toString().endsWith(".strata") && Files.isRegularFile(child)) {
+                    return true; // a file that vanished meanwhile is no regular file: skipped
+                }
+            }
+            return false;
+        } catch (NoSuchFileException | NotDirectoryException absent) {
+            return false;
         }
-        throw e;
+    }
+
+    /** The folders in {@code folder} (links followed), sorted; none if it does not exist or is not a folder. */
+    private static List<Path> subfolders(Path folder) throws IOException {
+        List<Path> result = new ArrayList<>();
+        try (DirectoryStream<Path> children = Files.newDirectoryStream(folder)) {
+            for (Path child : children) {
+                if (Files.isDirectory(child)) {
+                    result.add(child);
+                }
+            }
+        } catch (NoSuchFileException | NotDirectoryException absent) {
+            return List.of();
+        }
+        result.sort(null);
+        return result;
     }
 
     // ---- the files -----------------------------------------------------------------------------------------------
