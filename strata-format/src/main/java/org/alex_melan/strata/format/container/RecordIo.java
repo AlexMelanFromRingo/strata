@@ -22,6 +22,7 @@ import org.jspecify.annotations.Nullable;
 final class RecordIo {
 
     static final int BUFFER_BYTES = 64 * 1024;
+    private static final int SEARCH_BYTES = 8 * 1024;
 
     private RecordIo() {}
 
@@ -112,27 +113,36 @@ final class RecordIo {
      */
     static long findIntactRecord(FileChannel ch, long from, long size, byte[] buffer, long nonce)
             throws IOException {
-        byte[] window = new byte[BUFFER_BYTES];
         byte[] header = new byte[RECORD_HEADER_BYTES];
+        long pos = from;
+        while ((pos = findRecordMagic(ch, pos, size)) >= 0) {
+            RecordHeader h = readValidHeader(ch, pos, size, header, nonce);
+            if (h != null && h.recordBytes() <= size - pos && bodyMatches(ch, pos, h, buffer, nonce)) {
+                return pos;
+            }
+            pos++;
+        }
+        return -1;
+    }
+
+    /**
+     * Offset of the first record magic number at or after {@code from} that leaves room for a record header, or -1.
+     * What follows it need not be a record.
+     */
+    static long findRecordMagic(FileChannel ch, long from, long size) throws IOException {
+        byte[] window = new byte[SEARCH_BYTES];
         byte m0 = (byte) (RecordCodec.RECORD_MAGIC >>> 24);
         long base = from;
+        int length = RECORD_HEADER_BYTES; // most searches start at a record: look there before reading any further
         while (size - base >= RECORD_HEADER_BYTES) {
-            int n = (int) Math.min(window.length, size - base);
+            int n = (int) Math.min(length, size - base);
             readFully(ch, ByteBuffer.wrap(window, 0, n), base);
             for (int i = 0; i + 4 <= n; i++) {
-                if (window[i] != m0 || ByteBuffer.wrap(window, i, 4).getInt() != RecordCodec.RECORD_MAGIC) {
-                    continue;
-                }
-                long candidate = base + i;
-                RecordHeader h = readValidHeader(ch, candidate, size, header, nonce);
-                if (h != null && candidate + h.recordBytes() <= size
-                        && bodyMatches(ch, candidate, h, buffer, nonce)) {
-                    return candidate;
+                if (window[i] == m0 && ByteBuffer.wrap(window, i, 4).getInt() == RecordCodec.RECORD_MAGIC) {
+                    return size - base - i >= RECORD_HEADER_BYTES ? base + i : -1;
                 }
             }
-            if (n < window.length) {
-                break;
-            }
+            length = window.length;
             base += n - 3; // a magic number may straddle two windows
         }
         return -1;

@@ -602,7 +602,7 @@ class RegionContainerCrashTest {
     }
 
     @Test
-    void aDamagedFileHeaderTreatsTheWholeFileAsCrashDamage(@TempDir Path dir) throws IOException {
+    void aDamagedFileHeaderTreatsWhatFollowsTheLastCheckpointAsCrashDamage(@TempDir Path dir) throws IOException {
         Probe p = probe(dir, false);
         zero(p.file(), p.holeAt(), RECORD_HEADER);
         flipByte(p.file(), 25); // the header's checksum fails: which checkpoint it pointed to is unknown

@@ -93,11 +93,15 @@ import org.jspecify.annotations.Nullable;
  * <ul>
  *   <li><b>Checksum fails</b> (a header rewrite torn by a crash, or damage): no field is trusted, not even the format
  *       version. If the file is exactly 64 bytes, the region is empty and the first write starts a new file. Otherwise
- *       every record is scanned from offset 64 by the rules below, and the file is accepted only if the scan finds at
- *       least one intact record: only then is it a Strata region at all. The region coordinates cannot be checked
- *       (they are known only from the header), so the file is taken to belong to the coordinates given to
- *       {@link #open}, and the next write or {@link #flush} writes a fresh header with them. Otherwise {@link #open}
- *       throws "corrupt header" and leaves the file untouched.
+ *       the file is accepted only if it holds at least one intact record: only then is it a Strata region at all. A
+ *       torn rewrite leaves the nonce as it was; if no record is intact with it, the nonce itself is damaged and is
+ *       worked out from the records ({@link NonceRecovery}). The last intact checkpoint record of the file then stands
+ *       in for the one the header pointed to: it was forced to disk after everything before it. Without any checkpoint
+ *       every record is scanned from offset 64 (and damage among them is bit rot if the nonce was lost, since a crash
+ *       does not do that). The region coordinates cannot be checked (they are known only from the header), so the file
+ *       is taken to belong to the coordinates given to {@link #open}, and the next write or {@link #flush} writes a
+ *       fresh header with them. If no record is intact, or records of several files are found and none right after
+ *       the header, {@link #open} throws "corrupt header" and leaves the file untouched.
  *   <li><b>Checksum matches</b>: the magic must be right, the format version one this build reads (a newer one is
  *       rejected as "unsupported format version"), no unknown flag set and the region coordinates this container's.
  *       Then, if {@code checkpointOffset} points to a valid CHECKPOINT record (complete, both checksums matching, a
@@ -112,11 +116,11 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>Where damage lies decides what it is. Everything before the checkpoint the file header points to was forced to
  * disk before the header pointed to it, so damage there is <em>bit rot</em>. What was appended after it (the whole file
- * when the header points to no checkpoint, or its checksum fails so that neither the checkpoint nor the flag is known)
- * depends on the header flag "appends forced". With it, each of those records was on disk before the next one was
- * begun: a crash can have interrupted only the last append, and damage in front of an intact record is bit rot too.
- * Without it, a power loss may leave holes anywhere, in any order (page-cache writeback is not ordered): damage there
- * is <em>crash damage</em> (ruling R23). At position {@code p}, with {@code next = p + 32 + bodyLength}:
+ * when there is no checkpoint) depends on the header flag "appends forced". With it, each of those records was on disk
+ * before the next one was begun: a crash can have interrupted only the last append, and damage in front of an intact
+ * record is bit rot too. Without it, or if the header is damaged and the flag unknown, a power loss may leave holes
+ * anywhere, in any order (page-cache writeback is not ordered): damage there is <em>crash damage</em> (ruling R23). At
+ * position {@code p}, with {@code next = p + 32 + bodyLength}:
  *
  * <ol>
  *   <li>{@code p} is the end of the file: the scan is complete.
@@ -224,6 +228,8 @@ public final class RegionContainer implements AutoCloseable {
     private static final int SIDE = 32;
     private static final byte[] NO_BODY = new byte[0];
     private static final String COMPACT_TMP_SUFFIX = ".compact.tmp";
+    /** How many places of skipped damage a warning names. */
+    private static final int MAX_PLACES = 20;
     private static final String CHECKPOINT_DAMAGE = "the region's checkpoint records it as corrupt";
 
     /** The latest record of a slot: its public view, the body checksum in its header and, if unreadable, why. */
@@ -271,6 +277,8 @@ public final class RegionContainer implements AutoCloseable {
     /** The header on disk may carry that flag: an unforced append must wait until a header without it is forced. */
     private boolean flagOnDisk;
     private boolean closed;
+    /** What was wrong with the file header that {@link #open} found, if it did not trust it; for the log. */
+    private @Nullable String headerDamage;
     /** What recovery on open skipped as crash damage; see {@link #skippedDamage}. */
     private final List<SkippedDamage> skipped = new ArrayList<>();
     /**
@@ -436,22 +444,33 @@ public final class RegionContainer implements AutoCloseable {
     }
 
     /**
-     * A message for the operator if recovery on open skipped crash damage (see {@link #skippedDamage}): it names the
-     * file, what was skipped, where, and what it means for the chunks. Callers log it as a warning.
+     * A message for the operator if opening the file found a damaged file header, or skipped crash damage (see
+     * {@link #skippedDamage}): it names the file, what was found or skipped, where, and what it means for the chunks.
+     * Callers log it as a warning.
      */
     public synchronized Optional<String> recoveryWarning() {
-        if (skipped.isEmpty()) {
-            return Optional.empty();
+        List<String> warnings = new ArrayList<>();
+        if (headerDamage != null) {
+            warnings.add(file + ": the file header " + headerDamage + "; the region was read from its records, and the"
+                    + " next write rewrites the header");
         }
+        if (!skipped.isEmpty()) {
+            warnings.add(skippedWarning());
+        }
+        return warnings.isEmpty() ? Optional.empty() : Optional.of(String.join("; ", warnings));
+    }
+
+    private String skippedWarning() {
         long bytes = skipped.stream().mapToLong(SkippedDamage::bytes).sum();
         String places = String.join(", ", skipped.stream()
+                .limit(MAX_PLACES)
                 .map(d -> d.offset() + " (" + d.bytes() + " bytes)")
-                .toList());
-        return Optional.of(file + ": skipped " + skipped.size() + " damaged record(s) or unreadable range(s) after the"
+                .toList()) + (skipped.size() > MAX_PLACES ? " and more" : "");
+        return file + ": skipped " + skipped.size() + " damaged record(s) or unreadable range(s) after the"
                 + " region's last checkpoint, at offset(s) " + places + ", most likely left by a crash or power loss."
                 + " The records there are lost: a chunk whose newest version was among them reads as the version"
                 + " before it (or as missing, if it had none). The " + bytes + " bytes stay in the file until it is"
-                + " compacted");
+                + " compacted";
     }
 
     /** Logical size of the file: up to the end of the last record in the index; 0 while there is no file. */
@@ -581,15 +600,60 @@ public final class RegionContainer implements AutoCloseable {
             tailPending = true;
             return;
         }
-        // A header torn while it was rewritten still holds the nonce: every rewrite keeps it. If the nonce bytes are
-        // damaged themselves, no record verifies and the file is refused below.
+        // A header torn while it was rewritten still holds the nonce: every rewrite keeps it. If no record verifies
+        // with it, those bytes are damaged themselves, which no crash does.
         nonce = RecordCodec.fileNonce(headerBytes);
-        // Which checkpoint the header pointed to is unknown: every record may have been written after it (R23).
-        if (nonce == 0 || scan(ch, FILE_HEADER_BYTES, size, FILE_HEADER_BYTES).intact() == 0) {
-            throw new StrataFormatException(file + ": corrupt header (checksum mismatch) and no intact record after"
-                    + " it: not a Strata region file, or damaged beyond automatic repair (the file was not modified)");
+        LastCheckpoint last = new LastCheckpoint();
+        boolean nonceIntact = nonce != 0 && last.search(ch, size);
+        if (!nonceIntact) {
+            List<NonceRecovery.Candidate> candidates = NonceRecovery.candidates(ch, size);
+            nonce = NonceRecovery.nonceOf(candidates, size);
+            if (nonce == 0) {
+                throw new StrataFormatException(file + ": corrupt header (checksum mismatch) and "
+                        + (candidates.isEmpty()
+                        ? "no intact record after it: not a Strata region file, or damaged beyond automatic repair (the"
+                                + " file was not modified)"
+                        : "too few intact records to tell which of them are this region's (the file was not modified;"
+                                + " see 'strata-cli salvage')"));
+            }
+            last.search(ch, size);
         }
         headerStale = true;
+        headerDamage = nonceIntact ? "failed its checksum" : "failed its checksum and its nonce was lost";
+        // The last checkpoint was forced to disk after everything before it: it stands in for the one that the header
+        // pointed to, and what it lists and the disk no longer has is damage, not a rollback.
+        if (last.offset > 0 && loadCheckpoint(ch, last.offset, size)) {
+            long start = checkpointOffset + checkpointBytes;
+            scan(ch, start, size, start);
+        } else {
+            scan(ch, FILE_HEADER_BYTES, size, nonceIntact ? FILE_HEADER_BYTES : Long.MAX_VALUE);
+        }
+    }
+
+    /** Looks for the last intact checkpoint record of a file whose header cannot be trusted. Changes nothing. */
+    private final class LastCheckpoint implements RecordScanner.Visitor {
+
+        /** Its offset; 0 if there is none. */
+        long offset;
+
+        /** Whether the file holds any record that is intact with {@link #nonce}. */
+        boolean search(FileChannel ch, long size) throws IOException {
+            // Everything counts as crash damage here, so that no damage stops the search.
+            return RecordScanner.scan(file, ch, FILE_HEADER_BYTES, size, FILE_HEADER_BYTES, nonce, this).intact() > 0;
+        }
+
+        @Override
+        public void intact(RecordHeader h, long at) {
+            if (h.type() == RecordType.CHECKPOINT) {
+                offset = at;
+            }
+        }
+
+        @Override
+        public void corrupt(RecordHeader h, long at) {}
+
+        @Override
+        public void skipped(long at, long bytes) {}
     }
 
     /** Takes the chunk table from the checkpoint at {@code offset} if it is valid; false (nothing changed) if not. */
