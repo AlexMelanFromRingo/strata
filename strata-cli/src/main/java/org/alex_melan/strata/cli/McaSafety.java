@@ -37,24 +37,36 @@ final class McaSafety {
      * Deletes the {@code .mcc} files of a region that nothing needs any more, after the proof: the ones that the old
      * {@code .mca} header referred to and the new one does not, and dead data (see {@link MergedRegion.MccKind}),
      * each dead file with an {@code info:} line that names it and says why. Files in {@code keep} and files that may be
-     * the only copy of a chunk are left alone. A failure is reported, not thrown: the work itself was done, and the
-     * next run finds the file again as the dead data it is.
+     * the only copy of a chunk are left alone. A failure is reported, not thrown, and the other files are still
+     * tried.
+     *
+     * <p>What makes a dead file dead is a record or tombstone of the {@code .strata} (or a header that lists the slot
+     * as internal). The caller must keep the {@code .strata} (and not drop the world's protection) if this returns
+     * false, so that the next run still finds the file as the dead data it is and retries; deleting the
+     * {@code .strata} first would turn the file into one that may be the only copy of a chunk.
+     *
+     * @param deleter deletes one file; a test seam, {@code Files::deleteIfExists} in the commands
+     * @return true if every file that was to go is gone
      */
-    static void removeLeftovers(WorldContext ctx, MergedRegion.MccFiles files, Set<String> keep) {
+    static boolean removeLeftovers(WorldContext ctx, MergedRegion.MccFiles files, Set<String> keep,
+            Disk.Deleter deleter) {
+        boolean allRemoved = true;
         for (MergedRegion.Mcc mcc : files.files()) {
             if (mcc.kind() == MergedRegion.MccKind.STRAY || keep.contains(String.valueOf(mcc.file().getFileName()))) {
                 continue;
             }
             try {
-                if (Files.deleteIfExists(mcc.file()) && mcc.kind() == MergedRegion.MccKind.DEAD) {
+                if (deleter.delete(mcc.file()) && mcc.kind() == MergedRegion.MccKind.DEAD) {
                     ctx.out().println("info: " + ctx.label(mcc.file()) + ": deleted, it was dead data: "
                             + mcc.reason());
                 }
             } catch (IOException e) {
+                allRemoved = false;
                 ctx.reporter().error(ctx.label(mcc.file()) + ": no longer needed, but it could not be removed: "
                         + Text.message(e));
             }
         }
+        return allRemoved;
     }
 
     private static boolean allZero(Path file) throws IOException {

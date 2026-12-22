@@ -41,22 +41,30 @@ import picocli.CommandLine.ParameterException;
  *       an {@code .mca} chunk that cannot be read (whether a record covers it or not), is reported and the region is
  *       left as it is. An {@code .mca} whose header lists no chunks is replaced only if the file is empty
  *       ({@link McaSafety}).
- *   <li>An {@code .mcc} file that no slot of the existing {@code .mca} header lists as external is reported and the
- *       region is left as it is: it may be the only copy of a chunk whose header entry was damaged (the plugin keeps
- *       both files then, too).
+ *   <li>The {@code .mcc} files of the region are sorted ({@link MergedRegion.MccKind}). One that the header lists as
+ *       external is in use. One that the header does not list and that the {@code .strata} knows nothing about (no
+ *       record, no tombstone) may be the only copy of a chunk whose header entry was damaged: the region is reported
+ *       and left as it is (the plugin keeps both files then, too). Every other one is dead data (the header lists the
+ *       slot as internal, or a record or tombstone covers the chunk: the leftover of an interrupted run) and does not
+ *       stop the region.
  *   <li>If an existing {@code .mca} already holds exactly the merged chunks (an export that was interrupted before it
  *       removed the {@code .strata}, or {@code --keep-strata}), it is left as it is.
  *   <li>Otherwise the chunks are written with {@link AnvilRegionWriter} to a staging folder
  *       {@code r.<x>.<z>.export.tmp} next to the region file: nothing the world uses is touched yet. The new
  *       {@code .mca} is then read back from there and compared with the merged region it was made from.
  *   <li>Only then are the {@code .mcc} files and the {@code .mca} moved into the world ({@code ATOMIC_MOVE}, the
- *       {@code .mca} last, replacing the old one), the old {@code .mcc} files that the header of the old {@code .mca}
- *       listed and the new {@code .mca} does not refer to are deleted, and the staging folder is removed. A chunk that
+ *       {@code .mca} last, replacing the old one), the old {@code .mcc} files that the new {@code .mca} does not refer
+ *       to are deleted (the ones the old header listed, and dead data, each of which gets an {@code info:} line), and
+ *       the staging folder is removed. A chunk that
  *       comes from the old {@code .mca} and is external there is carried over as it is, with its compression and its
  *       {@code .mcc} bytes ({@link AnvilRegionWriter#writeStored}); so at every point of a crash each {@code .mcc} on
  *       disk reads with the compression of the stub that refers to it. A chunk from the {@code .strata} that would
  *       replace an old {@code .mcc} that is not zlib is refused (the region is reported and left as it is).
- *   <li>Last, the {@code .strata} is deleted (not with {@code --keep-strata}), if it is still as it was.
+ *   <li>Last, the {@code .strata} is deleted (not with {@code --keep-strata}), if it is still as it was, and only if
+ *       every old {@code .mcc} file is gone: a leftover that cannot be deleted is reported, the region counts as
+ *       failed, and the {@code .strata} stays (so does the world's protection), because its tombstone or record is
+ *       what makes the leftover dead data; without it the file would look like the only copy of a chunk and block the
+ *       region for good. The next run finds it again and retries.
  * </ol>
  *
  * <p>A region that fails is reported and skipped; the others are still exported, and the exit code is 1.
@@ -105,6 +113,9 @@ final class ExportCommand extends WorldCommand {
      * {@code .mcc} files that it no longer refers to are deleted.
      */
     Consumer<Path> afterMcaMoved = mca -> {};
+
+    /** For tests: how an {@code .mcc} file that nothing needs any more is deleted. */
+    Disk.Deleter deleter = Files::deleteIfExists;
 
     private final List<Selector> selectors = new ArrayList<>();
     private int exported;
@@ -168,9 +179,10 @@ final class ExportCommand extends WorldCommand {
     private void exportRegion(WorldContext ctx, RegionFiles region, Path strata) {
         String label = ctx.label(strata);
         String strataBefore;
+        Done done;
         try {
             strataBefore = Disk.stamp(strata);
-            exportMerged(ctx, region, strata);
+            done = exportMerged(ctx, region, strata);
         } catch (RegionFailure f) {
             failed++;
             ctx.reporter().errors(f.lines());
@@ -179,6 +191,21 @@ final class ExportCommand extends WorldCommand {
             failed++;
             ctx.reporter().error(label + ": " + Text.message(e));
             return;
+        }
+        if (!done.leftoversRemoved()) {
+            failed++;
+            ctx.reporter().error(label + ": .mcc files that are no longer needed could not be removed (see above), so"
+                    + " the .strata was kept: its records and tombstones are what makes them dead data. Run the"
+                    + " export again to retry");
+            return;
+        }
+        switch (done.kind()) {
+            case ALREADY_THERE -> alreadyExported++;
+            case WRITTEN -> {
+                exported++;
+                chunks += done.chunks();
+            }
+            case NOTHING -> exported++; // nothing but tombstones: no chunk, so no file
         }
         if (!keepStrata) {
             try {
@@ -194,7 +221,19 @@ final class ExportCommand extends WorldCommand {
     }
 
     /** One region that has a {@code .strata} and maybe an {@code .mca}; see the class description. */
-    private void exportMerged(WorldContext ctx, RegionFiles region, Path strata) throws IOException {
+    private enum Kind {
+        /** The new {@code .mca} was written and put in place. */
+        WRITTEN,
+        /** The existing {@code .mca} already held exactly the merged chunks. */
+        ALREADY_THERE,
+        /** The merged region has no chunk and there was no {@code .mca}: no file. */
+        NOTHING
+    }
+
+    /** What one region came to; {@code leftoversRemoved} is false if an {@code .mcc} that nothing needs stayed. */
+    private record Done(Kind kind, int chunks, boolean leftoversRemoved) {}
+
+    private Done exportMerged(WorldContext ctx, RegionFiles region, Path strata) throws IOException {
         Path existing = region.mca();
         Path dir = region.storage().dir();
         Path mca = region.mcaPath();
@@ -218,16 +257,14 @@ final class ExportCommand extends WorldCommand {
                     throw new RegionFailure(problems);
                 }
                 if (RegionProof.proveMca(ctx, view, existing, ctx.label(existing)).isEmpty()) {
-                    McaSafety.removeLeftovers(ctx, mccFiles, mccFiles.names(MergedRegion.MccKind.REFERENCED));
-                    alreadyExported++;
-                    return;
+                    boolean removed = McaSafety.removeLeftovers(ctx, mccFiles,
+                            mccFiles.names(MergedRegion.MccKind.REFERENCED), deleter);
+                    return new Done(Kind.ALREADY_THERE, 0, removed);
                 }
             }
             int count = view.chunkIndexes().length;
             if (count == 0 && existing == null) {
-                McaSafety.removeLeftovers(ctx, mccFiles, Set.of());
-                exported++; // nothing but tombstones: no chunk, so no file
-                return;
+                return new Done(Kind.NOTHING, 0, McaSafety.removeLeftovers(ctx, mccFiles, Set.of(), deleter));
             }
             Path staged = staging.resolve(mca.getFileName());
             Files.createDirectories(staging);
@@ -241,9 +278,7 @@ final class ExportCommand extends WorldCommand {
                 throw new RegionFailure(lines);
             }
             requireReadableAtEveryStep(ctx, view, staged);
-            publish(ctx, staged, mca, before, mccFiles);
-            exported++;
-            chunks += count;
+            return new Done(Kind.WRITTEN, count, publish(ctx, staged, mca, before, mccFiles));
         } finally {
             Disk.deleteTreeQuietly(staging, cleanup);
         }
@@ -338,9 +373,11 @@ final class ExportCommand extends WorldCommand {
      * {@code .mca} does not refer to go: the ones the old header listed (orphans now) and dead data (an interrupted
      * run's leftovers, stale files next to internal stubs), each with an {@code info:} line. Only now is it safe to
      * delete them.
+     *
+     * @return false if one of them could not be deleted
      */
-    private void publish(WorldContext ctx, Path staged, Path mca, FileStates before, MergedRegion.MccFiles mccFiles)
-            throws IOException {
+    private boolean publish(WorldContext ctx, Path staged, Path mca, FileStates before,
+            MergedRegion.MccFiles mccFiles) throws IOException {
         if (before != null) {
             before.requireUnchanged("exported");
         }
@@ -354,7 +391,7 @@ final class ExportCommand extends WorldCommand {
         Files.move(staged, mca, StandardCopyOption.ATOMIC_MOVE);
         Disk.syncDirectory(dir);
         afterMcaMoved.accept(mca);
-        McaSafety.removeLeftovers(ctx, mccFiles, newExternals);
+        return McaSafety.removeLeftovers(ctx, mccFiles, newExternals, deleter);
     }
 
     private static List<Path> externalFiles(Path mca) throws IOException {

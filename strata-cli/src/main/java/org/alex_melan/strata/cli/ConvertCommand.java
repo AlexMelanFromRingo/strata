@@ -44,10 +44,11 @@ import picocli.CommandLine.ParameterException;
  *       every record and every {@code .mca} chunk is read once to prove that nothing unreadable would be thrown away,
  *       and the {@code .strata} stays as it is.
  *   <li>Otherwise a new {@code r.<x>.<z>.strata.tmp} is written with the records of the old {@code .strata} copied as
- *       they are, the chunks that only the {@code .mca} has encoded (zstd, the world's default dictionary), and a
- *       tombstone for each deleted chunk that the {@code .mca} still has (they keep hiding it while it exists). Chunks
- *       are read with the strict readers: a chunk that cannot be read in full stops the region, never becomes "no
- *       chunk".
+ *       they are, the chunks that only the {@code .mca} has encoded (zstd, the world's default dictionary), and the
+ *       tombstones of deleted chunks that the {@code .mca} still has (they keep hiding it while it exists) or that
+ *       have an {@code .mcc} file (it is dead data only while the tombstone covers it, so a crash before the file is
+ *       deleted must not leave a file that may look like the only copy of a chunk). Chunks are read with the strict
+ *       readers: a chunk that cannot be read in full stops the region, never becomes "no chunk".
  *   <li>The temporary file is closed (forced to disk), opened again with new readers and compared with the merged
  *       region it was made from: the same slots, byte-identical chunks, the same timestamps.
  *   <li>{@code ATOMIC_MOVE} it over the {@code .strata} (if the old one is still as it was) and sync the folder.
@@ -59,10 +60,16 @@ import picocli.CommandLine.ParameterException;
  * is the only thing that may remain, and the next run finishes the job. A {@code .strata} record that is corrupted or
  * does not decode, or an {@code .mca} chunk that cannot be read (covered by a record or not), is reported and the
  * region is left as it is. An {@code .mca} whose header lists no chunks is removed only if the file is empty
- * ({@link McaSafety}). Only {@code .mcc} files that the header lists as external are deleted with the {@code .mca}: an
- * {@code .mcc} that no slot refers to may be the only copy of a chunk whose header entry was damaged, so the region is
- * reported and every file kept (not needed, and so not checked, with {@code --keep-original}). A {@code .strata} that
- * already covers every chunk of the {@code .mca} is forced to disk before the {@code .mca} goes.
+ * ({@link McaSafety}).
+ *
+ * <p>The {@code .mcc} files of the region are sorted ({@link MergedRegion.MccKind}): the ones that the header lists as
+ * external go with the {@code .mca}, dead data (the header lists the slot as internal, or a record or tombstone of
+ * the {@code .strata} covers the chunk: the leftover of an interrupted run) goes with it after the proof, with an
+ * {@code info:} line; one that the header does not list and the {@code .strata} knows nothing about may be the only
+ * copy of a chunk whose header entry was damaged, so the region is reported and every file kept (not checked, but
+ * warned about, with {@code --keep-original}, which deletes nothing). A region that only has a {@code .strata} but
+ * still {@code .mcc} files (a convert that crashed between the two deletions) is cleaned the same way. A
+ * {@code .strata} that already covers every chunk of the {@code .mca} is forced to disk before the {@code .mca} goes.
  *
  * <h2>The world guard</h2>
  *
@@ -101,6 +108,9 @@ final class ConvertCommand extends WorldCommand {
 
     /** For tests: how the {@code .strata} that replaces an {@code .mca} is forced to disk before that goes. */
     Disk.FileSync sync = Disk::force;
+
+    /** For tests: how an {@code .mcc} file that nothing needs any more is deleted. */
+    Disk.Deleter deleter = Files::deleteIfExists;
 
     /** For tests: called with the {@code .mca} right after it was deleted and before its {@code .mcc} files go. */
     Consumer<Path> afterMcaDeleted = mca -> {};
@@ -188,7 +198,7 @@ final class ConvertCommand extends WorldCommand {
                 throw new RegionFailure(problems);
             }
             alreadyConverted++;
-            McaSafety.removeLeftovers(ctx, mccFiles, Set.of());
+            McaSafety.removeLeftovers(ctx, mccFiles, Set.of(), deleter);
         }
     }
 
@@ -304,6 +314,9 @@ final class ConvertCommand extends WorldCommand {
         RegionContainer container = RegionContainer.open(tmp, region.x(), region.z(), TEMPORARY_FILE);
         try {
             List<String> problems = new ArrayList<>();
+            // A tombstone that covers an .mcc file stays in the new .strata until the file is gone: it is what makes
+            // the file dead data (a leftover that convert or export may delete) and not a possible only copy.
+            Set<Integer> mccSlots = view.mccSlots();
             for (int index = 0; index < 1024; index++) {
                 int x = index & 31;
                 int z = index >> 5;
@@ -320,8 +333,9 @@ final class ConvertCommand extends WorldCommand {
                         continue;
                     }
                     if (entry.tombstone()) {
-                        if (inMca && problems.isEmpty()) {
-                            container.delete(x, z, entry.timestamp()); // keeps hiding the .mca chunk while it exists
+                        if ((inMca || mccSlots.contains(index)) && problems.isEmpty()) {
+                            // keeps hiding the .mca chunk while it exists, and keeps its .mcc dead until it is deleted
+                            container.delete(x, z, entry.timestamp());
                         }
                     } else {
                         EncodedChunk record = view.readRecord(index);
@@ -360,7 +374,8 @@ final class ConvertCommand extends WorldCommand {
     /**
      * Deletes the {@code .mca} first and its {@code .mcc} files after it: a crash in between leaves {@code .mcc}
      * files that nothing refers to, which the next run recognises as dead data (a {@code .strata} record or tombstone
-     * covers their chunk) and deletes, whereas the other order would leave an {@code .mca} that points to nothing. The
+     * covers their chunk: the rewrite keeps the tombstones that cover an {@code .mcc} file) and deletes, whereas the
+     * other order would leave an {@code .mca} that points to nothing. The
      * {@code .mcc} files are those of the classification made before anything was changed; none of them may be the
      * only copy of a chunk. Failures are reported here, not thrown: the region itself was converted.
      */
@@ -372,7 +387,7 @@ final class ConvertCommand extends WorldCommand {
             }
             Files.delete(mca);
             afterMcaDeleted.accept(mca);
-            McaSafety.removeLeftovers(ctx, mccFiles, Set.of());
+            McaSafety.removeLeftovers(ctx, mccFiles, Set.of(), deleter);
         } catch (IOException e) {
             ctx.reporter().error(ctx.label(mca) + ": the .strata file is in place, but the original was not removed: "
                     + Text.message(e));

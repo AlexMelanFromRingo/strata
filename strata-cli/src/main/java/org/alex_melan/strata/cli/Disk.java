@@ -42,6 +42,12 @@ final class Disk {
         }
     }
 
+    /** What deletes a file (true if it was there); a test seam of the commands. */
+    @FunctionalInterface
+    interface Deleter {
+        boolean delete(Path file) throws IOException;
+    }
+
     /** What forces a file to disk; a test seam of the commands. */
     @FunctionalInterface
     interface FileSync {

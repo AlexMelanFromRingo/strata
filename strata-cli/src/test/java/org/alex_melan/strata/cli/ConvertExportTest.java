@@ -1126,7 +1126,7 @@ class ConvertExportTest {
      * Cuts the file off right after its last chunk record, i.e. removes the trailing checkpoint that the file header
      * still points to: open() then scans the records one by one instead of reading the chunk table.
      */
-    private static void dropCheckpoint(Path strata, int rx, int rz) throws IOException {
+    static void dropCheckpoint(Path strata, int rx, int rz) throws IOException {
         long end;
         try (RegionContainer container = RegionContainer.open(strata, rx, rz, ContainerOptions.DEFAULT)) {
             end = container.presentIndexes()

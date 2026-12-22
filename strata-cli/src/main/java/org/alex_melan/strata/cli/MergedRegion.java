@@ -353,6 +353,27 @@ final class MergedRegion implements AutoCloseable {
 
     private static final Pattern MCC_NAME = Pattern.compile("c\\.(-?\\d+)\\.(-?\\d+)\\.mcc");
 
+    /** The slot ({@code localZ * 32 + localX}) of the chunk that an {@code .mcc} file is named after, or -1. */
+    private static int slotOf(Path mcc) {
+        Matcher m = MCC_NAME.matcher(String.valueOf(mcc.getFileName()));
+        if (!m.matches()) {
+            return -1;
+        }
+        return Math.floorMod(Integer.parseInt(m.group(2)), 32) * 32 + Math.floorMod(Integer.parseInt(m.group(1)), 32);
+    }
+
+    /** The slots that have an {@code .mcc} file in the folder, whatever it is ({@link MccKind}). */
+    Set<Integer> mccSlots() throws IOException {
+        Set<Integer> slots = new HashSet<>();
+        for (Path file : externalFiles(mcaPath())) {
+            int slot = slotOf(file);
+            if (slot >= 0) {
+                slots.add(slot);
+            }
+        }
+        return slots;
+    }
+
     /**
      * Sorts every {@code c.<x>.<z>.mcc} file of the region (found by its coordinates) into {@link MccKind}s, by the
      * current header of the {@code .mca} and the current entries of the {@code .strata}.
@@ -362,12 +383,10 @@ final class MergedRegion implements AutoCloseable {
         List<Path> files = externalFiles(name);
         List<Mcc> classified = new ArrayList<>();
         for (Path file : files) {
-            Matcher m = MCC_NAME.matcher(String.valueOf(file.getFileName()));
-            if (!m.matches()) {
+            int index = slotOf(file);
+            if (index < 0) {
                 continue;
             }
-            int index = Math.floorMod(Integer.parseInt(m.group(2)), 32) * 32
-                    + Math.floorMod(Integer.parseInt(m.group(1)), 32);
             AnvilRegionReader.Storage storage;
             try {
                 storage = mcaStorage(index);
@@ -389,7 +408,9 @@ final class MergedRegion implements AutoCloseable {
                         + " and the .mca does not list it as external, so it is the leftover of an interrupted"
                         + " export or convert"));
             } else {
-                classified.add(new Mcc(file, MccKind.STRAY, ""));
+                classified.add(new Mcc(file, MccKind.STRAY, entry != null
+                        ? "the .strata entry for its chunk is corrupted"
+                        : "the .strata has no record or tombstone for its chunk"));
             }
         }
         return new MccFiles(classified, true);
@@ -417,8 +438,8 @@ final class MergedRegion implements AutoCloseable {
                     + (mca != null
                             ? "no chunk of " + name.getFileName() + " lists it as external in the header"
                             : "there is no " + name.getFileName())
-                    + ", and the .strata has no record or tombstone for its chunk (a damaged header?); it may be the"
-                    + " only copy of a chunk, " + consequence);
+                    + ", and " + mcc.reason() + " (a damaged header?); it may be the only copy of a chunk, "
+                    + consequence);
         }
         return lines;
     }

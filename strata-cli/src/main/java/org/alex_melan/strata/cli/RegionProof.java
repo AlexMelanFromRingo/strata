@@ -5,6 +5,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 import org.alex_melan.strata.cli.MergedRegion.Chunk;
 import org.alex_melan.strata.cli.MergedRegion.ChunkProblem;
 import org.alex_melan.strata.format.StrataFormatException;
@@ -27,7 +28,8 @@ final class RegionProof {
      * A new {@code .strata} file (still under its temporary name) against the view.
      *
      * <p>Besides the chunks, every chunk of the {@code .mca} must have an entry in the new file, a record or a
-     * tombstone: while the {@code .mca} exists, an entry-less slot would show its old chunk again.
+     * tombstone: while the {@code .mca} exists, an entry-less slot would show its old chunk again. So must every slot
+     * that has an {@code .mcc} file and an entry in the old file: that entry is what makes the file dead data.
      *
      * @param label how reports name the new file (the name it will get)
      * @return one line per difference or unreadable chunk; empty if the file holds exactly the view
@@ -41,6 +43,7 @@ final class RegionProof {
             return List.of(label + ": " + Text.chunkReason(e, file, 0, 0));
         }
         List<String> problems = new ArrayList<>();
+        Set<Integer> mccSlots = expected.mccSlots();
         try (container) {
             for (int index = 0; index < 1024; index++) {
                 int x = index & 31;
@@ -56,6 +59,11 @@ final class RegionProof {
                 ChunkEntry entry = container.entry(x, z).orElse(null);
                 if (expected.mcaHas(index) && entry == null) {
                     problems.add(where + "no record, not even a tombstone, for a chunk of the .mca");
+                    continue;
+                }
+                if (entry == null && mccSlots.contains(index) && expected.strataEntry(index) != null) {
+                    problems.add(where + "the entry that covers an .mcc file of this chunk is missing: without it the"
+                            + " file would look like the only copy of the chunk");
                     continue;
                 }
                 Chunk have = null;
