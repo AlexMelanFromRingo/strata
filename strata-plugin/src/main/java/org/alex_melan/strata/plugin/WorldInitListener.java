@@ -26,6 +26,9 @@ import org.bukkit.event.world.WorldInitEvent;
  * listed in {@code worlds} but holds Strata data would open without Strata and have its chunks generated anew: Strata
  * is installed in it anyway, so that its chunks are read and not regenerated, and the server is stopped with the
  * reason.
+ *
+ * <p>If installing fails half-way and cannot be undone ({@link PaperAdapter.PartialInstallException}), the server is
+ * stopped whatever the world holds.
  */
 final class WorldInitListener implements Listener {
 
@@ -92,7 +95,12 @@ final class WorldInitListener implements Listener {
         } catch (Throwable t) {
             log.log(Level.SEVERE, "Could not install Strata in world '" + name + "'", t);
             String why = Quarantine.message(t);
-            if (strataData) {
+            if (t instanceof PaperAdapter.PartialInstallException) {
+                keeper.protect(root); // some of its storages write .strata files from now on
+                stop.stop("Strata was only partly installed in world '" + name + "' (" + why + "). The world must not"
+                        + " go on like this: its chunks would be split between Strata's files and Paper's. Check the"
+                        + " log above");
+            } else if (strataData) {
                 stop.stop("Strata could not be installed in world '" + name + "' (" + why + "), which " + data.verb()
                         + " Strata data and must not run without Strata. Check the log above; if the Paper build is new,"
                         + " update Strata");

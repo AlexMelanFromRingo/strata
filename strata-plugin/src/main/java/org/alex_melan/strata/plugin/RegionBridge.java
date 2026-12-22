@@ -815,8 +815,8 @@ public final class RegionBridge {
             if (needed > ChunkEncoder.MAX_RAW_BYTES) {
                 buffer = new byte[0];
                 ctx.metrics().recordError();
-                failure = new StrataFormatException("chunk exceeds 500 MiB (" + needed + "+ bytes of "
-                        + type.dirName() + " NBT for " + where(localZ * SIDE + localX) + "), Paper's limit for one"
+                failure = new StrataFormatException("chunk exceeds " + ChunkEncoder.LIMIT + " (" + needed
+                        + "+ bytes of " + type.dirName() + " NBT for " + where(localZ * SIDE + localX) + "), Paper's limit for one"
                         + " chunk; it was not written and the region keeps its previous version");
                 throw failure;
             }

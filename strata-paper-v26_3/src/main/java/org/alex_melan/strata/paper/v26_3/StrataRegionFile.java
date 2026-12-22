@@ -44,9 +44,10 @@ import org.slf4j.Logger;
  * <p>After {@code close()} (Paper evicts region files while other threads may still hold them):
  *
  * <ul>
- *   <li>writes ({@code write}, {@code getChunkDataOutputStream} and its stream, {@code clear}) and {@code flush} throw
- *       {@code IOException("region closed: ...")}: Paper keeps a failed save and writes it again later (through a fresh
- *       region file);
+ *   <li>writes ({@code write}, {@code getChunkDataOutputStream} and its stream, {@code clear}) throw
+ *       {@code IOException("region closed: ...")}, as writes to a closed vanilla region file fail: Paper logs it, keeps
+ *       the failed save and writes it again (through a fresh region file);
+ *   <li>{@code flush} is still served, through a temporary reference like the reads, unless closing failed;
  *   <li>reads ({@code getChunkDataInputStream}, {@code hasChunk}, {@code doesChunkExist}) are still served, through a
  *       temporary reference to the region's bridge from the world backend, given back before returning whatever happens
  *       (ruling R12): Paper does not retry a failed read, it regenerates the chunk. A returned stream holds the bytes it
@@ -75,6 +76,7 @@ final class StrataRegionFile extends RegionFile {
     private final int regionX;
     private final int regionZ;
     private volatile boolean closed; // written under this object's monitor
+    private boolean closeFailed;
 
     private StrataRegionFile(RegionStorageInfo info, Path stub, Path folder, RegionFileVersion version, boolean sync,
             WorldBackend world, StorageType type, RegionBridge bridge) throws IOException {
@@ -222,29 +224,29 @@ final class StrataRegionFile extends RegionFile {
         }
     }
 
-    /** A reference to this region's bridge for one read after close (the same one if the region is open again). */
+    /** A reference to this region's bridge for one call after close (the same one if the region is open again). */
     private RegionBridge acquireTemporarily() throws IOException {
         try {
             return world.acquire(type, folder, regionX, regionZ, sync);
         } catch (RuntimeException e) {
-            throw new IOException("reopening " + strataFile + " to read from a closed region file failed: " + e, e);
+            throw new IOException("reopening " + strataFile + " for a closed region file failed: " + e, e);
         }
     }
 
     /**
-     * Gives back a temporary reference, whatever the read did. If the read failed (with anything, an {@link Error}
-     * included), a failure here is added to that one. If the read succeeded, its result stands (it holds its bytes
-     * already): a failure here is logged, never turned into a failed read, which Paper would answer by regenerating the
-     * chunk.
+     * Gives back a temporary reference, whatever the call did. If it failed (with anything, an {@link Error} included),
+     * a failure here is added to that one. If it succeeded, its result stands (a read holds its bytes already, a flush
+     * has forced the writes): a failure here is logged, never turned into a failed read, which Paper would answer by
+     * regenerating the chunk.
      */
-    private void releaseTemporarily(RegionBridge temporary, @Nullable Throwable readFailure) {
+    private void releaseTemporarily(RegionBridge temporary, @Nullable Throwable callFailure) {
         try {
             world.release(temporary);
         } catch (IOException | RuntimeException e) {
-            if (readFailure != null) {
-                readFailure.addSuppressed(e);
+            if (callFailure != null) {
+                callFailure.addSuppressed(e);
             } else {
-                LOGGER.error("Closing {} after a read from an evicted region file failed; the read itself succeeded",
+                LOGGER.error("Closing {} after a read or flush of an evicted region file failed; that itself succeeded",
                         strataFile, e);
             }
         }
@@ -320,12 +322,35 @@ final class StrataRegionFile extends RegionFile {
         }
     }
 
-    /** Forces this region's writes to disk; an unchecked failure becomes an IOException (R13). */
+    /**
+     * Forces this region's writes to disk; an unchecked failure becomes an IOException (R13). After {@link #close()}
+     * this goes through a temporary reference: closing forces the writes only if nobody else holds the bridge. If
+     * closing failed, so does this, and Paper writes the chunk again.
+     */
     @Override
     public synchronized void flush() throws IOException {
-        ensureOpen();
+        if (!closed) {
+            flush(bridge);
+            return;
+        }
+        if (closeFailed) {
+            throw new IOException("region closed, and closing it failed: " + strataFile);
+        }
+        RegionBridge temporary = acquireTemporarily();
+        Throwable failure = null;
         try {
-            bridge.flush();
+            flush(temporary);
+        } catch (Throwable t) {
+            failure = t;
+            throw t;
+        } finally {
+            releaseTemporarily(temporary, failure);
+        }
+    }
+
+    private void flush(RegionBridge b) throws IOException {
+        try {
+            b.flush();
         } catch (RuntimeException e) { // RegionFileStorage.flush collects IOExceptions only, and would stop here
             throw new IOException("flushing " + strataFile + " failed: " + e, e);
         }
@@ -355,6 +380,7 @@ final class StrataRegionFile extends RegionFile {
                 failure.addSuppressed(t);
             }
         }
+        closeFailed = failure != null;
         if (failure instanceof IOException e) {
             throw e;
         }

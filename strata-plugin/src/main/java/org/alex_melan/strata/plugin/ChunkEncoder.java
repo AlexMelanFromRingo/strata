@@ -28,6 +28,9 @@ public final class ChunkEncoder {
     /** Paper's limit for the NBT of one chunk (spec 6.5); larger chunks are refused. */
     public static final int MAX_RAW_BYTES = 500 * 1024 * 1024;
 
+    /** {@link #MAX_RAW_BYTES} for messages. */
+    public static final String LIMIT = MAX_RAW_BYTES / (1024 * 1024) + " MiB";
+
     /** The compression step; tests replace it to simulate a broken codec. */
     @FunctionalInterface
     interface Codec {
@@ -72,9 +75,9 @@ public final class ChunkEncoder {
     public EncodedChunk encode(byte[] raw, int off, int len) throws IOException {
         if (len > MAX_RAW_BYTES) {
             metrics.recordError();
-            throw new StrataFormatException("chunk exceeds 500 MiB (" + Integer.toUnsignedString(len) + " bytes of "
-                    + type.dirName() + " NBT), Paper's limit for one chunk; it was not written and the region keeps"
-                    + " its previous version");
+            throw new StrataFormatException("chunk exceeds " + LIMIT + " (" + Integer.toUnsignedString(len)
+                    + " bytes of " + type.dirName() + " NBT), Paper's limit for one chunk; it was not written and the"
+                    + " region keeps its previous version");
         }
         Objects.checkFromIndexSize(off, len, raw.length);
         long start = System.nanoTime();

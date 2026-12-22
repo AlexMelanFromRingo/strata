@@ -47,6 +47,9 @@ class PluginGlueTest {
             if (world.getName().equals("boom")) {
                 throw new IllegalStateException("region storage already in use");
             }
+            if (world.getName().equals("half")) {
+                throw new PartialInstallException("some are Strata's", new StackOverflowError());
+            }
             INSTALLED.add(world.getName());
         }
     }
@@ -176,6 +179,23 @@ class PluginGlueTest {
                 .contains("region storage already in use"));
         assertThat(shutdown.reasons).isEmpty();
         assertThat(org.alex_melan.strata.format.guard.WorldGuard.isArmed(boom)).isTrue(); // no exit hook runs
+        keeper.close();
+    }
+
+    @Test
+    void aHalfInstalledWorldStopsTheServerEvenWithoutStrataData() throws IOException {
+        // Some of its storages would write .strata files from now on, the others .mca files
+        Files.createDirectories(tmp.resolve("half").resolve("region"));
+        StrataBootstrapTest.writeLevelDat(tmp.resolve("half"));
+        StrataConfig cfg = config(Mode.LAZY);
+        StrataBackend backend = new StrataBackend(cfg, log.logger(), shutdown, () -> NOW);
+        GuardKeeper keeper = keeper();
+
+        listener(cfg, backend, keeper).handle(world("half"));
+
+        assertThat(halt.reasons).singleElement().satisfies(r -> assertThat(r).contains("half")
+                .contains("partly installed"));
+        assertThat(org.alex_melan.strata.format.guard.WorldGuard.isArmed(tmp.resolve("half"))).isTrue();
         keeper.close();
     }
 

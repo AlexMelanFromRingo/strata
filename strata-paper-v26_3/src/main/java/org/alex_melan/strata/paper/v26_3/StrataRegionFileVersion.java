@@ -11,6 +11,7 @@ import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.util.Arrays;
 import java.util.Objects;
+import net.minecraft.world.level.chunk.storage.RegionFileStorage;
 import net.minecraft.world.level.chunk.storage.RegionFileVersion;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.alex_melan.strata.format.codec.ChunkEnvelope;
@@ -220,7 +221,7 @@ final class StrataRegionFileVersion {
             long needed = (long) count + more;
             if (needed > ChunkEncoder.MAX_RAW_BYTES) {
                 buffer = new byte[0];
-                failed = new StrataFormatException("chunk exceeds 500 MiB (" + needed + "+ bytes of "
+                failed = new StrataFormatException("chunk exceeds " + ChunkEncoder.LIMIT + " (" + needed + "+ bytes of "
                         + encoder.type().dirName() + " NBT), Paper's limit for one chunk; it was not written and the"
                         + " region keeps its previous version");
                 failure = failed;
@@ -254,9 +255,11 @@ final class StrataRegionFileVersion {
                 target.write(envelope);
                 target.close(); // Paper's chunk buffer fills in its length header
             } catch (RuntimeException e) { // RegionFileSizeException: Paper would delete the chunk, never let it
+                boolean tooLarge = e instanceof RegionFileStorage.RegionFileSizeException;
                 throw new IOException("the encoded " + encoder.type().dirName() + " chunk (" + envelope.length
-                        + " bytes) could not be put into Paper's chunk buffer, whose limit is 500 MiB (" + e
-                        + "); it was not written and the region keeps its previous version", e);
+                        + " bytes) could not be put into Paper's chunk buffer"
+                        + (tooLarge ? ": it exceeds the buffer's own limit" : "") + " (" + e + "); it was not written"
+                        + " and the region keeps its previous version", e);
             }
         }
     }

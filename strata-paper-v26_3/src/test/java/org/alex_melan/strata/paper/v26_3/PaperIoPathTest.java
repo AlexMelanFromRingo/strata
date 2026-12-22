@@ -17,6 +17,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -51,6 +52,7 @@ import org.alex_melan.strata.format.container.ChunkEntry;
 import org.alex_melan.strata.format.container.RegionContainer;
 import org.alex_melan.strata.plugin.ChunkEncoder;
 import org.alex_melan.strata.plugin.Mode;
+import org.alex_melan.strata.plugin.PaperAdapter;
 import org.alex_melan.strata.plugin.RegionBridge;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.AfterEach;
@@ -505,6 +507,70 @@ class PaperIoPathTest {
     }
 
     @Test
+    void anyFailureWhileInstallingLeavesEveryStorageAsItWas() {
+        // An Error as well (a stack overflow, a linkage error), and thrown after the field was written: the storage that
+        // failed is put back like the ones before it.
+        Map<StorageType, RegionFileStorage> storages = threeStorages();
+        Map<StorageType, Object> before = new EnumMap<>(StorageType.class);
+        storages.forEach((type, s) -> before.put(type, regionCache(s)));
+        for (int failing = 1; failing <= 3; failing++) {
+            FailingWriter writer = new FailingWriter(failing);
+
+            assertThatThrownBy(() -> new Adapter(writer).install(storages, world.world)).isSameAs(writer.failure);
+
+            storages.forEach((type, s) -> assertThat(regionCache(s)).as("region cache of " + type)
+                    .isSameAs(before.get(type)));
+        }
+        new Adapter().install(storages, world.world); // nothing was left behind
+    }
+
+    @Test
+    void aFailedUndoIsReportedAsAPartialInstall() {
+        Map<StorageType, RegionFileStorage> storages = threeStorages();
+        FailingWriter writer = new FailingWriter(2, 3); // the second storage's write, then putting the first one back
+
+        assertThatThrownBy(() -> new Adapter(writer).install(storages, world.world))
+                .isInstanceOf(PaperAdapter.PartialInstallException.class)
+                .hasCause(writer.failure);
+
+        assertThat(regionCache(storages.get(StorageType.ENTITIES))).as("undone even though the other undo failed")
+                .isNotInstanceOf(StrataRegionCache.class);
+        assertThat(regionCache(storages.get(StorageType.POI))).isNotInstanceOf(StrataRegionCache.class);
+    }
+
+    private Map<StorageType, RegionFileStorage> threeStorages() {
+        Map<StorageType, RegionFileStorage> storages = new EnumMap<>(StorageType.class);
+        storages.put(StorageType.CHUNK, track(world.storage("dimensions/x/region", "chunk", false)));
+        storages.put(StorageType.ENTITIES, track(world.storage("dimensions/x/entities", "entities", false)));
+        storages.put(StorageType.POI, track(world.storage("dimensions/x/poi", "poi", false)));
+        return storages;
+    }
+
+    /** Fails some of the writes: the first of them after writing, the others (which undo it) before. */
+    private static final class FailingWriter extends Adapter.FieldWriter {
+        final Error failure = new StackOverflowError("injected by the test");
+        private final List<Integer> failing;
+        private int writes;
+
+        FailingWriter(Integer... failing) {
+            this.failing = List.of(failing);
+        }
+
+        @Override
+        void set(Field field, Object target, Object value) throws IllegalAccessException {
+            writes++;
+            int index = failing.indexOf(writes);
+            if (index > 0) {
+                throw new InternalError("undo refused by the test");
+            }
+            super.set(field, target, value);
+            if (index == 0) {
+                throw failure;
+            }
+        }
+    }
+
+    @Test
     void syncFlagIsReadFromStorage() {
         RegionFileStorage synced = installed("entities", "entities", StorageType.ENTITIES, true);
         RegionFileStorage unsynced = installed("poi", "poi", StorageType.POI, false);
@@ -617,8 +683,8 @@ class PaperIoPathTest {
         assertRegionClosed(() -> region.getChunkDataOutputStream(pos));
         assertRegionClosed(() -> pending.write().run(region));
         assertRegionClosed(() -> region.clear(pos));
-        assertRegionClosed(region::flush);
         assertRegionClosed(legacy::close);
+        region.flush(); // nothing of it is lost or unforced
         // Reads are served (R12): Paper would not retry a failed read, it would regenerate the chunk
         assertThat(region.hasChunk(pos)).isTrue();
         assertThat(region.doesChunkExist(pos)).isTrue();
@@ -865,6 +931,65 @@ class PaperIoPathTest {
         }
     }
 
+    // --- flush-regions-on-save: moonrise$getRegionFileIfLoaded, then flush ----------------------------------------
+
+    @Test
+    void flushOnSaveForcesTheRegionEvenIfItWasEvictedSinceTheWrite() throws IOException {
+        Path strata = dir.resolve("r.0.-1.strata");
+        CompoundTag tag = sampleChunkTag(3, -7);
+        moonriseWrite(storage, 3, -7, tag);
+        long written = Files.size(strata);
+
+        RegionFile region = storage.moonrise$getRegionFileIfLoaded(3, -7);
+        assertThat(region).isNotNull();
+        region.flush();
+
+        long flushed = Files.size(strata);
+        assertThat(flushed).as("a checkpoint was written").isGreaterThan(written);
+
+        // Evicted before the lookup: the region is opened again, and has nothing left to write
+        evict(region, 0, -1);
+        RegionFile again = storage.moonrise$getRegionFileIfLoaded(3, -7);
+        assertThat(again).isNotNull().isNotSameAs(region);
+        again.flush();
+        assertThat(Files.size(strata)).isEqualTo(flushed);
+        assertThat(moonriseRead(storage, 3, -7)).isEqualTo(tag);
+    }
+
+    @Test
+    void flushOfAnEvictedRegionFileForcesWhatAnotherHolderKeepsOpen() throws IOException {
+        // Evicted between the lookup and the flush, while someone else (a read, /strata verify) holds the same bridge:
+        // closing the region file forced nothing, so its flush must.
+        moonriseWrite(storage, 3, -7, sampleChunkTag(3, -7));
+        RegionFile region = storage.moonrise$getRegionFileIfLoaded(3, -7);
+        RegionBridge holder = world.world.acquire(StorageType.CHUNK, dir, 0, -1, false);
+        try {
+            evict(region, 0, -1);
+            long before = Files.size(dir.resolve("r.0.-1.strata"));
+
+            region.flush();
+
+            assertThat(Files.size(dir.resolve("r.0.-1.strata"))).as("a checkpoint was written").isGreaterThan(before);
+            assertThat(world.world.openRegions()).isEqualTo(1); // the temporary reference was given back
+        } finally {
+            world.world.release(holder);
+        }
+    }
+
+    @Test
+    void flushOfARegionFileThatFailedToCloseFails() throws IOException {
+        // Its writes may not be on disk: the save must count as failed, so that Paper writes the chunk again
+        moonriseWrite(storage, 0, 0, sampleChunkTag(0, 0));
+        RegionFile region = storage.moonrise$getRegionFileIfLoaded(0, 0);
+        RegionBridge bridge = world.world.acquire(StorageType.CHUNK, dir, 0, 0, false);
+        world.world.release(bridge);
+        world.world.release(bridge); // the region file's own reference too: its close() will now fail
+
+        assertThatThrownBy(() -> evict(region, 0, 0)).isInstanceOf(IOException.class);
+
+        assertThatThrownBy(region::flush).isInstanceOf(IOException.class).hasMessageContaining("closing it failed");
+    }
+
     @Test
     void storageCloseClosesEveryRegion() throws IOException {
         for (int i = 0; i < 5; i++) {
@@ -965,7 +1090,7 @@ class PaperIoPathTest {
 
         assertThatThrownBy(wrapper::close)
                 .isInstanceOf(IOException.class)
-                .hasMessageContaining("500 MiB")
+                .hasMessageContaining("exceeds the buffer's own limit")
                 .hasCauseInstanceOf(RegionFileStorage.RegionFileSizeException.class);
     }
 }

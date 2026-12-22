@@ -32,6 +32,10 @@ import org.slf4j.Logger;
  * cannot declare it, so it is thrown undeclared: Paper's callers declare {@code throws IOException}, and Paper treats
  * an {@code IOException} as an I/O error (a failed save is kept and retried), unlike an unchecked exception.
  *
+ * <p>{@code moonrise$getRegionFileIfLoaded} is no exception: the map cannot tell who asks. Paper calls it only with
+ * {@code flush-regions-on-save}, right after a write to the same region, so it misses only if another thread evicted
+ * the region in between. The region is then opened again to be flushed: more work than needed, but correct.
+ *
  * <p>Closing the region file that is evicted to make room may fail too (its bridge writes a last checkpoint). That
  * failure belongs to the evicted region, not to the one asked for: it is logged and the lookup goes on, since Paper
  * answers a failed read by generating the chunk anew.

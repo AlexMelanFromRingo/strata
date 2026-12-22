@@ -169,7 +169,7 @@ class AdapterClassPreloadTest {
         assertThat(region.getChunkDataInputStream(new ChunkPos(3, -7))).isNull(); // deleted above
         assertThat(region.hasChunk(new ChunkPos(3, -7))).isFalse();
         assertThat(region.doesChunkExist(new ChunkPos(3, -7))).isFalse();
-        assertThatThrownBy(region::flush).isInstanceOf(IOException.class).hasMessageContaining("region closed");
+        region.flush();
         assertThatThrownBy(() -> region.clear(new ChunkPos(3, -7))).isInstanceOf(IOException.class)
                 .hasMessageContaining("region closed");
 
