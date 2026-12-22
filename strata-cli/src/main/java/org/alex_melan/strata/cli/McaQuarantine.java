@@ -21,8 +21,8 @@ import org.jspecify.annotations.Nullable;
  * {@code <world>/strata/quarantine/} (keeping their path relative to the world, with a {@code .txt} that says why), and
  * the command goes on as if the unreadable data were not there. Nothing is deleted before the copy is complete.
  *
- * <p>Without any option, {@code export} keeps a copy here of a {@code .strata} from which a crash took data
- * ({@link #keepStrata}), and {@code salvage} one of every file it replaces ({@link #keepDamaged}).
+ * <p>Without any option, {@code export} and {@code convert} keep a copy here of a {@code .strata} from which a crash
+ * took data ({@link #keepStrata}), and {@code salvage} one of every file it replaces ({@link #keepDamaged}).
  */
 final class McaQuarantine {
 
@@ -80,17 +80,17 @@ final class McaQuarantine {
 
     /**
      * Copies a {@code .strata} that holds more than its readable records (what a crash left of others) into this run's
-     * quarantine folder, forced to disk, before the command deletes it, and prints an {@code info:} line.
+     * quarantine folder, forced to disk, before the command deletes or replaces it, and prints an {@code info:} line.
      *
      * @param dropped what the region container left out when it opened the file
      * @throws IOException if the copy cannot be completed; the caller must then keep the file
      */
     void keepStrata(Path strata, String dropped) throws IOException {
         String copy = copy(List.of(strata), "strata-cli " + command + " kept this copy of " + ctx.label(strata)
-                + " before it was deleted. A crash or power loss had left data in it that cannot be read; the chunks"
-                + " were exported as their last intact versions:\n  " + dropped + "\n");
-        ctx.out().println("info: " + ctx.label(strata) + ": a crash left data in it that cannot be read; copied to "
-                + copy + " before it is deleted");
+                + " before it was deleted or replaced. A crash or damage had left data in it that cannot be read; the"
+                + " chunks were taken over in their last intact versions:\n  " + dropped + "\n");
+        ctx.out().println("info: " + ctx.label(strata) + ": holds data that cannot be read, as a crash leaves it;"
+                + " copied to " + copy + " before it goes");
     }
 
     /**

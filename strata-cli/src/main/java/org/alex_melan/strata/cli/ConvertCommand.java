@@ -259,6 +259,7 @@ final class ConvertCommand extends WorldCommand {
 
         boolean emptyMca = false;
         boolean rewritten = false;
+        String dropped = null;
         boolean quarantined = false;
         int count = 0;
         MergedRegion.MccFiles mccFiles;
@@ -305,6 +306,7 @@ final class ConvertCommand extends WorldCommand {
                         throw new RegionFailure(problems);
                     }
                     rewritten = true;
+                    dropped = view.strataDropped();
                 }
             }
         } catch (Throwable t) {
@@ -317,6 +319,9 @@ final class ConvertCommand extends WorldCommand {
                 if (!Objects.equals(Disk.stamp(target), strataBefore)) {
                     throw new RegionFailure(ctx.label(target) + ": changed while the region was being converted (is a"
                             + " server running on this world?); nothing was replaced");
+                }
+                if (strata != null && dropped != null) {
+                    Objects.requireNonNull(quarantine).keepStrata(strata, dropped);
                 }
                 Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
                 folderSync.force(region.storage().dir());

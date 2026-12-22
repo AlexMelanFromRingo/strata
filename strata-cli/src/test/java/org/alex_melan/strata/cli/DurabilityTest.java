@@ -294,6 +294,32 @@ class DurabilityTest {
         }
     }
 
+    /** The same when a merge replaces it: what cannot be read is not in the new file. */
+    @Test
+    void aStrataFromWhichACrashTookDataIsCopiedBeforeAConvertReplacesIt(@TempDir Path w) throws IOException {
+        TestWorlds.writeLevelDat(w);
+        TestWorlds.writeMca(w.resolve(REGION), 0, 0, 3, 1, false);
+        Path strata = file(w, REGION, 0, 0, "strata");
+        byte[] raw = TestWorlds.payload(1);
+        try (RegionContainer container = RegionContainer.open(strata, 0, 0, NO_SYNC)) {
+            container.write(9, 9, ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, null), NEWER);
+            container.flush();
+        }
+        byte[] torn = java.util.Arrays.copyOf(Files.readAllBytes(strata), (int) Files.size(strata) + 100);
+        java.util.Arrays.fill(torn, torn.length - 100, torn.length, (byte) 7);
+        Files.write(strata, torn);
+
+        CliRun convert = CliRun.of("convert", w);
+
+        assertThat(convert.exit()).as(convert.all()).isZero();
+        assertThat(file(w, REGION, 0, 0, "mca")).doesNotExist();
+        assertThat(convert.out()).contains("strata/quarantine/convert-");
+        try (Stream<Path> walk = Files.walk(w.resolve("strata/quarantine"))) {
+            assertThat(walk.filter(p -> p.toString().endsWith("r.0.0.strata")).toList()).singleElement()
+                    .satisfies(copy -> assertThat(copy).hasBinaryContent(torn));
+        }
+    }
+
     // ---- N3 --------------------------------------------------------------------------------------------------------
 
     /** Its chunk's stub cannot be read, so which chunk it holds cannot be told; its copy is in the quarantine. */
