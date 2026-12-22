@@ -20,12 +20,15 @@ final class BlockCoder {
     private static final int SET_RECENT = 35; // to 40
     private static final int SET_STATE = 41;
     private static final int SET_LITERAL = 42; // and 43
-    private static final int SET_PALETTE = 44; // to 47
+    private static final int SET_PALETTE = 44;
+    private static final int SET_PALETTE_SIZE = 45; // and 46
+    private static final int SET_PALETTE_ENTRY = 47; // and 48
+    private static final int SET_FORM = 49;
 
     /**
      * The neighbours of a cell as bits of a mask, in the order in which they are candidates when the mask is rotated by
-     * {@link #ROTATE}: w, n, d, d-s, d-n, n-e, d-e, n-w, d-w (d is down). Bits 0 to 15 stand for x-1, 16 to 31 for x and
-     * 32 to 47 for x+1.
+     * {@link #ROTATE}: w, n, d, d-s, d-n, n-e, d-e, n-w, d-w (d is down). Bits 0 to 15 stand for x-1, 16 to 31 for x
+     * and 32 to 47 for x+1.
      */
     private static final int ROTATE = 16;
 
@@ -397,24 +400,24 @@ final class BlockCoder {
 
             int salt = (k * 8 + zone + 1) * 0x2C1B3C6D;
             int hc = candidate * 0x297A2D39 + salt;
-            int near = (int) ((mask & NEAR) * 0x9E3779B97F4A7C15L >>> 32);
             int all = (int) (mask * 0xD6E8FEB86659FD93L >>> 32);
             int column = hc + d * 0x7F4A7C15 + w * 0x3C6EF372 + n * 0x1B873593;
-            CellPredictor cells = this.cells;
-            cells.frozen0 = mix(all + salt + edge * 0x2545F491);
-            cells.frozen1 = mix(all + hc + 0x11111111);
-            cells.frozen2 = mix(column
-                    + ((int) (below >>> 32) & 0xFFFF) * 0x4C957F2D
-                    + ((int) (belowSouth >>> 16) & 0xFFFF) * 0x6A09E667
-                    + 0x22222222);
-            cells.frozen3 = mix(near + hc + other * 0x1B56C4E9 + below2 * 0x4C957F2D + 0x33333333);
-            cells.adaptive0 = mix(column + 0x44444444);
-            cells.adaptive1 = mix((int) (mask >>> 16 & 7) * 0x5851F42D + hc + 0x55555555);
             int kind = Math.min(k, 2);
             int shape = (kind * 6 + zone) * 20 + Long.bitCount(mask & NEAR) * 2 + (edge + 15 >> 4);
             int material = (kind + 1 >> 1 << 8) + (materials[Math.min(candidate, lastState)] & 0xFF);
             candidates[k++] = candidate;
-            if (cells.bit(actual == state ? 1 : 0, shape, material) != 0) {
+            int same = cells.bit(
+                    actual == state ? 1 : 0,
+                    shape,
+                    material,
+                    mix(all + hc + 0x11111111),
+                    mix(column
+                            + ((int) (below >>> 32) & 0xFFFF) * 0x4C957F2D
+                            + ((int) (belowSouth >>> 16) & 0xFFFF) * 0x6A09E667
+                            + 0x22222222),
+                    mix(all + salt + other * 0x1B56C4E9 + below2 * 0x4C957F2D + edge * 0x2545F491 + 0x33333333),
+                    mix(column + 0x44444444));
+            if (same != 0) {
                 set(index, at, state, candidate, dithered);
                 return;
             }
@@ -572,7 +575,7 @@ final class BlockCoder {
         }
         cm.base[0] = 322;
         cm.base[1] = Logistic.hash(count, 323);
-        long size = count + cm.number(actual == null ? 0 : actual.length - count, SET_PALETTE + 1, 2);
+        long size = count + cm.number(actual == null ? 0 : actual.length - count, SET_PALETTE_SIZE, 2);
         if (size < count || size > ChunkParts.CELLS) {
             throw new StrataFormatException("Damaged dense chunk: palette of " + size + " entries");
         }
@@ -583,7 +586,7 @@ final class BlockCoder {
             while (actual != null && position < left && natural[position] != actual[i]) {
                 position++;
             }
-            position = PaletteOrder.next(cm, position == left ? -1 : position, left, SET_PALETTE + 2, 324);
+            position = PaletteOrder.next(cm, position == left ? -1 : position, left, SET_PALETTE_ENTRY, 324);
             if (position < 0) {
                 order[i] = state(actual == null ? 0 : actual[i], 0, 0, 0);
             } else {
@@ -602,7 +605,7 @@ final class BlockCoder {
     int form(int form, int previous) throws StrataFormatException {
         cm.base[0] = Logistic.hash(previous, 326);
         cm.base[1] = 327;
-        form = cm.tree(form, 2, SET_PALETTE + 1, 2);
+        form = cm.tree(form, 2, SET_FORM, 2);
         if (form >= StateTable.FORMS) {
             throw new StrataFormatException("Damaged dense chunk: no such palette notation");
         }
@@ -636,7 +639,9 @@ final class BlockCoder {
     private final boolean[] paletteSeen = new boolean[1 << 16];
 
     boolean isPlain(int state, int form) {
-        return state <= states.size() ? states.plain(state, form) : literalTypes[state - states.size() - 1] == Tag.TYPE_STRING;
+        return state <= states.size()
+                ? states.plain(state, form)
+                : literalTypes[state - states.size() - 1] == Tag.TYPE_STRING;
     }
 
     byte[] entry(int state, int form) throws StrataFormatException {

@@ -21,13 +21,13 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * The dense chunk codec: predicts a chunk from what it knows about Minecraft worlds and stores only what the
- * predictions get wrong. Much slower than zstd to write, a little slower to read, and half the size or less.
+ * predictions get wrong. Much slower than zstd to write, slower to read, and a third of the size.
  *
  * <p>Lossless in the sense of {@link NbtEquality#semanticEquals}: the decoded NBT has the same content; the order of
  * the keys in some compounds may differ. {@link #encode} proves this for every chunk by decoding it again.
  *
- * <p>The body: a byte with the noise profile (bits 0-1) and whether zstd frames follow (bit 2); the world seed, if there
- * is a profile; the CRC-32C of the decoded NBT; the chunk's x and z; the zstd frames; the arithmetic code.
+ * <p>The body: a byte with the noise profile (bits 0-1) and whether zstd frames follow (bit 2); the world seed, if
+ * there is a profile; the CRC-32C of the decoded NBT; the chunk's x and z; the zstd frames; the arithmetic code.
  */
 public final class DenseCodec {
 
@@ -167,6 +167,9 @@ public final class DenseCodec {
             throw e;
         } catch (IOException e) {
             throw new StrataFormatException("Dense chunk is cut off", e);
+        } catch (RuntimeException e) {
+            // Damaged data can lead the models anywhere; whatever they trip over there is a symptom of the damage.
+            throw new StrataFormatException("Damaged dense chunk: " + e, e);
         }
     }
 

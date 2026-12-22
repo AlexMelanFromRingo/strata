@@ -11,22 +11,22 @@ import java.util.Arrays;
 class Contexts {
 
     static final int MAX_INPUTS = 5;
-    static final int SETS = 128;
+    static final int SETS = 80;
     /** Weights per set: a frozen and an adaptive input per context, and a bias. */
     static final int WIDTH = 2 * MAX_INPUTS + 1;
     /** Weights are fixed-point numbers with this many fractional bits. */
     static final int WEIGHT_SHIFT = 20;
 
-    private static final int ADAPTIVE_BITS = 14;
+    /** Small enough for the first-level cache; a chunk uses a few thousand contexts. */
+    private static final int ADAPTIVE_SIZE = 1 << 13;
 
     /** The contexts of the next symbol. */
     final int[] base = new int[MAX_INPUTS];
 
     private RangeCoder coder = RangeCoder.encoder();
     private final byte[] frozen;
-    private final int frozenShift;
     private final int[] weights;
-    private final int[] adaptive = new int[1 << ADAPTIVE_BITS];
+    private final int[] adaptive = new int[ADAPTIVE_SIZE];
     /** How many bits have been coded: the measure of the time that decoding takes. */
     long decisions;
 
@@ -36,7 +36,6 @@ class Contexts {
      */
     Contexts(byte[] frozen, int[] weights) {
         this.frozen = frozen;
-        this.frozenShift = 32 - Integer.numberOfTrailingZeros(frozen.length);
         this.weights = weights;
     }
 
@@ -56,7 +55,7 @@ class Contexts {
     }
 
     private static int slot(int context) {
-        return context * 0x9E3779B1 >>> 32 - ADAPTIVE_BITS;
+        return context >>> 32 - 13;
     }
 
     /** Codes one bit in the contexts {@code base[0..inputs)}; {@code node} tells apart the bits of one symbol. */
@@ -68,7 +67,7 @@ class Contexts {
         long dot = (long) weights[w + WIDTH - 1] << 8;
         for (int i = 0; i < inputs; i++) {
             int h = context(i, node);
-            dot += (long) (frozen[h >>> frozenShift] << 4) * weights[w + 2 * i]
+            dot += (long) (frozen[h & frozen.length - 1] << 4) * weights[w + 2 * i]
                     + (long) Adaptive.opinion(adaptive[slot(h)]) * weights[w + 2 * i + 1];
         }
         int result = coder.code(bit, Logistic.squash((int) (dot >> WEIGHT_SHIFT)));
@@ -82,6 +81,9 @@ class Contexts {
 
     /** The same for three contexts, the usual number, written out. */
     private int bit3(int bit, int set, int node) {
+        byte[] table = frozen;
+        int[] a = adaptive;
+        int[] weights = this.weights;
         int w = set * WIDTH;
         int h0 = context(0, node);
         int h1 = context(1, node);
@@ -89,18 +91,21 @@ class Contexts {
         int s0 = slot(h0);
         int s1 = slot(h1);
         int s2 = slot(h2);
+        int a0 = a[s0];
+        int a1 = a[s1];
+        int a2 = a[s2];
         long dot = ((long) weights[w + WIDTH - 1] << 8)
-                + (long) (frozen[h0 >>> frozenShift] << 4) * weights[w]
-                + (long) Adaptive.opinion(adaptive[s0]) * weights[w + 1]
-                + (long) (frozen[h1 >>> frozenShift] << 4) * weights[w + 2]
-                + (long) Adaptive.opinion(adaptive[s1]) * weights[w + 3]
-                + (long) (frozen[h2 >>> frozenShift] << 4) * weights[w + 4]
-                + (long) Adaptive.opinion(adaptive[s2]) * weights[w + 5];
+                + (long) (table[h0 & table.length - 1] << 4) * weights[w]
+                + (long) Adaptive.opinion(a0) * weights[w + 1]
+                + (long) (table[h1 & table.length - 1] << 4) * weights[w + 2]
+                + (long) Adaptive.opinion(a1) * weights[w + 3]
+                + (long) (table[h2 & table.length - 1] << 4) * weights[w + 4]
+                + (long) Adaptive.opinion(a2) * weights[w + 5];
         int result = coder.code(bit, Logistic.squash((int) (dot >> WEIGHT_SHIFT)));
         decisions++;
-        adaptive[s0] = Adaptive.update(adaptive[s0], result);
-        adaptive[s1] = Adaptive.update(adaptive[s1], result);
-        adaptive[s2] = Adaptive.update(adaptive[s2], result);
+        a[s0] = Adaptive.update(a0, result);
+        a[s1] = Adaptive.update(a1, result);
+        a[s2] = Adaptive.update(a2, result);
         return result;
     }
 
@@ -108,7 +113,7 @@ class Contexts {
     void inputs(int[] in, int inputs, int node) {
         for (int i = 0; i < inputs; i++) {
             int h = context(i, node);
-            in[2 * i] = frozen[h >>> frozenShift] << 4;
+            in[2 * i] = frozen[h & frozen.length - 1] << 4;
             in[2 * i + 1] = Adaptive.opinion(adaptive[slot(h)]);
         }
     }

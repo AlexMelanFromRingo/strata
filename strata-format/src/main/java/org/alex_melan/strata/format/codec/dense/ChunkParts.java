@@ -2,8 +2,10 @@ package org.alex_melan.strata.format.codec.dense;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -41,7 +43,7 @@ final class ChunkParts {
     private final Biomes[] biomes;
     private final byte[][][] light;
     private int first;
-    private final Set<Tag> heightmaps = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    private final Set<Tag> heightmaps = Collections.newSetFromMap(new IdentityHashMap<>());
     private final List<LongArrayTag> heightmapList = new ArrayList<>();
     /** Palette entries that the state table does not know; the states after its last one stand for them. */
     final List<Tag> literals = new ArrayList<>();

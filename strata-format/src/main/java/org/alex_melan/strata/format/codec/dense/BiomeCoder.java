@@ -109,7 +109,8 @@ final class BiomeCoder {
             }
         }
         int near = d >= 0 ? hashes[d] : w >= 0 ? hashes[w] : n >= 0 ? hashes[n] : 0;
-        String added = names.code(name == null ? "" : name, Logistic.hash(near, 406), Logistic.hash(known.size(), 407), 408);
+        String added = names.code(
+                name == null ? "" : name, Logistic.hash(near, 406), Logistic.hash(known.size(), 407), 408);
         if (index.containsKey(added)) {
             throw new StrataFormatException("Damaged dense chunk: biome named twice");
         }

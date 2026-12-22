@@ -2,6 +2,7 @@ package org.alex_melan.strata.format.codec.dense;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -185,7 +186,7 @@ final class StateTable {
             }
             out.u8(Tag.TYPE_END);
         }
-        return java.util.Arrays.copyOf(out.buffer(), out.size());
+        return Arrays.copyOf(out.buffer(), out.size());
     }
 
     /** How the notation {@code form} spells the state, for the encoder's check that nothing unusual is lost. */

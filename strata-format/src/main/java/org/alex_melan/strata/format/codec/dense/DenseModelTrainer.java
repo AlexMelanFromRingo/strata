@@ -5,9 +5,11 @@ import java.io.DataInputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -29,8 +31,13 @@ import org.alex_melan.strata.format.nbt.Tag;
  */
 public final class DenseModelTrainer {
 
-    private static final int CELL_TABLE_BITS = 21;
-    private static final int TABLE_BITS = 20;
+    /**
+     * The tables together fit into the second-level cache of today's processors, which matters more for the speed than
+     * anything else: tables eight times as big make the chunks 5 % smaller and take a third longer to decode.
+     */
+    private static final int CELL_TABLE_BITS = 18;
+
+    private static final int TABLE_BITS = 18;
     private static final int MAX_VOCABULARY = 6000;
     private static final int LEAST_USES = 4;
     /** The learning rate of the weights in each pass over the held-out samples, as a power of two: ever slower. */
@@ -65,8 +72,8 @@ public final class DenseModelTrainer {
         int[] cellWeights = new int[CellPredictor.SETS * CellPredictor.WIDTH];
         int[] weights = new int[Contexts.SETS * Contexts.WIDTH];
         DenseModel empty = new DenseModel(
-                stateText, vocabulary, materials, new byte[1 << CELL_TABLE_BITS], cellWeights, new byte[1 << TABLE_BITS],
-                weights);
+                stateText, vocabulary, materials, new byte[1 << CELL_TABLE_BITS], cellWeights,
+                new byte[1 << TABLE_BITS], weights);
         List<Sample> counted = new ArrayList<>();
         List<Sample> mixed = new ArrayList<>();
         for (int i = 0; i < samples.size(); i++) {
@@ -137,7 +144,7 @@ public final class DenseModelTrainer {
         Gradient gradient = DenseCodec.gradient(root, parts, sample.seed, model.states);
         DenseCodec.code(
                 workspace, coder, model, gradient, DenseCodec.coordinate(root, "xPos"),
-                DenseCodec.coordinate(root, "zPos"),                 sample.raw.length, root, parts, Set.of(), new ArrayList<>(), null);
+                DenseCodec.coordinate(root, "zPos"), sample.raw.length, root, parts, Set.of(), new ArrayList<>(), null);
     }
 
     private interface Task {
@@ -146,11 +153,15 @@ public final class DenseModelTrainer {
 
     private void parallel(List<Sample> samples, Task task) throws IOException {
         AtomicInteger next = new AtomicInteger();
-        List<Exception> failures = java.util.Collections.synchronizedList(new ArrayList<>());
+        List<Exception> failures = Collections.synchronizedList(new ArrayList<>());
         List<Thread> workers = new ArrayList<>();
         for (int t = 0; t < threads; t++) {
             workers.add(Thread.ofPlatform().start(() -> {
-                for (int i = next.getAndIncrement(); i < samples.size() && failures.isEmpty(); i = next.getAndIncrement()) {
+                while (failures.isEmpty()) {
+                    int i = next.getAndIncrement();
+                    if (i >= samples.size()) {
+                        return;
+                    }
                     try {
                         task.run(samples.get(i));
                     } catch (IOException | RuntimeException e) {
@@ -188,7 +199,7 @@ public final class DenseModelTrainer {
         List<String> frequent = new ArrayList<>(uses.keySet());
         frequent.removeIf(s -> uses.get(s) < LEAST_USES || s.indexOf('\n') >= 0 || s.isEmpty());
         frequent.sort(Comparator.comparing((String s) -> -uses.get(s)).thenComparing(s -> s));
-        Set<String> all = new java.util.LinkedHashSet<>(frequent.subList(0, Math.min(frequent.size(), MAX_VOCABULARY)));
+        Set<String> all = new LinkedHashSet<>(frequent.subList(0, Math.min(frequent.size(), MAX_VOCABULARY)));
         for (int i = 1; i <= states.size(); i++) {
             all.add(StateTable.blockOf(states.name(i)));
         }
@@ -258,18 +269,16 @@ public final class DenseModelTrainer {
     private static final class CountingContexts extends Contexts {
 
         private final AtomicLongArray counts;
-        private final int shift;
 
         CountingContexts(AtomicLongArray counts) {
-            super(new byte[2], new int[0]);
+            super(new byte[1], new int[0]);
             this.counts = counts;
-            this.shift = 32 - Integer.numberOfTrailingZeros(counts.length());
         }
 
         @Override
         int bit(int bit, int set, int inputs, int node) {
             for (int i = 0; i < inputs; i++) {
-                counts.getAndAdd(context(i, node) >>> shift, bit == 0 ? 1 : 1L << 32);
+                counts.getAndAdd(context(i, node) & counts.length() - 1, bit == 0 ? 1 : 1L << 32);
             }
             return bit;
         }
@@ -278,21 +287,18 @@ public final class DenseModelTrainer {
     private static final class CountingCells extends CellPredictor {
 
         private final AtomicLongArray counts;
-        private final int shift;
 
         CountingCells(AtomicLongArray counts) {
-            super(new byte[2], new int[0]);
+            super(new byte[1], new int[0]);
             this.counts = counts;
-            this.shift = 32 - Integer.numberOfTrailingZeros(counts.length());
         }
 
         @Override
-        int bit(int bit, int shape, int material) {
+        int bit(int bit, int shape, int material, int f0, int f1, int f2, int a0) {
             long one = bit == 0 ? 1 : 1L << 32;
-            counts.getAndAdd(frozen0 >>> shift, one);
-            counts.getAndAdd(frozen1 >>> shift, one);
-            counts.getAndAdd(frozen2 >>> shift, one);
-            counts.getAndAdd(frozen3 >>> shift, one);
+            counts.getAndAdd(f0 & counts.length() - 1, one);
+            counts.getAndAdd(f1 & counts.length() - 1, one);
+            counts.getAndAdd(f2 & counts.length() - 1, one);
             return bit;
         }
     }
@@ -341,15 +347,15 @@ public final class DenseModelTrainer {
         }
 
         @Override
-        int bit(int bit, int shape, int material) {
-            inputs(in);
+        int bit(int bit, int shape, int material, int f0, int f1, int f2, int a0) {
+            inputs(in, f0, f1, f2, a0);
             int s = shapeSet(shape);
             int m = materialSet(material);
             long dot = 0;
             for (int i = 0; i < WIDTH; i++) {
                 dot += (long) in[i] * (weights[s + i] + weights[m + i]);
             }
-            super.bit(bit, shape, material);
+            super.bit(bit, shape, material, f0, f1, f2, a0);
             int error = (bit << 16) - Logistic.squash((int) (dot >> Contexts.WEIGHT_SHIFT));
             for (int i = 0; i < WIDTH; i++) {
                 int change = in[i] * error >> shift;

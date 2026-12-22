@@ -56,7 +56,8 @@ final class NbtCoder {
     private static final int SET_DELTA = 19; // and 20
     private static final int SET_BYTES = 21;
     private static final int SET_BLOB = 22;
-    private static final int SET_OFFSET = 23;
+    private static final int SET_OFFSET_FORM = 23;
+    private static final int SET_OFFSET = 24; // to 26
 
     private static final int ROOT = 1;
     private static final int SECTION = child(child(ROOT, "sections"), "[]");
@@ -65,7 +66,9 @@ final class NbtCoder {
     private static final Set<String> DEFERRED = Set.of("block_ticks", "fluid_ticks", "PostProcessing");
     /** Stands for the end of a compound where a key could follow. */
     static final String END = "\0end";
+    /** Places in the tree by the upper bits of their path's hash; two places may share a slot, it is only history. */
     private static final int SLOTS = 1 << 10;
+
 
     /** One field of a compound: compounds at the same place mostly have the same ones. */
     private record Field(String name, int type) {}
@@ -127,6 +130,10 @@ final class NbtCoder {
         this.blobs = blobs;
     }
 
+    private static int slot(int path) {
+        return path >>> 22;
+    }
+
     private static int child(int path, String name) {
         return Logistic.hash(path, name.hashCode());
     }
@@ -158,7 +165,7 @@ final class NbtCoder {
             section = new SectionInfo();
             sections.add(section);
         }
-        int slot = path >>> 22;
+        int slot = slot(path);
         Field[] previous = shapes[slot];
         if (previous != null) {
             cm.base[0] = Logistic.hash(path, 203);
@@ -238,7 +245,9 @@ final class NbtCoder {
         if (section != null && sectionField(f, in, out, next, section)) {
             return;
         }
-        if (path == HEIGHTMAPS && f.type == Tag.TYPE_LONG_ARRAY && modelled(parts != null && parts.isHeightmap(in), next)) {
+        if (path == HEIGHTMAPS
+                && f.type == Tag.TYPE_LONG_ARRAY
+                && modelled(parts != null && parts.isHeightmap(in), next)) {
             out.hole(HOLE_HEIGHTMAP | heightmaps.size());
             heightmaps.add(f.name);
             return;
@@ -305,7 +314,7 @@ final class NbtCoder {
             case Tag.TYPE_FLOAT -> out.number(number(in == null ? 0 : ((FloatTag) in).rawBits(), path, 0), 4);
             case Tag.TYPE_DOUBLE -> out.number(number(in == null ? 0 : ((DoubleTag) in).rawBits(), path, 0), 8);
             case Tag.TYPE_STRING -> {
-                int slot = path >>> 22;
+                int slot = slot(path);
                 int previous = (int) last[slot];
                 String s = names.code(
                         in == null ? "" : ((StringTag) in).value(),
@@ -350,7 +359,7 @@ final class NbtCoder {
     }
 
     private int size(int size, int path, int elementBytes) throws StrataFormatException {
-        int slot = path >>> 22;
+        int slot = slot(path);
         cm.base[0] = Logistic.hash(path, 208);
         cm.base[1] = Logistic.hash(path, (int) sibling);
         cm.base[2] = Logistic.hash(slot, seen[slot]);
@@ -390,7 +399,7 @@ final class NbtCoder {
         for (int i = 0; i < n; i++) {
             int v = in == null ? 0 : ((ShortTag) in.get(i)).value();
             cm.base[0] = 209;
-            if (!cm.flag((v & 0xF000) == 0, SET_MODELLED, 1)) {
+            if (!cm.flag((v & 0xF000) == 0, SET_OFFSET_FORM, 1)) {
                 out.number(number(v, POST_PROCESSING, 0), 2);
                 continue;
             }
@@ -414,7 +423,7 @@ final class NbtCoder {
         cm.base[1] = Logistic.hash(part + 10, before << 16 | step);
         cm.base[2] = Logistic.hash(part + 20, before << 8 | previous);
         cm.base[3] = Logistic.hash(part + 30, before << 12 | previous << 4 | other);
-        return cm.tree(value - previous & 15, 4, SET_OFFSET + part, 4) + previous & 15;
+        return cm.tree(value - previous & 15, 4, SET_OFFSET + part - 1, 4) + previous & 15;
     }
 
     private void byteArray(@Nullable ByteArrayTag in, NbtOut out, int path) throws StrataFormatException {
@@ -435,7 +444,7 @@ final class NbtCoder {
     /** Codes a number as "the same as the last one at this place", as the difference to it, or as it is. */
     private long number(long value, int path, int origin) {
         value -= origin;
-        int slot = path >>> 22;
+        int slot = slot(path);
         long before = last[slot];
         long before2 = last2[slot];
         int history = seen[slot];

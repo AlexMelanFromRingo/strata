@@ -1,5 +1,6 @@
 package org.alex_melan.strata.format.codec.dense;
 
+import java.util.Arrays;
 import java.util.List;
 import org.alex_melan.strata.format.StrataFormatException;
 import org.jspecify.annotations.Nullable;
@@ -78,7 +79,7 @@ final class HeightmapCoder {
         int kind = name.hashCode();
         cm.base[0] = Logistic.hash(kind, 502);
         cm.base[1] = 503;
-        if (cm.flag(actual != null && java.util.Arrays.equals(expected, actual), SET_EXACT, 2)) {
+        if (cm.flag(actual != null && Arrays.equals(expected, actual), SET_EXACT, 2)) {
             return expected;
         }
         int[] map = new int[256];
@@ -111,7 +112,8 @@ final class HeightmapCoder {
             int missing = 15;
             for (int y = top - 1; y >= 0 && missing != 0; y--) {
                 int flags = states.flags(cell[y << 8 | column]);
-                boolean solid = (flags & StateTable.BLOCKS_MOTION) != 0 ^ (old && (flags & StateTable.MOTION_CHANGED) != 0);
+                boolean changed = old && (flags & StateTable.MOTION_CHANGED) != 0;
+                boolean solid = (flags & StateTable.BLOCKS_MOTION) != 0 ^ changed;
                 boolean stops = solid || (flags & StateTable.FLUID) != 0;
                 int found = missing
                         & (((flags & StateTable.AIR) == 0 ? 1 << SURFACE : 0)
