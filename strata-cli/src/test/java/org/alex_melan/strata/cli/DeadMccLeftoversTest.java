@@ -550,6 +550,47 @@ class DeadMccLeftoversTest {
         assertThat(file(w, REGION, 0, 0, "strata")).exists();
     }
 
+    // ---- N3: --quarantine-unreadable settles an .mcc whose stub cannot be read --------------------------------------
+
+    /** Sets the compression byte of the stub of slot {@code index} in {@code mca} to an unknown value. */
+    private static void damageStub(Path mca, int index) throws IOException {
+        try (FileChannel ch = FileChannel.open(mca, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+            ByteBuffer entry = ByteBuffer.allocate(4);
+            ch.read(entry, 4L * index);
+            long sector = entry.getInt(0) >>> 8;
+            ch.write(ByteBuffer.wrap(new byte[] {77}), sector * 4096 + 4);
+        }
+    }
+
+    @Test
+    void anMccWhoseStubCannotBeReadIsSettledByTheQuarantinedCopy(@TempDir Path w) throws IOException {
+        Lazy lazy = world(w, true, false); // the oversized chunk (its c.5.7.mcc) has a tombstone: no server reads it
+        Path mca = file(w, REGION, 0, 0, "mca");
+        Path mcc = mccOf(w, 0, 0, OVERSIZED);
+        damageStub(mca, OVERSIZED); // its compression can no longer be told: which .mcc is in use is unknown
+        byte[] oldMca = Files.readAllBytes(mca);
+        byte[] oldMcc = Files.readAllBytes(mcc);
+
+        assertThat(run("convert", w.toString())).isEqualTo(1);
+        assertThat(err).contains("--quarantine-unreadable");
+        assertThat(mca).hasBinaryContent(oldMca);
+
+        assertThat(run("convert", "--quarantine-unreadable", w.toString())).as(err).isZero();
+
+        assertThat(mca).doesNotExist();
+        assertThat(mcc).doesNotExist();
+        Path kept;
+        try (Stream<Path> runs = Files.list(w.resolve("strata/quarantine"))) {
+            kept = runs.findFirst().orElseThrow().resolve(REGION);
+        }
+        assertThat(kept.resolve("r.0.0.mca")).hasBinaryContent(oldMca);
+        assertThat(kept.resolve(mcc.getFileName())).hasBinaryContent(oldMcc);
+        assertThat(out).contains(mcc.getFileName().toString());
+        assertThat(run("convert", "--quarantine-unreadable", w.toString())).as("settled for good: " + err).isZero();
+        assertThat(run("export", w.toString())).as(err).isZero();
+        assertThat(TestWorlds.allRawChunks(w)).isEqualTo(lazy.effective());
+    }
+
     @Test
     void aStrayMccNextToACorruptedRecordSaysSo(@TempDir Path w) throws IOException {
         TestWorlds.synthetic(w);

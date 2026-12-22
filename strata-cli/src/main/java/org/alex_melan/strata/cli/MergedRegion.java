@@ -330,16 +330,23 @@ final class MergedRegion implements AutoCloseable {
          * Needed: the slot is not listed in the header and the {@code .strata} has nothing for the chunk. After damage
          * to the header the file may be the only copy of the chunk.
          */
-        STRAY
+        STRAY,
+        /**
+         * The header lists the slot, but its stub cannot be read (damaged, or an overlapping allocation that the data
+         * does not resolve): whether the file is in use, and with which compression, cannot be told. Kept, unless the
+         * region's files were copied to the quarantine ({@code --quarantine-unreadable}).
+         */
+        UNDETERMINED
     }
 
     /** One {@code .mcc} file of the region, what it is, and why. */
     record Mcc(Path file, MccKind kind, String reason) {}
 
     /**
-     * The {@code .mcc} files of the region. If a stub of the {@code .mca} is damaged nothing can be decided
-     * ({@code determined} is false, the list is empty): reading the chunks, which every command does before it changes
-     * anything, reports each damaged chunk and stops the region.
+     * The {@code .mcc} files of the region. A file whose slot has a stub that cannot be read is
+     * {@link MccKind#UNDETERMINED}, and then {@code determined} is false: reading the chunks, which every command does
+     * before it changes anything, reports each damaged chunk and stops the region, unless the damage is in chunks no
+     * server reads and the region's files were quarantined.
      */
     record MccFiles(List<Mcc> files, boolean determined) {
         List<Mcc> ofKind(MccKind kind) {
@@ -393,7 +400,9 @@ final class MergedRegion implements AutoCloseable {
             try {
                 storage = mcaStorage(index);
             } catch (ChunkProblem p) {
-                return new MccFiles(List.of(), false);
+                classified.add(new Mcc(file, MccKind.UNDETERMINED, "the stub of " + Text.chunk(index) + " in the header"
+                        + " of " + name.getFileName() + " cannot be read (" + p.getMessage() + ")"));
+                continue;
             }
             if (storage != null) {
                 String header = "the header of " + name.getFileName() + " lists " + Text.chunk(index);
@@ -415,7 +424,7 @@ final class MergedRegion implements AutoCloseable {
                         : "the .strata has no record or tombstone for its chunk"));
             }
         }
-        return new MccFiles(classified, true);
+        return new MccFiles(classified, classified.stream().noneMatch(m -> m.kind() == MccKind.UNDETERMINED));
     }
 
     /**

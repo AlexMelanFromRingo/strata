@@ -238,13 +238,14 @@ final class ConvertCommand extends WorldCommand {
                 if (strata != null) {
                     sync.force(strata);
                 }
-                deleteOriginals(ctx, mca, before, new MergedRegion.MccFiles(List.of(), true));
+                deleteOriginals(ctx, mca, before, new MergedRegion.MccFiles(List.of(), true), true);
             }
             return;
         }
 
         boolean emptyMca = false;
         boolean rewritten = false;
+        boolean quarantined = false;
         int count = 0;
         MergedRegion.MccFiles mccFiles;
         try (MergedRegion view = MergedRegion.open(ctx, mca, strata, region.x(), region.z())) {
@@ -267,7 +268,7 @@ final class ConvertCommand extends WorldCommand {
                         throw new RegionFailure(validation.all());
                     }
                     if (!validation.notes().isEmpty()) {
-                        quarantineCovered(ctx, mca, before, validation.notes());
+                        quarantined = quarantineCovered(ctx, mca, before, validation.notes());
                     }
                     count = view.chunkIndexes().length;
                     if (!keepOriginal) {
@@ -280,7 +281,7 @@ final class ConvertCommand extends WorldCommand {
                     List<String> notes = new ArrayList<>();
                     count = writeTemporary(ctx, region, view, tmp, dictionary, notes);
                     if (!notes.isEmpty()) {
-                        quarantineCovered(ctx, mca, before, notes);
+                        quarantined = quarantineCovered(ctx, mca, before, notes);
                     }
                     beforeProof.accept(tmp);
                     List<String> problems =
@@ -318,7 +319,7 @@ final class ConvertCommand extends WorldCommand {
             completed++;
         }
         if (!keepOriginal) {
-            deleteOriginals(ctx, mca, before, mccFiles);
+            deleteOriginals(ctx, mca, before, mccFiles, quarantined);
         }
     }
 
@@ -327,7 +328,7 @@ final class ConvertCommand extends WorldCommand {
      * them): the region stops, unless {@code --quarantine-unreadable} has the old files copied to the quarantine first
      * (ruling R28).
      */
-    private void quarantineCovered(WorldContext ctx, Path mca, FileStates before, List<String> notes)
+    private boolean quarantineCovered(WorldContext ctx, Path mca, FileStates before, List<String> notes)
             throws IOException {
         if (!quarantineUnreadable) {
             List<String> lines = new ArrayList<>(notes);
@@ -336,6 +337,7 @@ final class ConvertCommand extends WorldCommand {
             throw new RegionFailure(lines);
         }
         Objects.requireNonNull(quarantine).keep(mca, before.externals(), notes);
+        return true;
     }
 
     /** The default dictionary of a storage type; null if there is none or with {@code --no-dict}. */
@@ -440,17 +442,21 @@ final class ConvertCommand extends WorldCommand {
      * covers their chunk: the rewrite keeps the tombstones that cover an {@code .mcc} file) and deletes, whereas the
      * other order would leave an {@code .mca} that points to nothing. The
      * {@code .mcc} files are those of the classification made before anything was changed; none of them may be the
-     * only copy of a chunk. Failures are reported here, not thrown: the region itself was converted.
+     * only copy of a chunk. One whose stub cannot be read ({@link MergedRegion.MccKind#UNDETERMINED}) stops the
+     * deletion, unless the region's files were copied to the quarantine ({@code quarantined}, R28; follow-up N3): then
+     * it goes with the others. Failures are reported here, not thrown: the region itself was converted.
      */
-    private void deleteOriginals(WorldContext ctx, Path mca, FileStates before, MergedRegion.MccFiles mccFiles) {
+    private void deleteOriginals(WorldContext ctx, Path mca, FileStates before, MergedRegion.MccFiles mccFiles,
+            boolean quarantined) {
         try {
             before.requireUnchanged();
-            if (!mccFiles.determined()) {
-                throw new IOException("which .mcc files belong to " + mca.getFileName() + " could not be told");
+            if (!mccFiles.determined() && !quarantined) {
+                throw new IOException("which .mcc files belong to " + mca.getFileName() + " could not be told ("
+                        + McaQuarantine.HINT + ")");
             }
             Files.delete(mca);
             afterMcaDeleted.accept(mca);
-            McaSafety.removeLeftovers(ctx, mccFiles, Set.of(), deleter);
+            McaSafety.removeLeftovers(ctx, mccFiles, Set.of(), deleter, quarantined);
         } catch (IOException e) {
             ctx.reporter().error(ctx.label(mca) + ": the .strata file is in place, but the original was not removed: "
                     + Text.message(e));

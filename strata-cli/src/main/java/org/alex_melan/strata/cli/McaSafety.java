@@ -57,15 +57,30 @@ final class McaSafety {
      */
     static boolean removeLeftovers(WorldContext ctx, MergedRegion.MccFiles files, Set<String> keep,
             Disk.Deleter deleter) {
+        return removeLeftovers(ctx, files, keep, deleter, false);
+    }
+
+    /**
+     * Like {@link #removeLeftovers(WorldContext, MergedRegion.MccFiles, Set, Disk.Deleter)}; with
+     * {@code quarantined}, files of {@link MergedRegion.MccKind#UNDETERMINED} go too (with an {@code info:} line):
+     * the caller copied them to the quarantine first (R28).
+     */
+    static boolean removeLeftovers(WorldContext ctx, MergedRegion.MccFiles files, Set<String> keep,
+            Disk.Deleter deleter, boolean quarantined) {
         boolean allRemoved = true;
         for (MergedRegion.Mcc mcc : files.files()) {
-            if (mcc.kind() == MergedRegion.MccKind.STRAY || keep.contains(String.valueOf(mcc.file().getFileName()))) {
+            if (mcc.kind() == MergedRegion.MccKind.STRAY
+                    || mcc.kind() == MergedRegion.MccKind.UNDETERMINED && !quarantined
+                    || keep.contains(String.valueOf(mcc.file().getFileName()))) {
                 continue;
             }
             try {
                 if (deleter.delete(mcc.file()) && mcc.kind() == MergedRegion.MccKind.DEAD) {
                     ctx.out().println("info: " + ctx.label(mcc.file()) + ": deleted, it was dead data: "
                             + mcc.reason());
+                } else if (mcc.kind() == MergedRegion.MccKind.UNDETERMINED) {
+                    ctx.out().println("info: " + ctx.label(mcc.file()) + ": deleted; " + mcc.reason()
+                            + ", so which chunk it holds cannot be told, but its copy is in the quarantine");
                 }
             } catch (IOException e) {
                 allRemoved = false;
