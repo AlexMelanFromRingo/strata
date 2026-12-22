@@ -4,6 +4,7 @@ import io.papermc.paper.command.brigadier.BasicCommand;
 import io.papermc.paper.command.brigadier.CommandSourceStack;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
@@ -20,6 +21,7 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.Plugin;
+import org.jspecify.annotations.Nullable;
 
 /**
  * {@code /strata status | export <world> <type> <x> <z> | verify <world>} (permission {@code strata.admin}). Paper
@@ -27,7 +29,8 @@ import org.bukkit.plugin.Plugin;
  * {@code LifecycleEvents.COMMANDS}. Export and verify read whole regions, so they run off the main thread.
  *
  * <p>With {@code debug: true} in {@code config.yml} (a developer switch, not in the shipped file) there is also
- * {@code /strata debug pregen <world> <radiusChunks> [rewrite]} ({@link DebugPregen}), which the live tests use.
+ * {@code /strata debug pregen <world> <radiusChunks> [rewrite] [rate <chunksPerTick>]} ({@link DebugPregen}), which
+ * the live tests and the measurements use.
  */
 final class StrataCommand implements BasicCommand {
 
@@ -112,13 +115,16 @@ final class StrataCommand implements BasicCommand {
                 .filter(n -> n.toLowerCase(Locale.ROOT).startsWith(prefix.toLowerCase(Locale.ROOT))).toList();
     }
 
-    /** {@code /strata debug pregen <world> <radiusChunks> [rewrite]}: see {@link DebugPregen}. */
+    /** {@code /strata debug pregen <world> <radiusChunks> [rewrite] [rate <chunksPerTick>]}: {@link DebugPregen}. */
     private void debug(CommandSender sender, String[] args) {
-        boolean rewrite = args.length == 5 && args[4].equalsIgnoreCase("rewrite");
-        if (!(args.length == 4 || rewrite) || !args[1].equalsIgnoreCase("pregen")) {
-            sender.sendPlainMessage("Usage: /strata debug pregen <world> <radiusChunks> [rewrite]");
+        PregenOptions options = args.length >= 4 && args[1].equalsIgnoreCase("pregen")
+                ? PregenOptions.parse(Arrays.asList(args).subList(4, args.length)) : null;
+        if (options == null) {
+            sender.sendPlainMessage(
+                    "Usage: /strata debug pregen <world> <radiusChunks> [rewrite] [rate <chunksPerTick>]");
             return;
         }
+        boolean rewrite = options.rewrite();
         World world = Bukkit.getWorld(args[2]);
         if (world == null) {
             sender.sendPlainMessage("No world named '" + args[2] + "'");
@@ -142,11 +148,12 @@ final class StrataCommand implements BasicCommand {
             }
         };
         NamespacedKey key = new NamespacedKey(plugin, "debug_rewrite");
-        DebugPregen pregen = new DebugPregen(world.getName(), radius, world::getChunkAtAsync,
+        DebugPregen pregen = new DebugPregen(world.getName(), radius, options.perTick(), world::getChunkAtAsync,
                 rewrite ? chunk -> chunk.getPersistentDataContainer().set(key, PersistentDataType.LONG,
                         System.currentTimeMillis()) : null, report, System::nanoTime);
         report.accept("debug pregen " + world.getName() + ": " + pregen.total() + " chunks (radius " + radius
-                + (rewrite ? ", rewrite" : "") + ")");
+                + (rewrite ? ", rewrite" : "")
+                + (options.perTick() > 0 ? ", rate " + options.perTick() + " per tick" : "") + ")");
         Bukkit.getScheduler().runTaskTimer(plugin, task -> {
             if (!pregen.tick()) {
                 return;
@@ -163,6 +170,39 @@ final class StrataCommand implements BasicCommand {
             }
             report.accept(pregen.summary(unloaded));
         }, 1L, 1L);
+    }
+
+    /**
+     * The words after the radius of {@code /strata debug pregen}: {@code rewrite} and {@code rate <n>} (1..1000), each
+     * at most once, in any order.
+     *
+     * @param perTick loads started per tick at most; 0 for no limit
+     */
+    record PregenOptions(boolean rewrite, int perTick) {
+
+        /** The options, or null if the words are not valid. */
+        static @Nullable PregenOptions parse(List<String> words) {
+            boolean rewrite = false;
+            int perTick = 0;
+            for (int i = 0; i < words.size(); i++) {
+                String word = words.get(i);
+                if (word.equalsIgnoreCase("rewrite") && !rewrite) {
+                    rewrite = true;
+                } else if (word.equalsIgnoreCase("rate") && perTick == 0 && i + 1 < words.size()) {
+                    try {
+                        perTick = Integer.parseInt(words.get(++i));
+                    } catch (NumberFormatException e) {
+                        return null;
+                    }
+                    if (perTick < 1 || perTick > 1000) {
+                        return null;
+                    }
+                } else {
+                    return null;
+                }
+            }
+            return new PregenOptions(rewrite, perTick);
+        }
     }
 
     private void export(CommandSender sender, String[] args) {

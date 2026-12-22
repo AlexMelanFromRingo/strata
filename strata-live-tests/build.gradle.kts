@@ -65,5 +65,10 @@ tasks.register<JavaExec>("bench") {
     systemProperty("strata.live.run", runRoot.absolutePath)
     systemProperty("strata.live.pluginJar", pluginJar.get().outputs.files.singleFile.absolutePath)
     systemProperty("strata.live.cliJar", cliJar.get().outputs.files.singleFile.absolutePath)
+    // -Dstrata.bench.serverJvmArgs="<args>" (e.g. a flight recording) for the servers BenchDriver starts
+    // -Dstrata.bench.pregenRate=<chunks per tick>: the same work per tick in every run (see BenchDriver)
+    for (key in listOf("strata.bench.serverJvmArgs", "strata.bench.pregenRate")) {
+        providers.systemProperty(key).orNull?.let { systemProperty(key, it) }
+    }
     maxHeapSize = "1g"
 }

@@ -15,6 +15,7 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.regex.MatchResult;
 import java.util.regex.Pattern;
+import org.jspecify.annotations.Nullable;
 
 /**
  * The stage-1 measurements on real Paper servers (Task 14), run with
@@ -26,14 +27,26 @@ import java.util.regex.Pattern;
  *       {@code worlds}), {@code debug pregen} of the given radius in the overworld, the nether and the end. The server
  *       folder is {@code <out>/gen-<version>-<seed>}; a folder with a {@code DONE} file is kept as it is. These worlds
  *       are what the bundled dictionaries are trained on (spec 6.7: generated worlds only).</li>
- *   <li>{@code mspt <version> <pairs> <radius> <out> [aa]}: {@code pairs} pairs of runs, each a new world (seed 12345)
- *       with {@code debug pregen world <radius>}, once with Strata (the shipped defaults: LAZY, every world) and once
- *       without (the plugin installed, no world in {@code worlds}); the order alternates from pair to pair. The JVM
- *       has no {@code -DPaper.enable-sync-chunk-writes=true}, as Paper is usually run (no fsync per write). A tick
- *       recorder plugin ({@code ServerTickEndEvent}) keeps every tick's duration; the ticks between the pregen command
- *       and its last line make the run's MSPT. One line per run in {@code <out>/runs.tsv}; runs already there are
- *       skipped, so an interrupted series resumes. {@code aa} runs both slots without Strata (the self-test of the
- *       setup: it must find no difference).</li>
+ *   <li>{@code mspt <version> <pairs> <radius> <out> [aa | <variant> <variant>]}: {@code pairs} pairs of runs, each a
+ *       new world (seed 12345) with {@code debug pregen world <radius>}, once with Strata (the shipped defaults: LAZY,
+ *       every world) and once without (the plugin installed, no world in {@code worlds}); the order alternates from
+ *       pair to pair. The JVM has no {@code -DPaper.enable-sync-chunk-writes=true}, as Paper is usually run (no fsync
+ *       per write). A tick recorder plugin ({@code ServerTickEndEvent}) keeps every tick's duration; the ticks between
+ *       the pregen command and its last line make the run's MSPT. One line per run in {@code <out>/runs.tsv}; runs
+ *       already there are skipped, so an interrupted series resumes. {@code aa} runs both slots without Strata (the
+ *       self-test of the setup: it must find no difference). Two variant names compare those instead of
+ *       {@code vanilla} and {@code strata}: {@code strata-l<n>} is Strata with {@code zstd-level: <n>},
+ *       {@code strata-noverify} with {@code verify-writes: false}. Each run writes the epoch millis of the pregen
+ *       command and of its last line to {@code window.txt} in its server folder (for a flight recording).</li>
+ * </ul>
+ *
+ * <p>System properties, which the {@code bench} task passes on:
+ *
+ * <ul>
+ *   <li>{@code strata.bench.serverJvmArgs=<args separated by spaces>}: JVM options for every server (e.g.
+ *       {@code -XX:StartFlightRecording=...});</li>
+ *   <li>{@code strata.bench.pregenRate=<chunks per tick>}: {@code mspt} runs {@code debug pregen ... rate <n>}, so that
+ *       every run gets the same work per tick (without it, a faster storage finishes in fewer, fuller ticks).</li>
  * </ul>
  */
 public final class BenchDriver {
@@ -49,12 +62,22 @@ public final class BenchDriver {
         if (args.length >= 4 && args[0].equals("corpus")) {
             corpus(Path.of(args[1]).toAbsolutePath(), Integer.parseInt(args[2]),
                     Arrays.asList(args).subList(3, args.length));
-        } else if ((args.length == 5 || args.length == 6) && args[0].equals("mspt")) {
+        } else if (args.length >= 5 && args.length <= 7 && args[0].equals("mspt")) {
+            List<String> variants = switch (args.length) {
+                case 5 -> List.of("vanilla", "strata");
+                case 6 -> {
+                    if (!args[5].equals("aa")) {
+                        throw new IllegalArgumentException("expected aa or two variants, got " + args[5]);
+                    }
+                    yield List.of("vanilla-a", "vanilla-b");
+                }
+                default -> List.of(args[5], args[6]);
+            };
             mspt(args[1], Integer.parseInt(args[2]), Integer.parseInt(args[3]), Path.of(args[4]).toAbsolutePath(),
-                    args.length == 6 && args[5].equals("aa"));
+                    variants);
         } else {
             System.err.println("usage: corpus <out> <radius> <version>:<seed>...\n"
-                    + "       mspt <version> <pairs> <radius> <out> [aa]");
+                    + "       mspt <version> <pairs> <radius> <out> [aa | <variant> <variant>]");
             System.exit(2);
         }
         System.exit(0); // the console pumps are daemon threads, but be explicit
@@ -117,7 +140,12 @@ public final class BenchDriver {
 
     /** {@link Live#pregen}, but failing at once if the world does not exist. */
     private static Live.Pregen pregen(PaperServer server, String world, int radius) throws IOException {
-        server.command("strata debug pregen " + world + " " + radius);
+        return pregen(server, world, String.valueOf(radius));
+    }
+
+    /** {@code radiusAndOptions}: the radius, optionally followed by {@code rate <n>}. */
+    private static Live.Pregen pregen(PaperServer server, String world, String radiusAndOptions) throws IOException {
+        server.command("strata debug pregen " + world + " " + radiusAndOptions);
         MatchResult first = server.awaitLog(Pattern.compile(PREGEN_STARTED.pattern() + "|" + NO_WORLD.pattern()),
                 Duration.ofMinutes(1));
         if (first.group().startsWith("No world")) {
@@ -134,7 +162,8 @@ public final class BenchDriver {
     private static final String HEADER = "pair\tslot\tvariant\tstarted\tpregen_s\twall_s\tticks\tmspt_mean\tmspt_p50"
             + "\tmspt_p95\tmspt_p99\tmspt_max\tticks_over_50ms\tworld_bytes\n";
 
-    static void mspt(String version, int pairs, int radius, Path out, boolean aa) throws IOException {
+    static void mspt(String version, int pairs, int radius, Path out, List<String> variants) throws IOException {
+        variants.forEach(BenchDriver::strataYaml); // fail on an unknown variant before any server starts
         LiveScenariosTest.Paper paper = paper(version);
         Files.createDirectories(out);
         Path recorder = out.resolve("tick-recorder.jar");
@@ -152,7 +181,7 @@ public final class BenchDriver {
             Files.writeString(tsv, HEADER);
         }
         for (int pair = 0; pair < pairs; pair++) {
-            List<String> order = new ArrayList<>(aa ? List.of("vanilla-a", "vanilla-b") : List.of("vanilla", "strata"));
+            List<String> order = new ArrayList<>(variants);
             if (pair % 2 == 1) {
                 order = order.reversed();
             }
@@ -168,10 +197,31 @@ public final class BenchDriver {
         }
     }
 
+    /**
+     * The Strata {@code config.yml} of a variant (after the harness's {@code debug: true}); null for a variant without
+     * Strata.
+     */
+    static @Nullable String strataYaml(String variant) {
+        if (variant.startsWith("vanilla")) {
+            return null;
+        }
+        if (variant.equals("strata")) {
+            return "";
+        }
+        if (variant.equals("strata-noverify")) {
+            return "verify-writes: false\n";
+        }
+        if (variant.matches("strata-l\\d+")) {
+            return "zstd-level: " + variant.substring("strata-l".length()) + "\n";
+        }
+        throw new IllegalArgumentException("unknown variant " + variant);
+    }
+
     /** One run; the TSV columns after {@code pair} and {@code slot}. */
     private static String run(LiveScenariosTest.Paper paper, String variant, int radius, Path out, Path recorder)
             throws IOException {
-        boolean strata = variant.equals("strata");
+        String yaml = strataYaml(variant);
+        boolean strata = yaml != null;
         Path dir = Live.fresh(out.resolve("server-" + variant));
         String started = LocalDateTime.now().withNano(0).toString();
         long t0;
@@ -180,8 +230,10 @@ public final class BenchDriver {
         long worldBytes;
         try (PaperServer server = paper.prepare(dir)) {
             Files.copy(recorder, dir.resolve("plugins/tick-recorder.jar"), StandardCopyOption.REPLACE_EXISTING);
-            if (!strata) {
-                server.strataConfig(WITHOUT_STRATA);
+            server.strataConfig(strata ? yaml : WITHOUT_STRATA);
+            String extraJvmArgs = System.getProperty("strata.bench.serverJvmArgs", "").trim();
+            if (!extraJvmArgs.isEmpty()) {
+                server.jvmArgs(extraJvmArgs.split("\\s+"));
             }
             // Paper as shipped: without -DPaper.enable-sync-chunk-writes=true it ignores sync-chunk-writes, so
             // neither Paper nor Strata forces each write to disk (README, "sync-chunk-writes")
@@ -189,8 +241,10 @@ public final class BenchDriver {
             server.awaitStarted(START);
             PaperServer.sleep(5_000); // let the startup settle
             t0 = System.currentTimeMillis();
-            pregen = pregen(server, "world", radius);
+            String rate = System.getProperty("strata.bench.pregenRate", "").trim();
+            pregen = pregen(server, "world", radius + (rate.isEmpty() ? "" : " rate " + rate));
             t1 = System.currentTimeMillis();
+            Files.writeString(dir.resolve("window.txt"), t0 + "\t" + t1 + "\n");
             if (pregen.failed() > 0) {
                 throw new IllegalStateException(pregen.line());
             }
@@ -206,7 +260,8 @@ public final class BenchDriver {
             if (hasStrata != strata) {
                 throw new IllegalStateException(variant + " run, but .strata files present: " + hasStrata);
             }
-            worldBytes = Live.bytes(Live.anvilFiles(server.world())) + Live.bytes(Live.files(server.world(), ".strata"));
+            worldBytes = Live.bytes(Live.anvilFiles(server.world()))
+                    + Live.bytes(Live.files(server.world(), ".strata"));
         }
         double[] ticks = ticksBetween(dir.resolve("ticks.tsv"), t0, t1);
         double[] sorted = ticks.clone();

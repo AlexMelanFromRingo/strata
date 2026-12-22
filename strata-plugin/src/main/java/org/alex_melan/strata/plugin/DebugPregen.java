@@ -20,6 +20,11 @@ import org.jspecify.annotations.Nullable;
  * <p>With {@code rewrite}, every loaded chunk gets a key in its persistent data container: Paper then counts it as
  * changed and writes it back when it unloads it or saves the world, also when it was only read from disk.
  *
+ * <p>With {@code rate <n>}, at most {@code n} loads are started per tick (and still at most {@link #IN_FLIGHT}
+ * outstanding). Without it the run goes as fast as the server generates, so a faster storage finishes in fewer ticks
+ * and packs more chunks into each; a rate below what the server sustains gives every run the same work per tick, which
+ * is what comparing tick times needs (task 14, ruling R19).
+ *
  * <p>{@link #tick} runs on the main thread once per tick until it returns true. Paper completes the futures of
  * {@code World.getChunkAtAsync} on the main thread too (its documented contract), which is where {@code rewrite} may
  * touch the chunk; the counters are atomic all the same.
@@ -38,6 +43,7 @@ final class DebugPregen {
 
     private final String world;
     private final int radius;
+    private final int perTick;
     private final int side;
     private final long total;
     private final Loader loader;
@@ -54,16 +60,32 @@ final class DebugPregen {
     private long lastProgress;
 
     /**
+     * Without a rate: as many loads per tick as {@link #IN_FLIGHT} allows.
+     *
      * @param rewrite marks a loaded chunk as changed; null to only load
      * @param report receives progress lines
      */
     DebugPregen(String world, int radius, Loader loader, @Nullable Consumer<Chunk> rewrite, Consumer<String> report,
             LongSupplier nanoTime) {
+        this(world, radius, 0, loader, rewrite, report, nanoTime);
+    }
+
+    /**
+     * @param perTick loads started per tick at most; 0 for no limit
+     * @param rewrite marks a loaded chunk as changed; null to only load
+     * @param report receives progress lines
+     */
+    DebugPregen(String world, int radius, int perTick, Loader loader, @Nullable Consumer<Chunk> rewrite,
+            Consumer<String> report, LongSupplier nanoTime) {
         if (radius < 0 || radius > 1000) {
             throw new IllegalArgumentException("radius must be 0..1000: " + radius);
         }
+        if (perTick < 0) {
+            throw new IllegalArgumentException("perTick must not be negative: " + perTick);
+        }
         this.world = Objects.requireNonNull(world, "world");
         this.radius = radius;
+        this.perTick = perTick;
         this.side = 2 * radius + 1;
         this.total = (long) side * side;
         this.loader = Objects.requireNonNull(loader, "loader");
@@ -84,9 +106,14 @@ final class DebugPregen {
         return failed.get();
     }
 
-    /** Starts loads until {@link #IN_FLIGHT} are outstanding; true once every chunk has completed. */
+    /**
+     * Starts loads until {@link #IN_FLIGHT} are outstanding (and, with a rate, until this tick's share is started);
+     * true once every chunk has completed.
+     */
     boolean tick() {
-        while (inFlight.get() < IN_FLIGHT && next < total) {
+        int started = 0;
+        while (inFlight.get() < IN_FLIGHT && next < total && (perTick == 0 || started < perTick)) {
+            started++;
             int x = (int) (next % side) - radius;
             int z = (int) (next / side) - radius;
             next++;

@@ -64,6 +64,59 @@ class DebugPregenTest {
     }
 
     @Test
+    void aRateLimitsTheLoadsStartedPerTickAndStillLoadsEveryChunkOnce() {
+        Map<String, CompletableFuture<Chunk>> pending = new LinkedHashMap<>();
+        DebugPregen pregen = new DebugPregen("world", 4, 3, (x, z) -> {
+            CompletableFuture<Chunk> f = new CompletableFuture<>();
+            assertThat(pending.put(x + "," + z, f)).as("chunk %d,%d loaded twice", x, z).isNull();
+            return f;
+        }, null, line -> {}, System::nanoTime);
+
+        int ticks = 0;
+        boolean done = false;
+        while (!done) {
+            int before = pending.size();
+            done = pregen.tick();
+            ticks++;
+            assertThat(pending.size() - before).as("loads started in tick %d", ticks).isLessThanOrEqualTo(3);
+            pending.values().forEach(f -> f.complete(chunk())); // the server keeps up: every load completes at once
+        }
+        assertThat(pending).hasSize(9 * 9);
+        assertThat(pregen.failed()).isZero();
+        // 81 chunks at 3 per tick: 27 ticks that start loads, and one more that sees the last completions
+        assertThat(ticks).isEqualTo(28);
+    }
+
+    @Test
+    void theInFlightWindowStillBoundsARatedRun() {
+        List<CompletableFuture<Chunk>> pending = new ArrayList<>();
+        DebugPregen pregen = new DebugPregen("world", 20, 1000, (x, z) -> {
+            CompletableFuture<Chunk> f = new CompletableFuture<>();
+            pending.add(f);
+            return f;
+        }, null, line -> {}, System::nanoTime);
+
+        assertThat(pregen.tick()).isFalse();
+        assertThat(pending).hasSize(DebugPregen.IN_FLIGHT);
+    }
+
+    @Test
+    void pregenOptionsAreRewriteAndARateInAnyOrder() {
+        assertThat(StrataCommand.PregenOptions.parse(List.of())).isEqualTo(new StrataCommand.PregenOptions(false, 0));
+        assertThat(StrataCommand.PregenOptions.parse(List.of("rewrite")))
+                .isEqualTo(new StrataCommand.PregenOptions(true, 0));
+        assertThat(StrataCommand.PregenOptions.parse(List.of("rate", "4")))
+                .isEqualTo(new StrataCommand.PregenOptions(false, 4));
+        assertThat(StrataCommand.PregenOptions.parse(List.of("RATE", "2", "Rewrite")))
+                .isEqualTo(new StrataCommand.PregenOptions(true, 2));
+        for (List<String> bad : List.of(List.of("rate"), List.of("rate", "0"), List.of("rate", "1001"),
+                List.of("rate", "x"), List.of("rewrite", "rewrite"), List.of("rate", "2", "rate", "3"),
+                List.of("fast"))) {
+            assertThat(StrataCommand.PregenOptions.parse(bad)).as(bad.toString()).isNull();
+        }
+    }
+
+    @Test
     void aLoaderThatThrowsCountsAsAFailedChunk() {
         DebugPregen pregen = new DebugPregen("w", 0, (x, z) -> {
             throw new IllegalStateException("no");
