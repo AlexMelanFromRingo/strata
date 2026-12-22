@@ -336,20 +336,27 @@ public final class WorldGuard {
     }
 
     /**
+     * A folder that was searched, and as what. {@code overworld/region} may be a link to {@code overworld/nvme}: that
+     * folder was not looked at as a storage folder under its own name, and it must be, whichever name comes first.
+     * Likewise a folder that may be closed when a link in a storage folder leads to it may not be where a dimension is.
+     */
+    private record Visit(Path realPath, boolean storage, boolean inStorageFolder) {}
+
+    /**
      * Whether a {@code *.strata} file lies directly in a storage folder at or below {@code folder}, which is
      * {@code dimensions} or a folder below it (R34). Folders inside a storage folder are searched, too: a dimension may
      * be named {@code ns:poi} or {@code ns:region/x} (R37). A folder that vanishes during the scan holds nothing; links
-     * are followed, and {@code seen} (real paths) ends the ones that lead back.
+     * are followed, and {@code seen} ends the ones that lead back.
      *
      * @throws IOException if a folder cannot be read: it may hide Strata data. The exception is a folder in a storage
      *     folder that is not named like one itself, such as the {@code lost+found} of a disk mounted there
      */
-    private static boolean dimensionsHoldStrataFiles(Path folder, boolean inStorageFolder, Set<Path> seen,
+    private static boolean dimensionsHoldStrataFiles(Path folder, boolean inStorageFolder, Set<Visit> seen,
             Consumer<Path> beforeVisit) throws IOException {
         boolean storage = isStorageFolderName(String.valueOf(folder.getFileName()));
         List<Path> subfolders = new ArrayList<>();
         try {
-            if (!seen.add(folder.toRealPath())) {
+            if (!seen.add(new Visit(folder.toRealPath(), storage, storage || inStorageFolder))) {
                 return false;
             }
             try (DirectoryStream<Path> children = Files.newDirectoryStream(folder)) {
@@ -439,9 +446,11 @@ public final class WorldGuard {
 
     /**
      * The most memory a {@code level.dat} may need. Real ones need less than a megabyte; without a limit, a few forged
-     * kilobytes of gzip would exhaust the memory of the server that is about to start.
+     * kilobytes of gzip would exhaust the memory of the server that is about to start. Whatever a server reads must
+     * pass: Minecraft's own limit for this file is 100 MiB, and {@link NbtIo} counts up to two and a half times as much
+     * for the same data (32 bytes for a byte tag in a list, where Minecraft counts 13).
      */
-    private static final long MAX_LEVEL_DAT_BYTES = 64L * 1024 * 1024;
+    private static final long MAX_LEVEL_DAT_BYTES = 256L * 1024 * 1024;
 
     private static CompoundTag readLevelFile(Path file) throws IOException {
         return NbtIo.readGzip(file, MAX_LEVEL_DAT_BYTES);

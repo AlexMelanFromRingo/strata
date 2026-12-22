@@ -283,6 +283,94 @@ class ForcedAppendsTest {
         }
     }
 
+    /**
+     * The flag speaks of what was appended since the checkpoint that the header points to: a checkpoint whose header
+     * cannot be written leaves the old one in force, and with it what is known of the records after that.
+     */
+    @Test
+    void aCheckpointWhoseHeaderFailsSaysNothingAboutTheRecordsBeforeIt(@TempDir Path dir) throws IOException {
+        for (boolean wholeRecord : new boolean[] {true, false}) {
+            for (boolean failWrite : new boolean[] {true, false}) {
+                String as = (wholeRecord ? "a lost record" : "a lost body") + ", the header's "
+                        + (failWrite ? "write" : "force") + " fails";
+                Path sub = Files.createDirectories(dir.resolve(wholeRecord + "-" + failWrite));
+                Path file = sub.resolve("r.0.0.strata");
+                try (RegionContainer region = RegionContainer.open(file, 0, 0, SYNC)) {
+                    for (int i = 1; i <= 4; i++) {
+                        region.write(i, 0, randomChunk(i, 100), 1);
+                    }
+                }
+                // A session without sync and a power loss that leaves a hole in the first of its records.
+                Path crashed = sub.resolve("crashed.strata");
+                long hole;
+                try (RegionContainer region = RegionContainer.open(file, 0, 0, NO_SYNC)) {
+                    region.write(1, 0, randomChunk(11, 100), 2);
+                    hole = region.entry(1, 0).orElseThrow().offset();
+                    region.write(2, 0, randomChunk(12, 100), 2);
+                    region.write(3, 0, randomChunk(13, 100), 2);
+                    Files.copy(file, crashed);
+                }
+                byte[] bytes = Files.readAllBytes(crashed);
+                Arrays.fill(bytes, (int) hole + (wholeRecord ? 0 : RECORD_HEADER), (int) hole + RECORD_HEADER + 100,
+                        (byte) 0);
+                Files.write(crashed, bytes);
+
+                // The session after it forces its appends; its first checkpoint fails half-way.
+                Path killed = sub.resolve("killed.strata");
+                FaultyFileSystem fs = new FaultyFileSystem();
+                try (RegionContainer region = RegionContainer.open(crashed, 0, 0, SYNC, fs)) {
+                    assertThat(region.skippedDamage()).as(as).hasSize(1);
+                    if (failWrite) {
+                        fs.failNextWriteAt(0);
+                    } else {
+                        fs.failForceAfter(1);
+                    }
+                    assertThatThrownBy(region::flush).as(as).isInstanceOf(IOException.class);
+                    region.write(5, 0, randomChunk(5, 100), 3);
+                    assertThat(flag(crashed)).as(as).isFalse();
+                    Files.copy(crashed, killed);
+                }
+                try (RegionContainer region = RegionContainer.open(killed, 0, 0, SYNC)) {
+                    assertThat(region.read(1, 0)).as(as + ": the version before the lost one")
+                            .isEqualTo(randomChunk(1, 100));
+                    assertThat(region.read(2, 0)).as(as).isEqualTo(randomChunk(12, 100));
+                    assertThat(region.read(5, 0)).as(as).isEqualTo(randomChunk(5, 100));
+                }
+            }
+        }
+    }
+
+    /**
+     * After a failed fsync the system may drop what it could not write and report success from the next one on: a
+     * session in which that happened cannot say any more that its appends were forced.
+     */
+    @Test
+    void aFailedForceEndsTheClaimUntilTheNextSession(@TempDir Path dir) throws IOException {
+        Path file = dir.resolve(RegionContainer.fileName(0, 0));
+        FaultyFileSystem fs = new FaultyFileSystem();
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, SYNC, fs)) {
+            region.write(1, 0, randomChunk(1, 100), 1);
+            assertThat(flag(file)).isTrue();
+            fs.failForceAfter(0);
+            assertThatThrownBy(() -> region.write(2, 0, randomChunk(2, 100), 1)).isInstanceOf(IOException.class);
+
+            fs.clearEvents();
+            region.write(2, 0, randomChunk(2, 100), 1);
+            assertThat(fs.events()).as("the header goes first").startsWith("write 0 " + HEADER, "force");
+            assertThat(flag(file)).isFalse();
+            region.flush();
+            assertThat(flag(file)).as("a new checkpoint does not bring it back").isFalse();
+            region.write(1, 0, randomChunk(3, 100), 2);
+            region.compact(i -> false);
+            assertThat(flag(file)).as("nor does a compaction").isFalse();
+        }
+        try (RegionContainer region = RegionContainer.open(file, 0, 0, SYNC)) {
+            region.write(3, 0, randomChunk(4, 100), 3);
+            region.flush();
+            assertThat(flag(file)).isTrue();
+        }
+    }
+
     @Test
     void aCompactedCopyCarriesTheFlagOfItsSession(@TempDir Path dir) throws IOException {
         for (ContainerOptions options : List.of(SYNC, NO_SYNC)) {

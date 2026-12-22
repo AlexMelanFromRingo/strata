@@ -83,6 +83,9 @@ import picocli.CommandLine.ParameterException;
  * <p>With {@code --dense}, the {@code .strata} file of each region is recompressed when the region is done, whether it
  * was converted by this run or an earlier one ({@link Densifier}).
  *
+ * <p>An {@code .mca} whose header proved to be damaged (ruling R24) is always copied there, with its {@code .mcc}
+ * files, before it is deleted: where its chunks are was partly guessed.
+ *
  * <h2>The world guard</h2>
  *
  * <p>Before the first region, the world is armed ({@link org.alex_melan.strata.format.guard.WorldGuard}, spec 6.6): a
@@ -273,13 +276,15 @@ final class ConvertCommand extends WorldCommand {
                     sync.force(strata);
                     folderSync.force(region.storage().dir());
                 }
-                deleteOriginals(ctx, mca, before, new MergedRegion.MccFiles(List.of(), true), true);
+                deleteOriginals(ctx, mca, before, new MergedRegion.MccFiles(List.of(), true), true, null);
             }
             return;
         }
 
         boolean emptyMca = false;
         boolean rewritten = false;
+        String dropped = null;
+        String headerDamage;
         boolean quarantined = false;
         int count = 0;
         MergedRegion.MccFiles mccFiles;
@@ -287,6 +292,7 @@ final class ConvertCommand extends WorldCommand {
             // An .mcc that the header does not list and no record or tombstone covers may be the only copy of a chunk
             // whose header entry was damaged: it stops the region. Every other .mcc is in use or dead data.
             mccFiles = view.mccFiles();
+            headerDamage = view.mcaHeaderDamage();
             if (view.mcaIndexes().length == 0) {
                 McaSafety.requireNoDataBehindEmptyHeader(ctx, mca, mccFiles);
                 emptyMca = true;
@@ -326,6 +332,7 @@ final class ConvertCommand extends WorldCommand {
                         throw new RegionFailure(problems);
                     }
                     rewritten = true;
+                    dropped = view.strataDropped();
                 }
             }
         } catch (Throwable t) {
@@ -338,6 +345,9 @@ final class ConvertCommand extends WorldCommand {
                 if (!Objects.equals(Disk.stamp(target), strataBefore)) {
                     throw new RegionFailure(ctx.label(target) + ": changed while the region was being converted (is a"
                             + " server running on this world?); nothing was replaced");
+                }
+                if (strata != null && dropped != null) {
+                    Objects.requireNonNull(quarantine).keepStrata(strata, dropped);
                 }
                 Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
                 folderSync.force(region.storage().dir());
@@ -355,7 +365,7 @@ final class ConvertCommand extends WorldCommand {
             completed++;
         }
         if (!keepOriginal) {
-            deleteOriginals(ctx, mca, before, mccFiles, quarantined);
+            deleteOriginals(ctx, mca, before, mccFiles, quarantined, headerDamage);
         }
     }
 
@@ -480,12 +490,17 @@ final class ConvertCommand extends WorldCommand {
      * {@code .mcc} files are those of the classification made before anything was changed; none of them may be the
      * only copy of a chunk. One whose stub cannot be read ({@link MergedRegion.MccKind#UNDETERMINED}) stops the
      * deletion, unless the region's files were copied to the quarantine ({@code quarantined}, R28; follow-up N3): then
-     * it goes with the others. Failures are reported here, not thrown: the region itself was converted.
+     * it goes with the others. If the header of the {@code .mca} is damaged ({@code headerDamage} says how), and its
+     * files were not copied yet, they are now: where its chunks are was partly guessed (R24). Failures are reported
+     * here, not thrown: the region itself was converted.
      */
     private void deleteOriginals(WorldContext ctx, Path mca, FileStates before, MergedRegion.MccFiles mccFiles,
-            boolean quarantined) {
+            boolean quarantined, @Nullable String headerDamage) {
         boolean deleted = false;
         try {
+            if (headerDamage != null && !quarantined) {
+                Objects.requireNonNull(quarantine).keepDamagedHeader(mca, before.externals(), headerDamage);
+            }
             before.requireUnchanged();
             if (!mccFiles.determined() && !quarantined) {
                 throw new IOException("which .mcc files belong to " + mca.getFileName() + " could not be told ("
@@ -535,8 +550,8 @@ final class ConvertCommand extends WorldCommand {
         }
         McaQuarantine kept = quarantine;
         if (kept != null && kept.files() > 0) {
-            parts.add("Copies of " + Text.count(kept.files()) + " files with data that could not be read were kept"
-                    + " in " + kept.label() + " (--quarantine-unreadable)");
+            parts.add("Copies of " + Text.count(kept.files()) + " damaged files, or of files with data that could"
+                    + " not be read, were kept in " + kept.label());
         }
         if (parts.isEmpty()) {
             parts.add("Nothing to convert");

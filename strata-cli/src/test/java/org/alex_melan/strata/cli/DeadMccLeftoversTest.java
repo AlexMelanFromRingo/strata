@@ -610,7 +610,7 @@ class DeadMccLeftoversTest {
             channel.read(one, position);
             channel.write(ByteBuffer.wrap(new byte[] {(byte) (one.get(0) ^ 1)}), position);
         }
-        ConvertExportTest.dropCheckpoint(strata, 0, 0); // the scan on open then finds the damaged record in the middle
+        ConvertExportTest.damageCheckpoint(strata); // the scan on open then finds the damaged record in the middle
 
         assertThat(run("export", w.toString())).isEqualTo(1);
 

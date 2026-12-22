@@ -192,16 +192,156 @@ class AnvilOverlapTest {
                 .chunk(2, 0, 3, first, 1) // 5
                 .chunk(2, 0, 3, listed, 1) // 6
                 .chunk(2, 0, 3, last, 1) // 7
-                .headerEntry(0, 0, 4, 1, 1).headerEntry(1, 0, 4, 1, 1); // (1, 0) leads there, too: a damaged header
+                .headerEntry(0, 0, 5, 1, 1).headerEntry(1, 0, 5, 1, 1); // both lead to (2, 0): a damaged header
         builder.headerEntry(2, 0, 6, 1, 1).writeTo(mca);
         try (AnvilRegionReader r = AnvilRegionReader.open(mca)) {
             assertThat(r.readRaw(0, 0)).isEqualTo(newest);
-            assertThat(r.readRaw(2, 0)).as("between equals the header decides").isEqualTo(listed);
+            assertThat(r.readRaw(2, 0)).as("the header leads to data of this chunk").isEqualTo(listed);
         }
 
-        builder.headerEntry(2, 0, 4, 1, 1).writeTo(mca);
+        builder.headerEntry(2, 0, 4, 1, 1).writeTo(mca); // (0, 0)
         try (AnvilRegionReader r = AnvilRegionReader.open(mca)) {
             assertThat(r.readRaw(2, 0)).as("else the last one, as in Paper").isEqualTo(last);
+        }
+    }
+
+    /** Freed sectors keep old data, and a world whose level.dat was replaced counts its game time from 0 again. */
+    @Test
+    void aPlaceThatHoldsDataOfItsChunkCountsWhateverAnotherCopyClaims(@TempDir Path dir) throws IOException {
+        Path mca = Files.createDirectories(dir.resolve("region")).resolve("r.1.-1.mca");
+        byte[] current = chunkAt(2, 0, 50);
+        new McaBuilder().chunk(1, 0, 3, chunkAt(1, 0), 1)
+                .chunk(2, 0, 3, chunkAt(2, 0, 100), 1).chunk(2, 0, 3, current, 2)
+                .headerEntry(0, 0, 2, 1, 1).writeTo(mca); // (0, 0) leads to (1, 0)
+
+        try (AnvilRegionReader r = AnvilRegionReader.open(mca)) {
+            assertThat(r.readRaw(2, 0)).isEqualTo(current);
+            assertThat(r.headerWarning().orElseThrow()).doesNotContain("(2, 0)");
+        }
+    }
+
+    /**
+     * One damaged entry of the header does not turn damage in the data of another chunk into a rollback: with an intact
+     * header that chunk is an error, and so it is here. The older copy is only mentioned.
+     */
+    @Test
+    void aDamagedChunkIsNotReplacedByAnOlderCopy(@TempDir Path dir) throws IOException {
+        for (String folder : List.of("region", "entities")) {
+            Path parent = Files.createDirectories(dir.resolve(folder));
+            Path mca = parent.resolve("r.1.-1.mca");
+            Path mcc = parent.resolve("c.34.-32.mcc");
+            boolean terrain = folder.equals("region");
+            byte[] old = terrain ? chunkAt(2, 0, 100) : entitiesAt(2, 0, 1);
+            byte[] current = McaBuilder.zlib(terrain ? chunkAt(2, 0, 200) : entitiesAt(2, 0, 2));
+            byte[] damaged = current.clone();
+            damaged[damaged.length / 2] ^= 1;
+            for (String kind : List.of("damaged", "cut off", "unknown compression", "custom compression", "no .mcc",
+                    "damaged .mcc")) {
+                Files.deleteIfExists(mcc);
+                McaBuilder builder = new McaBuilder()
+                        .chunk(1, 0, 3, terrain ? chunkAt(1, 0) : entitiesAt(1, 0), 1) // sector 2
+                        .chunk(2, 0, 3, old, 1); // 3
+                switch (kind) {
+                    case "damaged" -> builder.chunk(2, 0, 2, damaged, 2);
+                    case "cut off" -> builder.rawSectors(2, 0, new byte[] {0, 0, 0, 0, 2}, 2);
+                    case "unknown compression" -> builder.chunk(2, 0, 77, current, 2);
+                    case "custom compression" -> builder.chunk(2, 0, 127, current, 2);
+                    default -> {
+                        builder.chunk(2, 0, 2 | 128, new byte[0], 2);
+                        if (kind.equals("damaged .mcc")) {
+                            Files.write(mcc, damaged);
+                        }
+                    }
+                }
+                // (0, 0) leads nowhere yet, then to (1, 0), then to the damaged chunk: nobody else owns those sectors
+                for (int leadsTo : new int[] {0, 2, 4}) {
+                    boolean header = leadsTo > 0;
+                    builder.headerEntry(0, 0, leadsTo, header ? 1 : 0, 1).writeTo(mca);
+                    String as = folder + ", " + kind + ", (0, 0) leads to sector " + leadsTo;
+                    try (AnvilRegionReader r = AnvilRegionReader.open(mca)) {
+                        assertThat(r.headerWarning().isPresent()).as(as).isEqualTo(header);
+                        assertThat(r.has(2, 0)).as(as).isTrue();
+                        assertThatThrownBy(() -> r.readRaw(2, 0)).as(as).isInstanceOf(StrataFormatException.class)
+                                .hasMessageContaining("(2, 0)")
+                                .hasMessageContaining(header ? "another copy of this chunk" : "")
+                                .hasMessageContaining(header ? "sector 3" : "");
+                        if (header) {
+                            assertThatThrownBy(() -> r.storage(2, 0)).as(as).isInstanceOf(StrataFormatException.class);
+                            assertThat(r.headerWarning().orElseThrow()).contains("cannot be read").contains("(2, 0)");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * RegionFile.clear() empties the entry, writes the time next to it and leaves the data in the freed sectors. That
+     * looks like a lost entry whose time survived: terrain is taken for lost, entities for deleted.
+     */
+    @Test
+    void aSlotWithoutAnEntryMayHaveBeenDeleted(@TempDir Path dir) throws IOException {
+        for (String folder : List.of("region", "entities")) {
+            boolean terrain = folder.equals("region");
+            for (int time : new int[] {0, 2000}) {
+                Path mca = Files.createDirectories(dir.resolve(folder)).resolve("r.1.-1.mca");
+                byte[] left = terrain ? chunkAt(2, 0) : entitiesAt(2, 0);
+                new McaBuilder()
+                        .chunk(1, 0, 3, terrain ? chunkAt(1, 0) : entitiesAt(1, 0), 1)
+                        .chunk(2, 0, 3, left, 1)
+                        .headerEntry(0, 0, 2, 1, 1) // (0, 0) leads to (1, 0)
+                        .headerEntry(2, 0, 0, 0, time).writeTo(mca);
+                boolean present = terrain || time == 0;
+                String as = folder + ", time " + time;
+
+                try (AnvilRegionReader r = AnvilRegionReader.open(mca)) {
+                    assertThat(r.has(2, 0)).as(as).isEqualTo(present);
+                    assertThat(r.readRaw(2, 0)).as(as).isEqualTo(present ? left : null);
+                    assertThat(r.headerWarning().orElseThrow()).as(as)
+                            .contains(present ? "not listed in the header: 1 chunk(s), (2, 0)" : "Taken for deleted")
+                            .contains("(2, 0)");
+                }
+            }
+        }
+    }
+
+    /**
+     * A server loads entity data that names another chunk where the header has it, and only logs that: so does the
+     * reader, unless the file says better.
+     */
+    @Test
+    void entitiesThatNameAnotherChunkAreUsedIfNothingSpeaksAgainstIt(@TempDir Path dir) throws IOException {
+        Path mca = Files.createDirectories(dir.resolve("entities")).resolve("r.1.-1.mca");
+        byte[] elsewhere = entitiesAt(5, 5, 1);
+        new McaBuilder().chunk(0, 0, 3, elsewhere, 1).chunk(1, 0, 3, entitiesAt(1, 0), 1).writeTo(mca);
+        try (AnvilRegionReader r = AnvilRegionReader.open(mca)) {
+            assertThat(r.readRaw(0, 0)).isEqualTo(elsewhere);
+            assertThat(r.readRaw(1, 0)).isEqualTo(entitiesAt(1, 0));
+            assertThat(r.storage(0, 0)).isNotNull();
+            assertThat(r.has(5, 5)).as("not a second time").isFalse();
+            assertThat(r.headerWarning().orElseThrow()).contains("names another chunk").contains("(0, 0)");
+        }
+
+        // Entities of the chunk itself are in the file.
+        new McaBuilder().chunk(0, 0, 3, entitiesAt(0, 0), 1).chunk(0, 0, 3, elsewhere, 1).writeTo(mca);
+        try (AnvilRegionReader r = AnvilRegionReader.open(mca)) {
+            assertThat(r.readRaw(0, 0)).isEqualTo(entitiesAt(0, 0));
+            assertThat(r.readRaw(5, 5)).as("its entry was lost").isEqualTo(elsewhere);
+        }
+
+        // Another slot claims the place.
+        new McaBuilder().chunk(5, 5, 3, elsewhere, 1).headerEntry(0, 0, 2, 1, 1).writeTo(mca);
+        try (AnvilRegionReader r = AnvilRegionReader.open(mca)) {
+            assertThatThrownBy(() -> r.readRaw(0, 0)).isInstanceOf(StrataFormatException.class);
+            assertThat(r.readRaw(5, 5)).isEqualTo(elsewhere);
+        }
+
+        // Terrain at the wrong place is an error: a server does not load it either.
+        Path terrain = Files.createDirectories(dir.resolve("region")).resolve("r.1.-1.mca");
+        new McaBuilder().chunk(0, 0, 3, chunkAt(5, 5), 1).writeTo(terrain);
+        try (AnvilRegionReader r = AnvilRegionReader.open(terrain)) {
+            assertThatThrownBy(() -> r.readRaw(0, 0)).isInstanceOf(StrataFormatException.class);
+            assertThat(r.readRaw(5, 5)).isEqualTo(chunkAt(5, 5));
         }
     }
 
@@ -375,12 +515,19 @@ class AnvilOverlapTest {
                                 have = r.readRaw(slot % 32, slot / 32);
                             } catch (StrataFormatException e) {
                                 assertThat(listed).as(what).contains(slot);
-                                assertThat(want == null || r.headerWarning().isEmpty()).as(what + ": " + e).isTrue();
+                                assertThat(want == null || r.headerWarning().isEmpty()
+                                        || e.getMessage().contains("another copy")).as(what + ": " + e).isTrue();
                                 continue;
                             }
+                            String warning = r.headerWarning().orElse("");
+                            String name = AnvilRegionReader.slotName(slot);
                             if (have == null) {
                                 assertThat(listed).as(what).doesNotContain(slot);
-                                assertThat(want == null || r.headerWarning().isEmpty()).as(what).isTrue();
+                                assertThat(want == null || warning.isEmpty()
+                                        || warning.matches(".*(Taken for deleted|names another chunk).*")).as(what)
+                                        .isTrue();
+                            } else if (want == null && folder.equals("entities")) {
+                                assertThat(warning).as(what).contains("names another chunk").contains(name);
                             } else {
                                 assertThat(have).as(what).isEqualTo(want);
                             }

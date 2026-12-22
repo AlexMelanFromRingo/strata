@@ -798,9 +798,9 @@ class ConvertExportTest {
         assertThat(run("convert", w.toString())).as(err).isZero();
         Path strata = file(w, POI, 0, 0, "strata");
         // A damaged record in front of intact ones is opened as a corrupted entry (not merely failing on read):
-        // drop the checkpoint so that open() scans the file record by record.
+        // without a usable checkpoint open() scans the file record by record.
         flipBodyByte(strata, 0, 0);
-        dropCheckpoint(strata, 0, 0);
+        damageCheckpoint(strata);
         try (RegionContainer c = RegionContainer.open(strata, 0, 0, ContainerOptions.DEFAULT)) {
             assertThat(c.presentIndexes().mapToObj(i -> c.entry(i & 31, i >> 5).orElseThrow()).anyMatch(
                             ChunkEntry::corrupted))
@@ -1288,24 +1288,13 @@ class ConvertExportTest {
     }
 
     /**
-     * Cuts the file off right after its last chunk record, i.e. removes the trailing checkpoint that the file header
-     * still points to: open() then scans the records one by one instead of reading the chunk table.
+     * Damages the checkpoint at the end of a file that was closed: open() then scans the records one by one instead of
+     * reading the chunk table.
      */
-    static void dropCheckpoint(Path strata, int rx, int rz) throws IOException {
-        long end;
-        try (RegionContainer container = RegionContainer.open(strata, rx, rz, ContainerOptions.DEFAULT)) {
-            end = container.presentIndexes()
-                    .mapToLong(i -> {
-                        ChunkEntry e = container.entry(i & 31, i >> 5).orElseThrow();
-                        return e.offset() + 32 + e.bodyLength();
-                    })
-                    .max()
-                    .orElseThrow();
-        }
-        assertThat(end).isLessThan(Files.size(strata));
-        try (FileChannel channel = FileChannel.open(strata, WRITE)) {
-            channel.truncate(end);
-        }
+    static void damageCheckpoint(Path strata) throws IOException {
+        byte[] bytes = Files.readAllBytes(strata);
+        bytes[bytes.length - 1] ^= 1;
+        Files.write(strata, bytes);
     }
 
     /** Zeroes the first {@code bytes} of the file: the header of a region file, with its sectors left in place. */

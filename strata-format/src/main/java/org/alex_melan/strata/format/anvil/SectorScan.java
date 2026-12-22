@@ -17,19 +17,32 @@ import org.alex_melan.strata.format.StrataFormatException;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Where the chunks of a region file are when its header cannot be trusted (ruling R24): every sector is tried as the
+ * Where the chunks of a region file are when its header proved to be damaged (ruling R24): every sector is tried as the
  * start of a chunk, and every {@code .mcc} file of the region, and what decodes belongs to the slot whose position the
- * data names. This is what Paper does with a damaged header of chunk data, except that nothing is written: neither the
- * file nor its header changes.
+ * data names. Paper does the same with chunk data; here nothing is written: neither the file nor its header changes.
  *
- * <p>A file may hold several versions of one chunk, because sectors that were freed keep their old data. The one with
- * the greatest {@code LastUpdate} counts; between equals the one the header points to, then one inside the file, then
- * the last one. Entity data does not say when it was saved: there the header's one counts, and if it points to none of
- * several different versions, the chunk is an error, because nothing tells the newest.
+ * <p>Sectors that were freed keep their old data, so a file may hold several versions of one chunk, and older ones of
+ * chunks that were deleted since. What an intact entry of the header says therefore counts more than what is found:
  *
- * <p>A slot that the header lists stays present whatever happens: if no data of its chunk is found, it is {@link
- * #lost}, never absent. Data that names no position, or one outside the region (a file that was renamed), stays where
- * the header has it, unless other slots claim the same sectors.
+ * <ul>
+ *   <li><b>A listed slot whose place holds data that names it</b> keeps it, even if another copy claims to be newer.
+ *   <li><b>A listed slot whose place is proven wrong</b> (the data names another chunk of the region, or the sectors
+ *       belong to another slot whose data names that one) takes the version that was found: the one with the greatest
+ *       {@code LastUpdate}; between equals one inside the file, then the last one. Entity data does not say when it was
+ *       saved: several different versions are an error, because nothing tells the newest. If nothing is found, the slot
+ *       is {@link #lost}, never absent. One exception: entity data that names another chunk, in sectors that no other
+ *       slot claims, is used if the file holds nothing else for the slot; that is what a server does.
+ *   <li><b>Any other listed slot that cannot be read</b> (the data does not decode, its {@code .mcc} file is missing or
+ *       damaged, the compression is unknown, or several slots claim data that names none of them) is an error, as with
+ *       an intact header: the header may well be right about the place, and any other copy older. That one was found is
+ *       part of the message.
+ *   <li>Data that names no position, or one outside the region (a file that was renamed), says nothing against the
+ *       header.
+ *   <li><b>A slot that is not listed</b>, but for which data is found, may have lost its entry, or the chunk was
+ *       deleted: a server then empties the entry, writes the time next to it and leaves the data. Terrain is present in
+ *       both cases: a chunk that comes back is better than one that is lost. Entities are present only if the header
+ *       has no time for the slot, so that it never had an entry; else the {@link #warning} names it.
+ * </ul>
  */
 final class SectorScan {
 
@@ -42,7 +55,7 @@ final class SectorScan {
     }
 
     /** One version of a chunk; {@code raw} only for entity data, which has to be compared. */
-    private record Version(Place place, long lastUpdate, boolean fromHeader, byte @Nullable [] raw) {}
+    private record Version(Place place, long lastUpdate, byte @Nullable [] raw) {}
 
     private static final int SLOTS = AnvilFormat.SIDE * AnvilFormat.SIDE;
     private static final int NAMED = 20;
@@ -55,10 +68,20 @@ final class SectorScan {
     private final AnvilRegionReader reader;
     private final StorageType type;
     private final RegionCoords region;
-    private final Version[] versions = new Version[SLOTS];
+    /** Where the header leads to data that names the slot. */
+    private final @Nullable Place[] own = new Place[SLOTS];
+    /** The best version of each slot that was found anywhere else. */
+    private final @Nullable Version[] versions = new Version[SLOTS];
     private final @Nullable Place[] places = new Place[SLOTS];
     private final @Nullable String[] lost = new String[SLOTS];
+    /** Entity data was found in several versions. */
     private final boolean[] ambiguous = new boolean[SLOTS];
+    /** For the warning: what became of the slots that the header does not simply lead to. */
+    private final List<Integer> moved = new ArrayList<>();
+    private final List<Integer> foreign = new ArrayList<>();
+    private final List<Integer> unlisted = new ArrayList<>();
+    private final List<Integer> deleted = new ArrayList<>();
+    private final List<Integer> missing = new ArrayList<>();
     private String warning = "";
 
     private SectorScan(AnvilRegionReader reader, StorageType type, RegionCoords region) {
@@ -128,7 +151,7 @@ final class SectorScan {
             }
             int slot = slotOf(decoded.identity());
             if (slot >= 0) {
-                offer(slot, version(place, decoded, reader.headerSector(slot) == sector));
+                offer(slot, place, decoded, reader.headerSector(slot) == sector);
             }
             sector += place.sectors() - 1;
         }
@@ -165,7 +188,7 @@ final class SectorScan {
                     continue;
                 }
                 if (slotOf(decoded.identity()) == slot) {
-                    offer(slot, version(new Place(0, 1, version, true), decoded, known != null));
+                    offer(slot, new Place(0, 1, version, true), decoded, known != null);
                 }
                 break;
             }
@@ -184,12 +207,6 @@ final class SectorScan {
         }
     }
 
-    private Version version(Place place, Decoded decoded, boolean fromHeader) {
-        ChunkIdentity identity = Objects.requireNonNull(decoded.identity());
-        return new Version(place, identity.lastUpdate(), fromHeader,
-                type == StorageType.ENTITIES ? decoded.raw() : null);
-    }
-
     /** The slot of the chunk that the data names; -1 if it names none, or one of another region. */
     private int slotOf(@Nullable ChunkIdentity identity) {
         if (identity == null || !RegionFileNames.regionOfChunk(identity.x(), identity.z()).equals(region)) {
@@ -199,59 +216,107 @@ final class SectorScan {
                 Math.floorMod(identity.z(), AnvilFormat.SIDE));
     }
 
-    private void offer(int slot, Version version) {
+    private void offer(int slot, Place place, Decoded decoded, boolean fromHeader) {
+        if (fromHeader) {
+            own[slot] = place;
+            return;
+        }
+        Version version = new Version(place, Objects.requireNonNull(decoded.identity()).lastUpdate(),
+                type == StorageType.ENTITIES ? decoded.raw() : null);
         Version best = versions[slot];
         if (best == null) {
             versions[slot] = version;
         } else if (type == StorageType.ENTITIES) {
-            if (version.fromHeader()) {
-                versions[slot] = version;
-                ambiguous[slot] = false;
-            } else if (!best.fromHeader() && !Arrays.equals(best.raw(), version.raw())) {
-                ambiguous[slot] = true;
-            }
+            ambiguous[slot] |= !Arrays.equals(best.raw(), version.raw());
         } else if (version.lastUpdate() > best.lastUpdate()
-                || version.lastUpdate() == best.lastUpdate()
-                        && (version.fromHeader() || !best.fromHeader() && !version.place().external())) {
+                || version.lastUpdate() == best.lastUpdate() && !version.place().external()) {
             versions[slot] = version;
         }
     }
 
     private void decide(FileChannel channel, String why) throws IOException {
-        List<Integer> moved = new ArrayList<>();
-        List<Integer> unlisted = new ArrayList<>();
-        List<Integer> missing = new ArrayList<>();
         for (int slot = 0; slot < SLOTS; slot++) {
-            boolean listed = reader.listed(slot);
-            Version version = versions[slot];
-            versions[slot] = null;
-            if (ambiguous[slot]) {
-                lost[slot] = "the header leads to none of the several versions of the entities in chunk "
-                        + AnvilRegionReader.slotName(slot) + " that " + reader.file() + " holds, and nothing tells"
-                        + " which one is the newest";
-                missing.add(slot);
-            } else if (version != null) {
-                places[slot] = version.place();
-                if (!listed) {
-                    unlisted.add(slot);
-                } else if (!version.fromHeader()) {
-                    moved.add(slot);
-                }
-            } else if (listed) {
-                try {
-                    places[slot] = reader.placeByHeader(channel, slot);
-                } catch (StrataFormatException e) {
-                    lost[slot] = e.getMessage() + "; the header of the region file is damaged, and no data of this"
-                            + " chunk was found in the whole file";
-                    missing.add(slot);
-                }
+            if (reader.listed(slot)) {
+                decideListed(channel, slot);
+            }
+        }
+        for (int slot = 0; slot < SLOTS; slot++) {
+            if (!reader.listed(slot) && versions[slot] != null) {
+                decideUnlisted(slot, versions[slot]);
             }
         }
         warning = "The header of " + reader.file() + " is damaged (" + why + "); the chunks were located by reading the"
                 + " whole file, which is not changed." + named(moved, " Read from another place than the header says"
-                + " (the newest intact version in the file): ")
+                + " (the newest version in the file): ")
+                + named(foreign, " Used although the data names another chunk, as a server does: ")
                 + named(unlisted, " Found, but not listed in the header: ")
-                + named(missing, " Not found, so they cannot be read: ");
+                + named(deleted, " Taken for deleted, because the header has a time but no place for them, although the"
+                        + " file still holds data: ")
+                + named(missing, " Not found, or damaged, so they cannot be read: ");
+        Arrays.fill(versions, null);
+    }
+
+    private void decideListed(FileChannel channel, int slot) throws IOException {
+        if (own[slot] != null) {
+            places[slot] = own[slot];
+            return;
+        }
+        boolean shared = reader.sharedWith(slot).length > 0;
+        boolean wrong = Arrays.stream(reader.sharedWith(slot)).anyMatch(other -> own[other] != null);
+        Version found = versions[slot];
+        String problem;
+        try {
+            AnvilRegionReader.HeaderPlace place = reader.placeByHeader(channel, slot);
+            ChunkIdentity identity = place.identity();
+            int named = slotOf(identity);
+            if (named == slot || named < 0 && !shared) {
+                places[slot] = place.place();
+                return;
+            }
+            if (named >= 0 && type == StorageType.ENTITIES && !shared && found == null) {
+                places[slot] = place.place();
+                foreign.add(slot);
+                return;
+            }
+            wrong |= named >= 0;
+            problem = named < 0 || identity == null ? reader.overlapProblem(slot)
+                    : "the data that the region header leads to belongs to chunk [" + identity.x() + ", " + identity.z()
+                            + "], not to the one in chunk " + AnvilRegionReader.slotName(slot) + " of " + reader.file();
+        } catch (StrataFormatException e) {
+            problem = e.getMessage();
+        }
+        if (found == null) {
+            lose(slot, problem + "; the header of the region file is damaged, and no data of this chunk was found in"
+                    + " the whole file");
+        } else if (!wrong) {
+            lose(slot, problem + "; another copy of this chunk, probably an older one, is "
+                    + (found.place().external() ? "in its .mcc file" : "at sector " + found.place().sector()));
+        } else if (ambiguous[slot]) {
+            lose(slot, "the header leads to none of the several versions of the entities in chunk "
+                    + AnvilRegionReader.slotName(slot) + " that " + reader.file() + " holds, and nothing tells which"
+                    + " one is the newest");
+        } else {
+            places[slot] = found.place();
+            moved.add(slot);
+        }
+    }
+
+    private void decideUnlisted(int slot, Version found) {
+        if (type == StorageType.ENTITIES && reader.headerTime(slot) != 0) {
+            deleted.add(slot);
+        } else if (ambiguous[slot]) {
+            lose(slot, "the file " + reader.file() + " holds several versions of the entities in chunk "
+                    + AnvilRegionReader.slotName(slot) + ", which its header does not list, and nothing tells which one"
+                    + " is the newest");
+        } else if (foreign.stream().noneMatch(other -> found.place().equals(places[other]))) {
+            places[slot] = found.place();
+            unlisted.add(slot);
+        } // else the slot that the header lists for this data has it: twice would double every entity
+    }
+
+    private void lose(int slot, String why) {
+        lost[slot] = why;
+        missing.add(slot);
     }
 
     private static String named(List<Integer> slots, String what) {

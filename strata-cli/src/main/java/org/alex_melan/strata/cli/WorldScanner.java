@@ -79,8 +79,8 @@ final class WorldScanner {
     /**
      * Every folder named {@code region}, {@code entities} or {@code poi} below {@code worldRoot}, at any depth: the
      * 26.x layout ({@code dimensions/<namespace>/<dimension>/region}) as well as the old one ({@code region},
-     * {@code DIM-1/region}, ...). Sorted by path. Symbolic links are followed, and a folder that several of them lead
-     * to is found once.
+     * {@code DIM-1/region}, ...). Sorted by path. Symbolic links are followed, and a storage folder that several of
+     * them lead to is found once: under {@code dimensions}, if it is there, else in one of the old places.
      *
      * <p>Under {@code dimensions} the folders in such a folder are searched, too: a dimension may be named
      * {@code ns:poi} or {@code ns:region/x} (as {@link org.alex_melan.strata.format.guard.WorldGuard} does).
@@ -93,26 +93,40 @@ final class WorldScanner {
             throw new NotAWorldException("not a world folder (no level.dat): " + worldRoot);
         }
         Scan scan = new Scan(new ArrayList<>(), new ArrayList<>());
-        Set<Path> seen = new HashSet<>();
-        seen.add(worldRoot.toRealPath());
-        for (Path child : foldersIn(worldRoot)) {
-            String name = String.valueOf(child.getFileName());
-            if (!TOP_LEVEL_SKIPPED.contains(name)) {
-                boolean dimensions = name.equals("dimensions");
-                boolean known = dimensions || LEGACY_DIMENSIONS.contains(name)
-                        || StorageType.fromDirName(name).isPresent();
-                search(child, dimensions, known, seen, scan);
+        Set<Visit> seen = new HashSet<>();
+        seen.add(new Visit(worldRoot.toRealPath(), false, true));
+        List<Path> children = foldersIn(worldRoot);
+        // First where a server looks: another folder may be a link to a part of it, and is searched less thoroughly.
+        children.sort(Comparator.comparingInt(WorldScanner::rank));
+        for (Path child : children) {
+            if (!TOP_LEVEL_SKIPPED.contains(String.valueOf(child.getFileName()))) {
+                search(child, rank(child) == 0, rank(child) < 2, seen, scan);
             }
         }
         scan.storageDirs().sort(Comparator.comparing(StorageDir::dir));
         return scan;
     }
 
-    private static void search(Path dir, boolean dimensions, boolean mayHoldRegions, Set<Path> seen, Scan scan) {
+    /** What a folder at the top of the world is: 0 {@code dimensions}, 1 an old place of regions, 2 anything else. */
+    private static int rank(Path child) {
+        String name = String.valueOf(child.getFileName());
+        return name.equals("dimensions") ? 0
+                : LEGACY_DIMENSIONS.contains(name) || StorageType.fromDirName(name).isPresent() ? 1 : 2;
+    }
+
+    /**
+     * A folder that was searched, and as what: {@code overworld/region} may be a link to {@code overworld/nvme}, which
+     * is no storage folder under its own name, whichever comes first.
+     */
+    private record Visit(Path realPath, boolean storage, boolean mayHoldRegions) {}
+
+    private static void search(Path dir, boolean dimensions, boolean mayHoldRegions, Set<Visit> seen, Scan scan) {
         Optional<StorageType> type = StorageType.fromDirName(String.valueOf(dir.getFileName()));
         List<Path> folders;
         try {
-            if (!seen.add(dir.toRealPath())) {
+            Path real = dir.toRealPath();
+            if (seen.contains(new Visit(real, type.isPresent(), true))
+                    || !seen.add(new Visit(real, type.isPresent(), mayHoldRegions))) {
                 return; // a link back into the world, or a second one to the same folder
             }
             if (type.isPresent() && !dimensions) {
@@ -132,8 +146,8 @@ final class WorldScanner {
         for (Path folder : folders) {
             // In a storage folder only another storage folder, or the parts of a dimension's name, are of interest;
             // what else may be there (the lost+found of a disk mounted there) is nobody's dimension if it is closed.
-            boolean known = mayHoldRegions && (type.isEmpty()
-                    || StorageType.fromDirName(String.valueOf(folder.getFileName())).isPresent());
+            boolean storage = StorageType.fromDirName(String.valueOf(folder.getFileName())).isPresent();
+            boolean known = dimensions && storage || mayHoldRegions && type.isEmpty();
             search(folder, dimensions, known, seen, scan);
         }
     }

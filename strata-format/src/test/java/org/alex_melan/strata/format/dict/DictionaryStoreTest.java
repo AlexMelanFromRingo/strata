@@ -395,6 +395,34 @@ class DictionaryStoreTest {
                 .isInstanceOf(StrataFormatException.class);
     }
 
+    /** One flipped digit in the hash file stops a server whose dictionary is good; the message must lead out of it. */
+    @Test
+    void theMessageAboutAWrongHashSaysWhatToDo(@TempDir Path world) throws Exception {
+        ZstdDictionary dict = TestDicts.trained(StorageType.CHUNK);
+        DictionaryStore.forWorld(world, new FakeResources()).install(StorageType.CHUNK, dict, true);
+        byte[] raw = SampleNbt.chunkLike(5);
+        EncodedChunk encoded = ChunkCodec.encode(raw, 0, raw.length, CodecId.ZSTD, 3, dict);
+        Path file = dictDir(world).resolve(fileName("region", dict.id()));
+        String hash = sha256(dict.bytes());
+        writeHash(file, (hash.charAt(0) == '0' ? '1' : '0') + hash.substring(1));
+
+        assertThatThrownBy(() -> ChunkCodec.decode(encoded,
+                DictionaryStore.forWorldRestoringBundled(world, new FakeResources(), notice -> {})))
+                .isInstanceOf(MissingDictionaryException.class)
+                .hasMessageContaining("compare it with a backup")
+                .hasMessageContaining("delete " + hashFile(file));
+
+        Files.delete(hashFile(file));
+        assertThat(ChunkCodec.decode(encoded,
+                DictionaryStore.forWorldRestoringBundled(world, new FakeResources(), notice -> {}))).isEqualTo(raw);
+        assertThat(hashFile(file)).content().startsWith(hash);
+
+        Files.write(file, new byte[100]); // no dictionary at all: the hash is not what is wrong
+        assertThatThrownBy(() -> ChunkCodec.decode(encoded, DictionaryStore.forWorld(world, new FakeResources())))
+                .isInstanceOf(MissingDictionaryException.class)
+                .hasMessageContaining("backup").hasMessageNotContaining("delete ");
+    }
+
     @Test
     void aBundledDictionaryWithAnotherContentThanTheRecordedOneIsNoReplacement(@TempDir Path world) throws Exception {
         int id = bundledRegionId();

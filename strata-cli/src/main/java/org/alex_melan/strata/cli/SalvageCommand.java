@@ -234,7 +234,10 @@ final class SalvageCommand extends WorldCommand {
         losses.forEach(ctx.reporter()::error); // all of them: what is not named here is lost silently
     }
 
-    /** One line for every chunk whose newest version is damaged, and for all damage that belongs to no known chunk. */
+    /**
+     * One line for every chunk whose newest version is damaged, for all damage that belongs to no known chunk, and for
+     * an end that is missing.
+     */
     private static List<String> losses(WorldContext ctx, RegionFiles region, String label, RegionSalvage salvage) {
         List<String> lines = new ArrayList<>();
         for (Slot slot : salvage.slots()) {
@@ -250,12 +253,15 @@ final class SalvageCommand extends WorldCommand {
                         : "; no older version is intact, " + withoutRecord(ctx, region, slot.index())));
             }
         }
+        String elsewhere = region.mca() != null ? "; one that is missing is read from the .mca, if that has it" : "";
         for (RegionSalvage.Unidentified damage : salvage.unidentified()) {
             lines.add(label + ": " + Text.count(damage.bytes()) + " damaged bytes at offset " + damage.offset()
                     + " belong to no chunk that can be named: a chunk that is missing or older than expected in this"
-                    + " region may have been there (or it is only a write that a crash cut short)"
-                    + (region.mca() != null ? "; one that is missing is read from the .mca, if that has it" : ""));
+                    + " region may have been there (or it is only a write that a crash cut short)" + elsewhere);
         }
+        salvage.cutShort().ifPresent(cut -> lines.add(label + ": " + cut + ": it was cut short. A chunk that is missing"
+                + " or older than expected in this region may have been in the part that is gone, which leaves nothing"
+                + " to name it by" + elsewhere));
         return lines;
     }
 

@@ -332,7 +332,6 @@ class CheckpointTest {
         damages.add(new Damage("points at a chunk record", HEADER, false, -1));
         damages.add(new Damage("points into a record", HEADER + 7, false, -1));
         damages.add(new Damage("points into the header", 1, false, -1));
-        damages.add(new Damage("points past the end", size + 100, false, -1));
         damages.add(new Damage("checkpoint body damaged", checkpoint, false, checkpoint + RECORD_HEADER + 5));
         damages.add(new Damage("checkpoint header damaged", checkpoint, false, checkpoint + 10));
         damages.add(new Damage("junk table", size, true, -1));
