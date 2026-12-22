@@ -7,7 +7,13 @@ bootstrap CI of the median ratio, 3 % practical floor, at least 20 pairs).
 bench_stats answers "is B faster than A"; a storage layer must not be slower, so every metric is evaluated both ways:
   faster: evaluate(vanilla, strata)  -> passes if Strata is significantly and practically faster
   slower: evaluate(strata, vanilla)  -> passes if vanilla is significantly and practically faster (a regression)
-ratio = vanilla / strata (> 1: Strata faster). For an A/A series (aa) the two slots are vanilla-a and vanilla-b.
+ratio = vanilla / strata (> 1: Strata faster). For an A/A series (aa) the two slots are vanilla-a and vanilla-b;
+for any other pair of variants, A is the first in sorted order.
+
+Besides the per-tick metrics, two per-run totals (R19): busy_s = mean tick x ticks, the main thread's busy time for
+the whole pregen (the same work in every run, so this is the cost per chunk), and ticks. A storage that makes the
+pregen faster finishes in fewer ticks and so packs more chunks into each: its per-tick metrics rise although busy_s
+does not. With a rated pregen (debug pregen ... rate <n>) every run gets the same work per tick.
 
 usage: python3 stage1_mspt_stats.py <bench_stats dir> <runs.tsv> [<runs.tsv> ...]
 """
@@ -22,13 +28,14 @@ import numpy as np
 sys.path.insert(0, sys.argv[1])
 from bench_stats import evaluate  # noqa: E402
 
-METRICS = ["pregen_s", "mspt_mean", "mspt_p50", "mspt_p95", "mspt_p99"]
+METRICS = ["pregen_s", "mspt_mean", "mspt_p50", "mspt_p95", "mspt_p99", "busy_s", "ticks"]
 
 
 def load(path):
     pairs = defaultdict(dict)
     with open(path, newline="") as f:
         for row in csv.DictReader(f, delimiter="\t"):
+            row["busy_s"] = float(row["mspt_mean"]) * int(row["ticks"]) / 1000
             pairs[int(row["pair"])][row["variant"]] = row
     return pairs
 
@@ -37,7 +44,7 @@ def main():
     for path in sys.argv[2:]:
         pairs = load(path)
         variants = sorted({v for p in pairs.values() for v in p})
-        a, b = ("vanilla", "strata") if "strata" in variants else (variants[0], variants[1])
+        a, b = ("vanilla", "strata") if {"vanilla", "strata"} <= set(variants) else (variants[0], variants[1])
         complete = [p for p in sorted(pairs) if a in pairs[p] and b in pairs[p]]
         print(f"== {path}: {len(complete)} complete pairs, A={a}, B={b}")
         print("metric\tA_median\tB_median\tratio_A/B\tCI95\tp(Wilcoxon)\tB_faster\tB_slower")
