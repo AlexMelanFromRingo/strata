@@ -83,6 +83,8 @@ public final class PaperServer implements AutoCloseable {
     private String strataConfig = BASE_CONFIG;
     private @Nullable List<String> launchOverride;
     private boolean paperSyncChunkWrites = true;
+    private Path javaExecutable = Live.JAVA;
+    private Path plugin = Live.PLUGIN_JAR;
 
     private @Nullable Process process;
     private @Nullable Thread pump;
@@ -251,6 +253,18 @@ public final class PaperServer implements AutoCloseable {
         return this;
     }
 
+    /** The Strata jar of the next starts, instead of the one that was built. */
+    PaperServer plugin(Path jar) {
+        plugin = jar;
+        return this;
+    }
+
+    /** The {@code java} of the next starts, instead of the one that runs the tests. */
+    PaperServer java(Path executable) {
+        javaExecutable = executable;
+        return this;
+    }
+
     /**
      * Whether to start the JVM with {@code -DPaper.enable-sync-chunk-writes=true} (the default here). Paper 26.1.2 and
      * 26.3 ignore {@code sync-chunk-writes=true} in {@code server.properties} without it
@@ -292,7 +306,7 @@ public final class PaperServer implements AutoCloseable {
         Path pluginJar = dir.resolve("plugins/strata.jar");
         if (withPlugin) {
             Files.createDirectories(pluginJar.getParent());
-            Files.copy(Live.PLUGIN_JAR, pluginJar, StandardCopyOption.REPLACE_EXISTING);
+            Files.copy(plugin, pluginJar, StandardCopyOption.REPLACE_EXISTING);
             Path config = dir.resolve("plugins/Strata/config.yml");
             Files.createDirectories(config.getParent());
             Files.writeString(config, strataConfig);
@@ -322,7 +336,7 @@ public final class PaperServer implements AutoCloseable {
     /** The normal command line: java, heap, Paperclip's shared folder, plain console, the jar, the server options. */
     List<String> command() {
         List<String> command = new ArrayList<>();
-        command.add(Live.JAVA.toString());
+        command.add(javaExecutable.toString());
         command.add("-Xms1G");
         command.add("-Xmx2G");
         command.add("-DbundlerRepoDir=" + cacheDir);

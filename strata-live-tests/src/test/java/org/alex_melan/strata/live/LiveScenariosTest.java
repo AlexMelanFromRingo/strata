@@ -112,7 +112,8 @@ class LiveScenariosTest {
      */
     @BeforeAll
     static void selectionMatchesSomething() {
-        List<String> scenarios = Arrays.stream(LiveScenariosTest.class.getDeclaredMethods())
+        List<String> scenarios = Stream.of(LiveScenariosTest.class, AgentScenariosTest.class)
+                .flatMap(c -> Arrays.stream(c.getDeclaredMethods()))
                 .filter(m -> m.isAnnotationPresent(Test.class) || m.isAnnotationPresent(ParameterizedTest.class))
                 .map(java.lang.reflect.Method::getName).toList();
         for (String name : selection("strata.live.only")) {
