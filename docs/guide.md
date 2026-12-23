@@ -60,7 +60,8 @@ Chunks are stored in two forms:
 
 A background thread turns *cold* chunks, those nobody has changed for `cold-after`, from fast into dense. It starts one
 minute after the server, goes through the region files one by one and rests for ten minutes after each round. It takes
-at most `cpu-percent` of one core and pauses while the average tick is longer than `max-mspt`.
+at most `cpu-percent` of one core and pauses while the average tick is longer than `max-mspt`. On a machine with 12
+threads tick times with and without it did not differ measurably; a host with one or two cores has not been measured.
 
 - Each chunk is decoded again and compared before it replaces the old form. The old one stays in the file until the
   file is compacted, so a crash at any moment leaves one of the two intact.
