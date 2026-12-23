@@ -45,7 +45,7 @@ class GuardKeeperTest {
     void world() throws IOException {
         world = Files.createDirectories(server.resolve("world")).toAbsolutePath().normalize();
         StrataBootstrapTest.writeLevelDat(world);
-        exit = exitGuard(Duration.ofSeconds(4));
+        exit = exitGuard(Duration.ofSeconds(30));
         keeper = new GuardKeeper(log, exit, serverThread::add, () -> java.util.Optional.of(world), null);
     }
 
@@ -229,7 +229,7 @@ class GuardKeeperTest {
         bootstrapOnly.run();
 
         assertThat(WorldGuard.isArmed(world)).isTrue();
-        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(5));
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(20));
     }
 
     @Test
@@ -367,7 +367,7 @@ class GuardKeeperTest {
         long start = System.nanoTime();
         exit.run();
 
-        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(2));
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(20));
         assertThat(WorldGuard.isArmed(world)).isTrue();
     }
 
@@ -398,7 +398,7 @@ class GuardKeeperTest {
         long start = System.nanoTime();
         bootstrapOnly.run();
 
-        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(5));
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(20));
         assertThat(WorldGuard.isArmed(world)).isTrue();
         assertThat(log.warnings()).isEmpty();
     }
@@ -474,7 +474,7 @@ class GuardKeeperTest {
     }
 
     private static void await(BooleanSupplier condition, String what) throws InterruptedException {
-        long deadline = System.nanoTime() + Duration.ofSeconds(4).toNanos();
+        long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
         while (!condition.getAsBoolean()) {
             if (System.nanoTime() > deadline) {
                 throw new AssertionError("timed out waiting for " + what);

@@ -21,6 +21,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
+import java.util.List;
 import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
@@ -623,7 +624,7 @@ class RecompressorTest {
     }
 
     @Test
-    void startAndStop() {
+    void startAndStop() throws InterruptedException {
         Recompressor off = new Recompressor(settings(false, false), () -> mspt, now::get, log.logger());
         off.start();
         assertThat(off.describe()).isEqualTo("off");
@@ -633,7 +634,11 @@ class RecompressorTest {
         on.start();
         on.start();
         assertThat(on.describe()).isEqualTo("starts a minute after the server");
+        List<Thread> threads = Thread.getAllStackTraces().keySet().stream()
+                .filter(t -> t.getName().equals("Strata recompression")).toList();
+        assertThat(threads).hasSize(1);
         on.stop();
-        assertThat(Thread.getAllStackTraces().keySet()).noneMatch(t -> t.getName().equals("Strata recompression"));
+        threads.getFirst().join(10_000); // it uses no file any more, but may need a moment to end
+        assertThat(threads.getFirst().isAlive()).isFalse();
     }
 }
